@@ -12,7 +12,10 @@ media_ingest_02_log_dir: /var/log/media-ingest-02
 
 # Pin the scraper; bump deliberately. PyPI package name is the functional floor
 # (same convention as the telethon pin in the primary collector).
-media_ingest_02_scraper_version: "3.14.7"
+# 3.18.0 is the floor for Widevine DASH: 3.14.7's protected-media path saved the
+# .mpd itself as the media file, so ffmpeg failed on every DRM video even with a
+# working CDM and licence reply.
+media_ingest_02_scraper_version: "3.18.0"
 
 # Gallery platform the collector pushes captured media to (via authenticated API).
 # Same target as the primary collector — both feed the same gallery.
@@ -114,8 +117,11 @@ media_ingest_02_msgclean_read_locked_ppv: "true"  # locked PPV with no viewable 
 # reports a clean run while those videos are silently absent. "repair" resets
 # the flag so a sweep with a configured CDM re-fetches them — leave false until
 # key-mode/private-key/client-id are set in config.json.
+# Repair is ON as of 2026-11-25: the guest now holds a retail OnePlus Open L3
+# CDM that OF's licence route accepts, so a pending DRM row is now recoverable
+# and should be re-fetched instead of accumulating.
 media_ingest_02_drm_audit: "true"
-media_ingest_02_drm_repair: "false"
+media_ingest_02_drm_repair: "true"
 # Widevine CDM for purchased DRM videos (keydive-extracted pair on the guest).
 # Empty disables manual key mode and DRM videos stay undownloadable.
 media_ingest_02_drm_client_id: "/opt/media-ingest-02/drm/client_id.bin"
