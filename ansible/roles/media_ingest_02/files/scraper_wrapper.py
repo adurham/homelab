@@ -1333,7 +1333,11 @@ MSGCLEAN_DRY_RUN = os.environ.get("M02_MSGCLEAN_DRY_RUN", "").strip().lower() in
 MSGCLEAN_MAX_ACTIONS = int(os.environ.get("M02_MSGCLEAN_MAX_ACTIONS", "40"))
 MSGCLEAN_MAX_CHAT_PAGES = int(os.environ.get("M02_MSGCLEAN_MAX_CHAT_PAGES", "40"))
 MSGCLEAN_READ_LOCKED_PPV = os.environ.get(
-    "M02_MSGCLEAN_READ_LOCKED_PPV", "true").strip().lower() in ("1", "true", "yes")
+    "M02_MSGCLEAN_READ_LOCKED_PPV", "false").strip().lower() in ("1", "true", "yes")
+# A chat is only considered for dismissal once it carries at least this many
+# unread messages. A lone "wyd" from a model stays unread: one message is not a
+# broadcast pattern, and the owner would rather see it than lose it.
+MSGCLEAN_MIN_UNREAD = int(os.environ.get("M02_MSGCLEAN_MIN_UNREAD", "2"))
 MSGCLEAN_MIN_INTERVAL = float(os.environ.get("M02_MSGCLEAN_MIN_INTERVAL", "0.7"))
 MSGCLEAN_PRIORITY_USERNAMES = {
     u.strip().lower() for u in os.environ.get(
@@ -1362,7 +1366,11 @@ MSGCLEAN_SPAM_PATTERNS = [
     ("just-for-you", r"\b(just|only|specially)\s+for\s+(you|u)\b|\bmade\s+(this|it)\s+for\s+(you|u)\b"),
     ("show-you", r"\b(want|wanna|waiting|dying)\s+to\s+show\s+(you|u)\b|\bsomething\s+(special|hot)\s+(for\s+you|waiting)\b"),
     ("check-messages", r"\bcheck\s+(your|ur)\s+(messages|dms|inbox)\b|\bsent\s+(you|u)\s+something\b"),
-    ("dont-miss", r"\bdon'?t\s+miss\b|\blimited\s+time\b|\bunlock\b|\bfree\s+(today|now)\b"),
+    # Bare bait only. "unlock", "limited time" and "free today/tomorrow" used to
+    # live here and matched nearly every genuine PPV teaser, so the pass read
+    # real sales DMs from models the operator actually buys from. Those phrases
+    # are now the locked-ppv path's business, not the spam path's.
+    ("dont-miss", r"\bdon'?t\s+miss\s+(it|this|out)\b"),
 ]
 _MSGCLEAN_SPAM_RE = [(reason, re.compile(pat, re.IGNORECASE))
                      for reason, pat in MSGCLEAN_SPAM_PATTERNS]
@@ -1408,7 +1416,7 @@ def _msgclean_post_is_ppv(post):
 
 
 def _msgclean_classify(chat, unread_posts, priority_names=(), my_id=None,
-                       read_locked_ppv=True):
+                       read_locked_ppv=True, min_unread=1):
     """Decide what to do with ONE unread chat.
 
     chat: {username, unread, has_tips, pinned_msgs, last_msg{...}}
@@ -1425,6 +1433,8 @@ def _msgclean_classify(chat, unread_posts, priority_names=(), my_id=None,
         return "keep", "no-unread"
     if username in priority_names:
         return "keep", "priority-allowlist"
+    if int(chat.get("unread") or 0) < int(min_unread or 1):
+        return "keep", "below-min-unread"
     if chat.get("has_tips"):
         return "keep", "unread-tip"
     if int(chat.get("pinned_msgs") or 0) > 0:
@@ -1891,7 +1901,7 @@ def _run_message_pass():
                          "pinned_msgs": chat.get("countPinnedMessages"),
                          "last_msg": last_msg},
                         unread_posts, MSGCLEAN_PRIORITY_USERNAMES, my_id,
-                        MSGCLEAN_READ_LOCKED_PPV)
+                        MSGCLEAN_READ_LOCKED_PPV, MSGCLEAN_MIN_UNREAD)
                     if action == "keep":
                         stats["keep"] += 1
                         log.info("message pass: KEEP %s unread=%d (%s)",
