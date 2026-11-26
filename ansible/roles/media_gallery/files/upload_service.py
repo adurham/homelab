@@ -52,6 +52,12 @@ EXCLUDE_FILE = Path(os.environ.get("TG_EXCLUDE_FILE", "/var/lib/media-gallery/ex
 MAX_BYTES = int(os.environ.get("UPLOAD_MAX_MB", "200")) * 1024 * 1024
 STAGING_ROOT = Path(os.environ.get("UPLOAD_STAGING", "/var/lib/media-gallery/upload_staging"))
 DEBOUNCE = int(os.environ.get("REBUILD_DEBOUNCE_SEC", "20"))
+# Minimum spacing between rebuild STARTS. Every rebuild re-lists the store and
+# re-uploads the ~89 MB manifest, so during a sustained ingest (a scraper sweep
+# pushes thousands of files) the dirty flag would otherwise chain builds
+# back-to-back for hours. 3 min keeps a just-pushed TG item visible in ~2-5 min
+# while capping the churn at ~20 builds/hour.
+MIN_REBUILD_GAP = int(os.environ.get("REBUILD_MIN_GAP_SEC", "180"))
 # ─── Machine ingest auth: OAuth2 (Authentik) Bearer JWT ────────────────────
 # The upstream source collector authenticates as a real Authentik OAuth2 app
 # (client_credentials grant). It presents Authorization: Bearer <RS256 JWT>;
@@ -464,6 +470,7 @@ _dirty = threading.Event()
 # debounce and rebuild the manifest immediately, so the change survives a refresh.
 _rebuild_now = threading.Event()
 _last_rebuild = [0.0]
+_last_build_start = [0.0]   # monotonic(); paces rebuild STARTS (MIN_REBUILD_GAP)
 _uploads_total = [0]
 _pending_count = [0]
 
@@ -530,10 +537,25 @@ def _rebuild_worker():
         env = dict(os.environ)
         env.setdefault("RCLONE_CONFIG", RCLONE_CONF)
         env.setdefault("TG_RCLONE_REMOTE", REMOTE)
+        # Serialize with the 30-min timer run (manifest_publish.sh holds the
+        # same flock). Without this the two builds overlap and a push can be
+        # published from a listing taken before its object landed — then the
+        # item only shows up on the timer's *next* pass, half an hour later.
+        # Blocking (not LOCK_NB) on purpose: the timer's build is already in
+        # flight, and we must not drop the wake-up or the item waits for the
+        # next upload to arm it again. No "already covered" shortcut: a build
+        # that *published* after this push may still have listed the store
+        # before it landed, so the only safe answer is to build again.
+        wait = MIN_REBUILD_GAP - (time.monotonic() - _last_build_start[0])
+        if wait > 0:
+            time.sleep(wait)
         try:
-            subprocess.run([py, os.path.join(here, "build_manifest.py")],
-                           env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            _last_rebuild[0] = time.time()
+            with open("/var/lock/media-gallery-manifest.lock", "w") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                _last_build_start[0] = time.monotonic()
+                subprocess.run([py, os.path.join(here, "build_manifest.py")],
+                               env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _last_rebuild[0] = time.time()
         except Exception as e:  # noqa: BLE001
             print(f"[upload] manifest rebuild failed: {e}", flush=True)
 

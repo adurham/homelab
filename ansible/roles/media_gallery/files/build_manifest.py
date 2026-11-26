@@ -129,7 +129,12 @@ async def date_map(client):
 
 def list_originals():
     # --format "sp" => "<size>;<path>" so we capture the byte size for each item
-    r = rclone("lsf", "-R", "--files-only", "--format", "sp", "--separator", ";", SRC)
+    # --fast-list: one Drive listing instead of a per-directory walk. On this
+    # store (~300k objects) it cuts the listing from ~6 min to ~1m40, and the
+    # listing is what sets how long a rebuild takes — i.e. how long a
+    # just-ingested item waits before it can appear in the gallery.
+    r = rclone("lsf", "-R", "--files-only", "--fast-list",
+               "--format", "sp", "--separator", ";", SRC)
     out = []
     for line in r.stdout.splitlines():
         line = line.strip()
@@ -324,8 +329,11 @@ async def main():
     work = Path(tempfile.mkdtemp(prefix="manifest_"))
     mp = work / "manifest.json"
     mp.write_text(json.dumps(manifest, separators=(",", ":")))
-    rclone("copyto", str(mp), f"{GALLERY}/manifest.json")
+    # Local first: the SPA is served from the tmpfs mirror, so publishing there
+    # before the Drive upload is what makes a new item visible in seconds. The
+    # upload is durability/other-host fallback and must not gate the page.
     publish_local(mp, "manifest.json")
+    rclone("copyto", str(mp), f"{GALLERY}/manifest.json")
     mp.unlink()
     log("manifest uploaded to gcrypt:gallery/manifest.json — DONE")
 
@@ -343,8 +351,8 @@ async def main():
                 sizes[f"{it.get('chat') or ''}/{s}"] = int(it.get("size") or 0)
         sp = work / "sizes.json"
         sp.write_text(json.dumps(sizes, separators=(",", ":")))
-        rclone("copyto", str(sp), f"{GALLERY}/sizes.json")
         publish_local(sp, "sizes.json")
+        rclone("copyto", str(sp), f"{GALLERY}/sizes.json")
         sp.unlink()
         log(f"sizes.json published ({len(sizes)} stems) — DONE")
     except Exception as e:  # noqa: BLE001
@@ -359,8 +367,8 @@ async def main():
                           if d.strip() and "/" not in d.strip().rstrip("/")})
         fp = work / "folders.json"
         fp.write_text(json.dumps(folders, separators=(",", ":")))
-        rclone("copyto", str(fp), f"{GALLERY}/folders.json")
         publish_local(fp, "folders.json")
+        rclone("copyto", str(fp), f"{GALLERY}/folders.json")
         fp.unlink()
         log(f"folders.json uploaded ({len(folders)} folders incl. empty) — DONE")
     except Exception as e:  # noqa: BLE001
@@ -440,8 +448,8 @@ async def main():
             })
         mfp = work / "folders_meta.json"
         mfp.write_text(json.dumps(meta, separators=(",", ":")))
-        rclone("copyto", str(mfp), f"{GALLERY}/folders_meta.json")
         publish_local(mfp, "folders_meta.json")
+        rclone("copyto", str(mfp), f"{GALLERY}/folders_meta.json")
         mfp.unlink()
         # Compact cross-folder search index: one "stem<TAB>folder" line per
         # visible item (~3MB gzipped for 253K items). This is what makes
@@ -464,14 +472,18 @@ async def main():
         with open(sfp, "rb") as src, _gzip.GzipFile(fileobj=open(sgp, "wb"), mode="wb", mtime=0) as dst:
             dst.write(src.read())
         for p, name in ((sfp, "search.txt"), (sgp, "search.txt.gz")):
-            rclone("copyto", str(p), f"{GALLERY}/{name}")
             publish_local(p, name)
+            rclone("copyto", str(p), f"{GALLERY}/{name}")
             p.unlink()
         # one directory copy for all shards (516 individual copyto calls would
         # serialise on Drive metadata round-trips, ~4s each)
-        rclone("copy", str(items_dir) + "/", f"{GALLERY}/items/")
+        # Shards: publish every one locally FIRST (fast, tmpfs), then hand the
+        # directory to Drive in one copy. The upload is minutes on a full tree;
+        # gating the page behind it is what made a just-ingested item wait.
         for sp in items_dir.iterdir():
             publish_local(sp, "items/" + sp.name)
+        rclone("copy", str(items_dir) + "/", f"{GALLERY}/items/")
+        for sp in items_dir.iterdir():
             sp.unlink()
         log(f"folder shards published ({len(meta['folders'])} folders) — DONE")
     except Exception as e:  # noqa: BLE001
