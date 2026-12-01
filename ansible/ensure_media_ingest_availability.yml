@@ -1,0 +1,51 @@
+---
+# Make the two ingest lanes survive a node loss, and stop the cluster's
+# auto-rebalance from bouncing them (a bounce drops the live collector or kills
+# an in-flight scrape).
+#
+# Idempotent: every task reads the cluster's current state first, so a re-run
+# reports no changes. Run against any one node.
+#
+#   ansible-playbook -i inventory/proxmox.yml ensure_media_ingest_availability.yml
+#
+# What "stays running" needs:
+#   * ZFS replication to two peers (created once with `pvesr create-local-job` on
+#     the node that holds each disk, jobs 116-0/116-1 and 117-0/117-1). Without a
+#     replica a relocated container has no disk and HA leaves it stopped.
+#   * HA-managed with state started, so the CRM restarts it on a survivor.
+#   * A NON-strict node-affinity rule: prefer the current node, stay eligible
+#     elsewhere. Strict would forbid failover entirely and defeat the point.
+#
+- name: Ensure ingest lanes are HA-managed and not bounced
+  hosts: pve01
+  gather_facts: false
+  vars:
+    ingest_lanes:
+      - { ct: 116, name: media-ingest-01, node: pve02, rule: ingest-tg-prefer-pve02 }
+      - { ct: 117, name: media-ingest-02, node: pve01, rule: ingest-of-prefer-pve01 }
+
+  tasks:
+    - name: Read HA rules
+      ansible.builtin.command: pvesh get /cluster/ha/rules --output-format json
+      register: ha_rules
+      changed_when: false
+
+    - name: Read HA resources
+      ansible.builtin.command: pvesh get /cluster/ha/resources --output-format json
+      register: ha_res
+      changed_when: false
+
+    - name: Create the non-strict node-affinity rule
+      ansible.builtin.command: >-
+        pvesh create /cluster/ha/rules/node-affinity/{{ item.rule }}
+        --resources ct:{{ item.ct }} --nodes {{ item.node }} --strict 0
+        --comment "{{ item.name }}. Non-strict: prefer {{ item.node }} so CRS auto-rebalance stops bouncing it (each bounce drops the live collector or kills an in-flight scrape). Real failover to the peers still works."
+      loop: "{{ ingest_lanes }}"
+      when: "item.rule not in (ha_rules.stdout | from_json | map(attribute='rule') | list)"
+      changed_when: true
+
+    - name: Put the container under HA (state started)
+      ansible.builtin.command: "ha-manager add ct:{{ item.ct }} --state started --max_restart 3 --max_relocate 1"
+      loop: "{{ ingest_lanes }}"
+      when: "('ct:' ~ item.ct) not in (ha_res.stdout | from_json | map(attribute='sid') | list)"
+      changed_when: true
