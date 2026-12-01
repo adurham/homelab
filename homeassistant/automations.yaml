@@ -1,52 +1,108 @@
+- id: tati_phone_tracking_report
+  alias: 'Tati Phone Tracking: Note Report'
+  description: Records the last time Tati's phone actually delivered a location update
+    and clears the stale flag. A restored state at HA startup has no from_state and
+    is ignored, so a restart cannot fake a report.
+  triggers:
+  - trigger: state
+    entity_id: device_tracker.tatis_iphone_18_pro_max
+  conditions:
+  - condition: template
+    value_template: "{{ trigger.from_state is not none and trigger.from_state.state not in ['unknown', 'unavailable'] }}"
+  actions:
+  - action: input_datetime.set_datetime
+    target:
+      entity_id: input_datetime.tati_phone_last_report
+    data:
+      datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+  - action: input_boolean.turn_off
+    target:
+      entity_id: input_boolean.tati_phone_tracking_stale
+  mode: single
+
 - id: tati_phone_tracking_stale_on
   alias: 'Tati Phone Tracking: Mark Stale'
-  description: Flags Tati's WiFi presence tracker as stale if it's been unknown for
-    over an hour (avoids false alerts from normal phone WiFi sleep)
+  description: Flags Tati's presence tracker when her phone has not delivered a location
+    update in 24 hours. Her tracker is GPS-only and never becomes unknown, so the old
+    unknown-for-1h trigger could never fire.
   triggers:
-  - platform: state
-    entity_id: person.tati
-    to: unknown
-    for:
-      hours: 1
-  conditions: []
+  - trigger: time_pattern
+    minutes: '/15'
+  conditions:
+  - condition: template
+    value_template: >-
+      {% set last = states('input_datetime.tati_phone_last_report') %}
+      {{ last not in ['unknown', 'unavailable', 'none'] and
+         (now().timestamp() - as_timestamp(last)) > 86400 }}
   actions:
-  - target:
+  - action: input_boolean.turn_on
+    target:
       entity_id: input_boolean.tati_phone_tracking_stale
-    action: input_boolean.turn_on
   mode: single
+
 - id: tati_phone_tracking_stale_off
   alias: 'Tati Phone Tracking: Clear Stale'
-  description: Clears the stale flag once Tati's tracker reports a real state again
-    (home/not_home)
+  description: Clears the stale flag when her phone has reported within the last 24 hours.
   triggers:
-  - platform: state
-    entity_id: person.tati
+  - trigger: time_pattern
+    minutes: '/15'
   conditions:
-  - condition: not
-    conditions:
-    - condition: state
-      entity_id: person.tati
-      state: unknown
+  - condition: template
+    value_template: >-
+      {% set last = states('input_datetime.tati_phone_last_report') %}
+      {{ last not in ['unknown', 'unavailable', 'none'] and
+         (now().timestamp() - as_timestamp(last)) <= 86400 }}
   actions:
-  - target:
+  - action: input_boolean.turn_off
+    target:
       entity_id: input_boolean.tati_phone_tracking_stale
-    action: input_boolean.turn_off
   mode: single
+
 - id: garage_lights_auto_on
   alias: Garage Lights - Auto On (door or motion, 15 min)
-  description: Door contact or motion turns the garage lights on with the 15-minute
+  description: Door contact, motion, the sensor's occupancy characteristic, or any
+    of the three bay-door opener inputs turns the garage lights on with the 15-minute
     timeout armed. Does nothing if the lights are already on (manual on wins).
   triggers:
   - trigger: state
+    id: door
     entity_id: binary_sensor.garage_door_contact
     to: 'on'
   - trigger: state
+    id: ambient
     entity_id: binary_sensor.garage_door_motion
     to: 'on'
+  - trigger: state
+    id: ambient
+    entity_id: binary_sensor.garage_door_occupancy
+    to: 'on'
+  # Bay door opener inputs ("Garage Door" input on each Shelly, detached mode).
+  # These Shellys drop off the network briefly now and then, so ignore the
+  # unavailable -> on edge that a reconnect produces.
+  - trigger: state
+    id: door
+    entity_id: binary_sensor.left_garage_bay_garage_door
+    to: 'on'
+    not_from: ['unavailable', 'unknown']
+  - trigger: state
+    id: door
+    entity_id: binary_sensor.middle_garage_bay_garage_door
+    to: 'on'
+    not_from: ['unavailable', 'unknown']
+  - trigger: state
+    id: door
+    entity_id: binary_sensor.right_garage_bay_garage_door
+    to: 'on'
+    not_from: ['unavailable', 'unknown']
   conditions:
   - condition: state
     entity_id: switch.garage_main_lights
     state: 'off'
+  # A human turn-off latches (input_boolean.garage_lights_manual_off): motion
+  # and occupancy may not undo it. A garage door opening always lights up.
+  - condition: template
+    value_template: >-
+      {{ trigger.id == 'door' or is_state('input_boolean.garage_lights_manual_off', 'off') }}
   actions:
   - action: timer.start
     target:
@@ -85,11 +141,14 @@
   mode: single
 - id: garage_lights_motion_extend
   alias: Garage Lights - Extend Auto Timeout on Motion
-  description: While an auto-on timeout is armed, motion restarts the 15 minutes.
-    Never arms a timer in manual mode.
+  description: While an auto-on timeout is armed, motion (or the sensor's occupancy
+    characteristic) restarts the 15 minutes. Never arms a timer in manual mode.
   triggers:
   - trigger: state
     entity_id: binary_sensor.garage_door_motion
+    to: 'on'
+  - trigger: state
+    entity_id: binary_sensor.garage_door_occupancy
     to: 'on'
   conditions:
   - condition: state
@@ -143,6 +202,42 @@
   - action: timer.cancel
     target:
       entity_id: timer.garage_lights_motion_timeout
+  mode: single
+- id: garage_lights_manual_off_latch
+  alias: Garage Lights - Manual Off Latches
+  description: >-
+    A human turn-off at the wall switch or in an app sets the manual-off flag,
+    so motion and occupancy cannot turn the lights back on behind their back.
+    Automation-driven offs (the 15-minute auto-off) carry a parent context and
+    do not set it. A door open or any turn-on clears it.
+  triggers:
+  - trigger: state
+    entity_id: switch.garage_main_lights
+    to: 'off'
+  conditions:
+  - condition: template
+    value_template: '{{ trigger.to_state.context.parent_id is none }}'
+  actions:
+  - action: input_boolean.turn_on
+    target:
+      entity_id: input_boolean.garage_lights_manual_off
+  - action: system_log.write
+    data:
+      message: 'Garage Lights: manual OFF latched - motion/occupancy will not re-light'
+      level: info
+  mode: single
+- id: garage_lights_clear_manual_off
+  alias: Garage Lights - Clear Manual Off On Turn-On
+  description: Any turn-on (human, door open, or motion after an auto-off) clears
+    the manual-off flag.
+  triggers:
+  - trigger: state
+    entity_id: switch.garage_main_lights
+    to: 'on'
+  actions:
+  - action: input_boolean.turn_off
+    target:
+      entity_id: input_boolean.garage_lights_manual_off
   mode: single
 - id: garage_lights_legacy_guard
   alias: Garage Lights - Keep Legacy Automations Disabled
