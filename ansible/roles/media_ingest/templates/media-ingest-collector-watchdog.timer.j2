@@ -1,0 +1,11 @@
+# Managed by Ansible — roles/media_ingest. Do not edit by hand.
+[Unit]
+Description=Check the media ingest collector for a hung upstream session
+
+[Timer]
+OnBootSec=4min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

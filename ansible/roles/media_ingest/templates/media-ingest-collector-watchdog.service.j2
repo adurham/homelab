@@ -1,0 +1,10 @@
+# Managed by Ansible — roles/media_ingest. Do not edit by hand.
+[Unit]
+Description=Media ingest collector watchdog (restart a hung upstream session)
+After=media-ingest-collector.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/media-ingest-collector-watchdog
+Nice=10
