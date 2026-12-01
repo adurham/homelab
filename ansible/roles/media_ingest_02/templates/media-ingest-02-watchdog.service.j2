@@ -1,0 +1,10 @@
+# Managed by Ansible — roles/media_ingest_02. Do not edit by hand.
+[Unit]
+Description=Media ingest 02 watchdog (keeps the sweep schedule armed)
+After=media-ingest-02.timer
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/media-ingest-02-watchdog
+Nice=10

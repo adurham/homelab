@@ -473,3 +473,35 @@
     enabled: true
     state: started
     daemon_reload: true
+
+# ─── Sweep-schedule watchdog ───────────────────────────────────────────────
+# Two ways this lane stops delivering with nothing looking broken: the timer is
+# stopped (the retired shim-era session guard used to stop it every two hours),
+# or a pass hangs in "activating" and no later pass is ever scheduled. The
+# watchdog re-arms the schedule and clears a stuck pass.
+- name: Install sweep-schedule watchdog script
+  ansible.builtin.copy:
+    src: collector_watchdog.sh
+    dest: /usr/local/sbin/media-ingest-02-watchdog
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Install sweep-schedule watchdog units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop:
+    - media-ingest-02-watchdog.service
+    - media-ingest-02-watchdog.timer
+  notify: Reload Systemd
+
+- name: Enable & Start sweep-schedule watchdog timer
+  ansible.builtin.systemd:
+    name: media-ingest-02-watchdog.timer
+    enabled: true
+    state: started
+    daemon_reload: true

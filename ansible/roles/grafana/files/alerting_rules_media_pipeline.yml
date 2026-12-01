@@ -511,6 +511,61 @@ groups:
       severity: critical
       pipeline: media
     isPaused: false
+  - uid: media_collector_disconnected
+    title: 'Media ingest: collector not attached upstream'
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: victoriametrics
+      model:
+        datasource:
+          type: prometheus
+          uid: victoriametrics
+        editorMode: code
+        expr: 'media_ingest_collector_connected'
+        instant: true
+        intervalMs: 1000
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 1
+            type: lt
+          operator:
+            type: and
+          query:
+            params:
+            - A
+          reducer:
+            type: last
+          type: query
+        datasource:
+          name: Expression
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        refId: C
+        type: threshold
+    noDataState: OK
+    execErrState: Error
+    for: 5m
+    annotations:
+      summary: 'Live collector on {{ $labels.instance }} is not attached to the source'
+      description: 'The poll loop is still ticking (so the heartbeat stays fresh) but catch_up is failing or the client is detached: media delivered now is not captured. The local watchdog restarts the collector after two 2-minute checks; if this alert is firing, the watchdog is not keeping up — read /var/log/media-ingest/watchdog.log.'
+    labels:
+      severity: critical
+      pipeline: media
+    isPaused: false
   - uid: media_sweep_stale
     title: 'Media ingest: reconcile sweep not running'
     condition: C

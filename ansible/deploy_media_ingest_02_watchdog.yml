@@ -1,0 +1,46 @@
+---
+# Deploy only the sweep-schedule watchdog for media-ingest-02.
+#
+# The full role run blocks on this lane: media-ingest-02.service is a oneshot
+# whose scrape can run for hours, and any task that starts it (or waits on the
+# unit) sits there until the pass ends. This play installs the watchdog pieces
+# without touching the running pass, so a watchdog fix can land mid-sweep.
+#
+# Usage:
+#   ansible-playbook -i inventory/proxmox.yml deploy_media_ingest_02_watchdog.yml
+
+- name: Deploy media-ingest-02 sweep-schedule watchdog
+  hosts: media_ingest_02
+  gather_facts: false
+  tasks:
+    - name: Install sweep-schedule watchdog script
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/roles/media_ingest_02/files/collector_watchdog.sh"
+        dest: /usr/local/sbin/media-ingest-02-watchdog
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Install sweep-schedule watchdog units
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/roles/media_ingest_02/templates/{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop:
+        - media-ingest-02-watchdog.service
+        - media-ingest-02-watchdog.timer
+      notify: Reload Systemd
+
+    - name: Enable & Start sweep-schedule watchdog timer
+      ansible.builtin.systemd:
+        name: media-ingest-02-watchdog.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: Reload Systemd
+      ansible.builtin.systemd:
+        daemon_reload: true

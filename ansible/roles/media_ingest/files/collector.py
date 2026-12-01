@@ -448,6 +448,10 @@ _metrics = {
     "media_ingest_park_failures_total": 0,      # gpg park attempt failed
     "media_ingest_captures_total": 0,           # live captures pushed
     "media_ingest_slow_captures_total": 0,      # reached us > SLOW_CAPTURE_S after it was sent
+    # 0 while the client is not actually attached upstream. The poll loop keeps
+    # ticking (and the heartbeat stays fresh) through a dead connection, so this
+    # is the gauge the watchdog and the alert act on.
+    "media_ingest_collector_connected": 0,
 }
 
 
@@ -709,8 +713,12 @@ async def main():
             await asyncio.sleep(POLL_INTERVAL)
             try:
                 await client.catch_up()
+                _metrics["media_ingest_collector_connected"] = 1
             except Exception as e:  # noqa: BLE001
+                _metrics["media_ingest_collector_connected"] = 0
                 log.debug("poll catch_up failed (will retry): %s", e)
+            if not client.is_connected():
+                _metrics["media_ingest_collector_connected"] = 0
             # Heartbeat + gauges once a minute, so a hung collector or a
             # filling staging dir is visible without waiting for a capture.
             if ingest_metrics.now() - last_beat >= 60:

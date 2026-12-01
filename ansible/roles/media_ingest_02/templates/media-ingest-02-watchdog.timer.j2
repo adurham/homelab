@@ -1,0 +1,11 @@
+# Managed by Ansible — roles/media_ingest_02. Do not edit by hand.
+[Unit]
+Description=Check the media ingest 02 sweep schedule every 5 minutes
+
+[Timer]
+OnBootSec=8min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
