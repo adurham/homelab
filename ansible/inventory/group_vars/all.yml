@@ -380,15 +380,37 @@ adguard_admin_password_hash: !vault |
           37346236646661326164346139376335376139633464393230663337653164343732663532303061
           35323532653036623830643833373365313935353239643661633266626132376435303933336337
           313731666639333832393836316266366338
+# Community lists from the AdGuard HostlistsRegistry (ids = registry filter ids).
+# Deliberately omitted: HaGeZi TIF (850k lines) — too big for the 1 GB resolver CTs.
 adguard_filters:
   - enabled: true
     url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt
     name: AdGuard DNS filter
     id: 1
-  - enabled: false
-    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_2.txt
-    name: AdAway Default Blocklist
-    id: 2
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_48.txt
+    name: HaGeZi's Pro Blocklist
+    id: 48
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_27.txt
+    name: OISD Blocklist Big
+    id: 27
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_18.txt
+    name: Phishing Army
+    id: 18
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_11.txt
+    name: Malicious URL Blocklist (URLHaus)
+    id: 11
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_3.txt
+    name: Peter Lowe's Blocklist
+    id: 3
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_7.txt
+    name: Perflyst and Dandelion Sprout's Smart-TV Blocklist
+    id: 7
 
 # --- DHCP (lan-dns-01 only) ---------------------------------------------------
 # dnsmasq is DHCP-only here (port=0 in the template); DNS is AdGuard.
