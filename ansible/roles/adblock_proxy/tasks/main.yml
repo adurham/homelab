@@ -459,8 +459,8 @@
   ansible.builtin.copy:
     dest: /etc/resolv.conf
     content: |
-      nameserver {{ ip_homeassistant }}
-      nameserver 1.1.1.1
+      nameserver {{ lan_dns_resolvers[0] }}
+      nameserver {{ lan_dns_resolvers[1] }}
     owner: root
     group: root
     mode: '0644'
@@ -481,7 +481,7 @@
         2. Discord ads are stripped transparently; Reddit tracking/ad
            domains (ads.reddit.com etc.) are blocked; DNS-level
            ad/tracker blocking is enforced via the existing AdGuard Home
-           instance (192.168.86.2, 7 blocklists) for every other app;
+           pair (CT130/131, 192.168.86.4 / .5) for every other app;
            all other apps' HTTPS traffic passes through as an opaque
            relay (no TLS interception outside discord.com/
            discordapp.net/discord.gg/discord.media/reddit.com/

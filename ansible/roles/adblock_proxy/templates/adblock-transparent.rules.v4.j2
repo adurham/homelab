@@ -106,7 +106,8 @@ COMMIT
 # ICMP echo to the LAN only, so the canary can tell "device is off" from
 # "device is up but resolving somewhere else". No TCP access is granted.
 -A OUTPUT -d {{ net_lan_range }} -p icmp --icmp-type echo-request -j ACCEPT
--A OUTPUT -d {{ ip_homeassistant }} -p udp --dport 53 -j ACCEPT
+-A OUTPUT -d {{ lan_dns_resolvers[0] }} -p udp --dport 53 -j ACCEPT
+-A OUTPUT -d {{ lan_dns_resolvers[1] }} -p udp --dport 53 -j ACCEPT
 # DNS resolution for this CT's own outbound lookups (apt, tailscale
 # control plane, blocklist-adjacent hostnames) — same AdGuard resolver
 # already configured in /etc/resolv.conf, covered by the rule above.
