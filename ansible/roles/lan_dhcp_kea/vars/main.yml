@@ -123,12 +123,15 @@ lan_dhcp_reservations:
     hostname: cam-233
     options:
       router: 192.168.86.56
+  # Original Switch 2 (the console that was held back for the hack lane). It ran
+  # gateway+DNS pinned to the forge while it was the exploit console. Pin removed
+  # 2026-12-04 so the console can go online normally again (it updates to 23.5.0
+  # on its next check, which is intended); the reservation stays so it keeps .28.
+  # The *new* dedicated hacker console must NOT get a plain lease — pin its MAC
+  # (gateway+DNS -> .56) before it ever joins the house SSID.
   - mac: 4c:30:6a:de:9f:01
     ip: 192.168.86.28
     hostname: switch2
-    options:
-      router: 192.168.86.56
-      dns: 192.168.86.56
   - mac: a2:cf:35:30:52:ab
     ip: 192.168.86.126
     hostname: oneplus-open
