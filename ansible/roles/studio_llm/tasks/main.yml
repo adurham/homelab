@@ -8,6 +8,17 @@
     studio_llm_env_sha: "{{ (studio_llm_env | to_json(sort_keys=True) ~ studio_llm_max_seqs ~ studio_llm_draft_block_size ~ studio_llm_max_tokens) | hash('sha1') | truncate(12, True, '') }}"
     studio_llm_release_id: "{{ (studio_llm_fork_commit ~ studio_llm_python ~ (studio_llm_extra_pip | join(',')) ~ lookup('ansible.builtin.file', 'constraints.txt')) | hash('sha1') | truncate(12, True, '') }}"
 
+- name: Capture what is running NOW, before this play changes anything (the rollback target)
+  ansible.builtin.shell: |
+    set -u
+    if [ -f {{ studio_llm_bin_dir }}/studio-llm.sh ]; then cp -p {{ studio_llm_bin_dir }}/studio-llm.sh {{ studio_llm_bin_dir }}/studio-llm.sh.prev; fi
+    if [ -f {{ studio_llm_bin_dir }}/studio-llm-canary.sh ]; then cp -p {{ studio_llm_bin_dir }}/studio-llm-canary.sh {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev; fi
+    readlink {{ studio_llm_dir }}/current 2>/dev/null || true
+  register: studio_llm_prev_release
+  changed_when: false
+  check_mode: false
+  when: (studio_llm_do_restart | default(false) | bool)
+
 - name: Directories
   ansible.builtin.file:
     path: "{{ item }}"

@@ -1,108 +1,123 @@
 ---
 # Read-only. Compares the live lane with the desired state and FAILS on drift or on a failed check. Never restarts anything.
-- name: Health endpoint
-  ansible.builtin.uri:
-    url: "http://127.0.0.1:{{ studio_llm_port }}/health"
-    return_content: true
-    timeout: 10
-  check_mode: false
-  register: studio_llm_health
+# A failed check must be RECORDED, not skipped past: ignore_errors would let the later "all passed" task run anyway.
+# Callers set studio_llm_verify_quiet=true (the restart step) to get a recorded result instead of a failed play.
+- name: Verify the lane (read-only)
+  block:
+    - name: Health endpoint
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ studio_llm_port }}/health"
+        return_content: true
+        timeout: 10
+      check_mode: false
+      register: studio_llm_health
 
-- name: The pinned model is the one loaded and ready
-  ansible.builtin.assert:
-    that:
-      - studio_llm_health.json.model_ready
-      - studio_llm_health.json.loaded_model == studio_llm_model_path
-    fail_msg: "loaded={{ studio_llm_health.json.loaded_model | default('none') }} ready={{ studio_llm_health.json.model_ready | default(false) }}"
+    - name: The pinned model is the one loaded and ready
+      ansible.builtin.assert:
+        that:
+          - studio_llm_health.json.model_ready
+          - studio_llm_health.json.loaded_model == studio_llm_model_path
+        fail_msg: "loaded={{ studio_llm_health.json.loaded_model | default('none') }} ready={{ studio_llm_health.json.model_ready | default(false) }}"
 
-- name: The server process carries the desired env, slots and drafter
-  ansible.builtin.shell: |
-    set -eu
-    set -o pipefail
-    PID=$(pgrep -f "mlx_vlm.server.*{{ studio_llm_port }}" | head -1)
-    [ -n "$PID" ] || { echo "no server process"; exit 1; }
-    ENV=$(ps -wwE -p "$PID" | tr ' ' '\n')
-    CMD=$(ps -o command= -p "$PID")
-    bad=""
-    {% for k, v in studio_llm_env | dictsort %}
-    echo "$ENV" | grep -qx {{ (k ~ '=' ~ v) | quote }} || bad="$bad {{ k }}"
-    {% endfor %}
-    echo "$ENV" | grep -q '^MLX_VLM_PIN_MODEL=' || bad="$bad MLX_VLM_PIN_MODEL"
-    echo "$CMD" | grep -q -- '--max-num-seqs {{ studio_llm_max_seqs }}' || bad="$bad max-num-seqs"
-    echo "$CMD" | grep -q -- '--draft-kind mtp' || bad="$bad draft-kind"
-    echo "$CMD" | grep -q -- '--draft-block-size {{ studio_llm_draft_block_size }}' || bad="$bad draft-block-size"
-    [ -z "$bad" ] || { echo "DRIFT:$bad"; exit 1; }
-    echo "process matches desired state"
-  args:
-    executable: /bin/bash
-  register: studio_llm_proc_check
-  check_mode: false
-  changed_when: false
+    - name: The server process carries the desired env, slots and drafter
+      ansible.builtin.shell: |
+        set -eu
+        set -o pipefail
+        PID=$(pgrep -f "mlx_vlm.server.*{{ studio_llm_port }}" | head -1)
+        [ -n "$PID" ] || { echo "no server process"; exit 1; }
+        ENV=$(ps -wwE -p "$PID" | tr ' ' '\n')
+        CMD=$(ps -o command= -p "$PID")
+        bad=""
+        {% for k, v in studio_llm_env | dictsort %}
+        echo "$ENV" | grep -qx {{ (k ~ '=' ~ v) | quote }} || bad="$bad {{ k }}"
+        {% endfor %}
+        echo "$ENV" | grep -q '^MLX_VLM_PIN_MODEL=' || bad="$bad MLX_VLM_PIN_MODEL"
+        echo "$CMD" | grep -q -- '--max-num-seqs {{ studio_llm_max_seqs }}' || bad="$bad max-num-seqs"
+        echo "$CMD" | grep -q -- '--draft-kind mtp' || bad="$bad draft-kind"
+        echo "$CMD" | grep -q -- '--draft-block-size {{ studio_llm_draft_block_size }}' || bad="$bad draft-block-size"
+        [ -z "$bad" ] || { echo "DRIFT:$bad"; exit 1; }
+        echo "process matches desired state"
+      args:
+        executable: /bin/bash
+      register: studio_llm_proc_check
+      check_mode: false
+      changed_when: false
 
-- name: The drafter loaded (no silent fallback to plain decoding)
-  ansible.builtin.shell: "set -o pipefail; grep -a 'Drafter ready; speculative decoding enabled' {{ studio_llm_log }} | tail -1 | cut -c1-19"
-  args:
-    executable: /bin/bash
-  register: studio_llm_drafter_line
-  check_mode: false
-  changed_when: false
-  failed_when: studio_llm_drafter_line.stdout | length == 0
+    - name: The drafter loaded (no silent fallback to plain decoding)
+      ansible.builtin.shell: "set -o pipefail; grep -a 'Drafter ready; speculative decoding enabled' {{ studio_llm_log }} | tail -1 | cut -c1-19"
+      args:
+        executable: /bin/bash
+      register: studio_llm_drafter_line
+      check_mode: false
+      changed_when: false
+      failed_when: studio_llm_drafter_line.stdout | length == 0
 
-- name: Wired memory limit is set
-  ansible.builtin.command: /usr/sbin/sysctl -n iogpu.wired_limit_mb
-  register: studio_llm_wired
-  check_mode: false
-  changed_when: false
-  failed_when: studio_llm_wired.stdout | int != studio_llm_wired_limit_mb | int
+    - name: Wired memory limit is set
+      ansible.builtin.command: /usr/sbin/sysctl -n iogpu.wired_limit_mb
+      register: studio_llm_wired
+      check_mode: false
+      changed_when: false
+      failed_when: studio_llm_wired.stdout | int != studio_llm_wired_limit_mb | int
 
-- name: A request naming any other model is refused and does not unload the live model
-  ansible.builtin.uri:
-    url: "http://127.0.0.1:{{ studio_llm_port }}/v1/chat/completions"
-    method: POST
-    body_format: json
-    body: {model: "gpt-4o", max_tokens: 5, messages: [{role: user, content: "hi"}]}
-    status_code: 404
-    timeout: 20
-  check_mode: false
+    - name: A request naming any other model is refused and does not unload the live model
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ studio_llm_port }}/v1/chat/completions"
+        method: POST
+        body_format: json
+        body: {model: "gpt-4o", max_tokens: 5, messages: [{role: user, content: "hi"}]}
+        status_code: 404
+        timeout: 20
+      check_mode: false
 
-- name: Still the same model afterwards
-  ansible.builtin.uri:
-    url: "http://127.0.0.1:{{ studio_llm_port }}/health"
-    return_content: true
-  check_mode: false
-  register: studio_llm_health2
-  failed_when: studio_llm_health2.json.loaded_model != studio_llm_model_path
+    - name: Still the same model afterwards
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ studio_llm_port }}/health"
+        return_content: true
+      check_mode: false
+      register: studio_llm_health2
+      failed_when: studio_llm_health2.json.loaded_model != studio_llm_model_path
 
-- name: Generation works (17*23)
-  ansible.builtin.uri:
-    url: "http://127.0.0.1:{{ studio_llm_port }}/v1/chat/completions"
-    method: POST
-    body_format: json
-    body:
-      model: "{{ studio_llm_model_path }}"
-      max_tokens: 100
-      temperature: 0.6
-      reasoning_effort: low
-      messages: [{role: user, content: "What is 17*23? Reply with only the number."}]
-    timeout: 120
-  check_mode: false
-  register: studio_llm_gen
-  failed_when: "'391' not in (studio_llm_gen.json.choices[0].message.content | default(''))"
+    - name: Generation works (17*23)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ studio_llm_port }}/v1/chat/completions"
+        method: POST
+        body_format: json
+        body:
+          model: "{{ studio_llm_model_path }}"
+          max_tokens: 100
+          temperature: 0.6
+          reasoning_effort: low
+          messages: [{role: user, content: "What is 17*23? Reply with only the number."}]
+        timeout: 120
+      check_mode: false
+      register: studio_llm_gen
+      failed_when: "'391' not in (studio_llm_gen.json.choices[0].message.content | default(''))"
 
-- name: Disk headroom
-  ansible.builtin.shell: "set -o pipefail; df -g {{ studio_llm_models_dir }} | awk 'NR==2 {print $4}'"
-  args:
-    executable: /bin/bash
-  check_mode: false
-  register: studio_llm_free_after
-  changed_when: false
+    - name: Disk headroom
+      ansible.builtin.shell: "set -o pipefail; df -g {{ studio_llm_models_dir }} | awk 'NR==2 {print $4}'"
+      args:
+        executable: /bin/bash
+      check_mode: false
+      register: studio_llm_free_after
+      changed_when: false
 
-- name: Record that every check passed
-  ansible.builtin.set_fact:
-    studio_llm_post_summary: "pass"
+    - name: Summary
+      ansible.builtin.debug:
+        msg: >-
+          OK: {{ studio_llm_health.json.loaded_model | basename }} ready, drafter loaded {{ studio_llm_drafter_line.stdout }},
+          wired limit {{ studio_llm_wired.stdout }}, other-model request refused, 17*23 answered, {{ studio_llm_free_after.stdout }} GB free.
 
-- name: Summary
-  ansible.builtin.debug:
-    msg: >-
-      OK: {{ studio_llm_health.json.loaded_model | basename }} ready, drafter loaded {{ studio_llm_drafter_line.stdout }},
-      wired limit {{ studio_llm_wired.stdout }}, other-model request refused, 17*23 answered, {{ studio_llm_free_after.stdout }} GB free.
+    - name: Record that every check passed
+      ansible.builtin.set_fact:
+        studio_llm_post_summary: "pass"
+  rescue:
+    - name: Record the failure
+      ansible.builtin.set_fact:
+        studio_llm_post_summary: "fail"
+    - name: Say which check failed
+      ansible.builtin.debug:
+        msg: "VERIFY FAILED at '{{ ansible_failed_task.name | default('?') }}': {{ ansible_failed_result.msg | default(ansible_failed_result.stdout | default('?')) }}"
+    - name: Fail the play unless the caller handles the result (restart step does)
+      ansible.builtin.fail:
+        msg: "Verify failed at '{{ ansible_failed_task.name | default('?') }}'"
+      when: not (studio_llm_verify_quiet | default(false) | bool)

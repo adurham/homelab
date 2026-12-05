@@ -1,15 +1,10 @@
 ---
 # Restart the lane at a quiet moment, and roll back to the previous release if it does not come up healthy.
 # Rollback = flip `current` back to the previous release and relaunch; the previous launcher is kept as .prev.
-- name: Remember what we are rolling back to
+# The rollback target (previous launcher, canary and release) was captured at the top of main.yml, BEFORE this play
+# templated the new launcher and flipped `current`. Capturing it here would copy the new launcher over itself.
+- name: Keep the previous run stamp
   ansible.builtin.shell: |
-    readlink {{ studio_llm_dir }}/current || true
-  register: studio_llm_prev_release
-  changed_when: false
-
-- name: Keep the previous launcher and env stamp
-  ansible.builtin.shell: |
-    cp -p {{ studio_llm_bin_dir }}/studio-llm.sh {{ studio_llm_bin_dir }}/studio-llm.sh.prev
     cp -p {{ studio_llm_dir }}/run/stamp.json {{ studio_llm_dir }}/run/stamp.prev.json 2>/dev/null || true
   changed_when: false
 
@@ -60,32 +55,44 @@
   when: studio_llm_ready.json is defined and studio_llm_ready.json.model_ready | default(false)
   failed_when: false
 
-- name: Post-restart verify (a failure here is caught below and triggers the rollback; it does not abort the play)
-  ansible.builtin.include_tasks:
-    file: verify.yml
-    apply:
-      ignore_errors: true
+- name: Reset the verify result (a stale 'pass' from earlier in this run must not count)
+  ansible.builtin.set_fact:
+    studio_llm_post_summary: ""
+
+- name: Post-restart verify (the result is recorded; a failure triggers the rollback below instead of aborting the play)
+  ansible.builtin.include_tasks: verify.yml
   vars:
     studio_llm_verify_quiet: true
 
 - name: Did the restarted lane pass every check?
   ansible.builtin.set_fact:
-    studio_llm_restart_healthy: "{{ studio_llm_post_summary is defined }}"
+    studio_llm_restart_healthy: "{{ studio_llm_post_summary == 'pass' }}"
 
 - name: Roll back if the restarted lane is not healthy
   when: not (studio_llm_restart_healthy | bool)
   block:
-    - name: Roll back launcher and release
+    - name: Roll back launcher, canary and release
       ansible.builtin.shell: |
         pkill -f "mlx_vlm.server.*{{ studio_llm_port }}" || true
         for i in $(seq 1 60); do pgrep -f "mlx_vlm.server.*{{ studio_llm_port }}" >/dev/null || break; sleep 1; done
         pgrep -f "mlx_vlm.server.*{{ studio_llm_port }}" >/dev/null && { pkill -9 -f "mlx_vlm.server.*{{ studio_llm_port }}"; sleep 3; }
-        cp -p {{ studio_llm_bin_dir }}/studio-llm.sh.prev {{ studio_llm_bin_dir }}/studio-llm.sh
+        [ -f {{ studio_llm_bin_dir }}/studio-llm.sh.prev ] && cp -p {{ studio_llm_bin_dir }}/studio-llm.sh.prev {{ studio_llm_bin_dir }}/studio-llm.sh
+        [ -f {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev ] && cp -p {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev {{ studio_llm_bin_dir }}/studio-llm-canary.sh
         {% if studio_llm_prev_release.stdout | length > 0 %}ln -sfn {{ studio_llm_prev_release.stdout }} {{ studio_llm_dir }}/current{% endif %}
 
         rmdir {{ studio_llm_state_dir }}/studio-llm.lock 2>/dev/null || true
         nohup /bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh >> {{ studio_llm_user_home }}/Library/Logs/studio-llm.cron.log 2>&1 &
       changed_when: true
+    - name: Is the rolled-back lane serving again?
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ studio_llm_port }}/health"
+        return_content: true
+        timeout: 5
+      register: studio_llm_rb_ready
+      until: studio_llm_rb_ready.json is defined and studio_llm_rb_ready.json.model_ready | default(false)
+      retries: 90
+      delay: 3
+      failed_when: false
     - name: Fail loudly
       ansible.builtin.fail:
-        msg: "The restarted lane was not healthy; rolled back to the previous launcher and release. Read {{ studio_llm_log }}."
+        msg: "The restarted lane was not healthy; rolled back to the previous launcher, canary and release (serving again: {{ studio_llm_rb_ready.json.model_ready | default(false) }}). Read {{ studio_llm_log }}."
