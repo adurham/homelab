@@ -18,6 +18,10 @@ studio_llm_fork_repo: "https://github.com/adurham/mlx-vlm.git"
 studio_llm_fork_tag: "v0.8.3+adurham.2"
 studio_llm_fork_commit: "b742871dbfd0f73f56906c4a107e837346ef56ee"        # the commit the tag must resolve to
 studio_llm_fork_version: "0.8.3+adurham.2"
+# The MTP drafter is split out of the weights by mlx_vlm/speculative code. Key it to the commit where that code last changed,
+# NOT to every fork release, or each scheduler-only release would trigger a pointless rebuild. Bump this only when a diff touches
+# mlx_vlm/speculative/ or mlx_vlm/models/ (git diff <old> <new> -- mlx_vlm/speculative mlx_vlm/models).
+studio_llm_drafter_code_commit: "36521f871f1b47ee500a3184b98c62a808e40e30"
 studio_llm_python: "3.12"
 studio_llm_extra_pip:                                                   # not pulled in by mlx-vlm itself, but Qwen4 needs them; versions come from files/constraints.txt
   - "xgrammar"

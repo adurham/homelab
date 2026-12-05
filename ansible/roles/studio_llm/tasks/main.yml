@@ -170,7 +170,7 @@
     out = "{{ studio_llm_drafter_path }}"
     cfg = json.load(open(src + "/config.json"))
     get_mtp_splitter(source_config=cfg).split(src, out)
-    open(out + "/.built-for", "w").write("{{ studio_llm_model_revision }}+{{ studio_llm_fork_commit }}")
+    open(out + "/.built-for", "w").write("{{ studio_llm_model_revision }}+{{ studio_llm_drafter_code_commit }}")
     PY
   when: not studio_llm_drafter_stamp.stat.exists
   register: studio_llm_drafter_built
@@ -183,10 +183,10 @@
 
 - name: Warn when the drafter is stale
   ansible.builtin.debug:
-    msg: "Drafter built-for '{{ studio_llm_drafter_built_for.content | default('') | b64decode }}' != wanted '{{ studio_llm_model_revision }}+{{ studio_llm_fork_commit }}'. Delete {{ studio_llm_drafter_path }} and re-run."
+    msg: "Drafter built-for '{{ studio_llm_drafter_built_for.content | default('') | b64decode }}' != wanted '{{ studio_llm_model_revision }}+{{ studio_llm_drafter_code_commit }}'. Delete {{ studio_llm_drafter_path }} and re-run."
   when: >-
     studio_llm_drafter_built_for.content is defined and
-    (studio_llm_drafter_built_for.content | b64decode) != (studio_llm_model_revision ~ '+' ~ studio_llm_fork_commit)
+    (studio_llm_drafter_built_for.content | b64decode) != (studio_llm_model_revision ~ '+' ~ studio_llm_drafter_code_commit)
 
 # ---------- launcher, canary, schedule ----------
 - name: Launcher
