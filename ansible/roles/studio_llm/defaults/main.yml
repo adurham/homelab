@@ -15,9 +15,9 @@ studio_llm_port: 52600
 
 # --- the serving code: an immutable tag of the fork, installed into a release dir keyed by the lock inputs ---
 studio_llm_fork_repo: "https://github.com/adurham/mlx-vlm.git"
-studio_llm_fork_tag: "v0.8.3+adurham.2"
-studio_llm_fork_commit: "b742871dbfd0f73f56906c4a107e837346ef56ee"        # the commit the tag must resolve to
-studio_llm_fork_version: "0.8.3+adurham.2"
+studio_llm_fork_tag: "v0.8.3+adurham.3"
+studio_llm_fork_commit: "8d78c0e1f1bdf5fff2560855ecde74bcdc8b39f1"        # the commit the tag must resolve to
+studio_llm_fork_version: "0.8.3+adurham.3"
 # The MTP drafter is split out of the weights by mlx_vlm/speculative code. Key it to the commit where that code last changed,
 # NOT to every fork release, or each scheduler-only release would trigger a pointless rebuild. Bump this only when a diff touches
 # mlx_vlm/speculative/ or mlx_vlm/models/ (git diff <old> <new> -- mlx_vlm/speculative mlx_vlm/models).
@@ -54,6 +54,10 @@ studio_llm_env:
   MLX_VLM_PREFILL_CAP_ACTIVE: "512"
   MLX_VLM_PRIORITY_QUEUE: "1"               # a user's streaming session is admitted before background jobs (waits of 60-150 s -> ~0)
   MLX_VLM_INTERACTIVE_RESERVE: "1"          # one slot is never taken by a background job
+  MLX_VLM_SHORT_RESERVE: "1"                # one background slot long jobs cannot take: short jobs (memory extraction) stop queueing behind 70-300 s reviews
+  MLX_VLM_SMALL_PROMPT_TOKENS: "1500"       # a background prompt this small is a short job
+  MLX_VLM_BG_MAX_WAIT_S: "25"               # any background request waiting longer than this is served next (Hermes' aux client gives up at 30 s)
+  MLX_VLM_CANCEL_ON_DISCONNECT: "1"         # drop or stop work for a client that has gone (12 requests / 14K tokens finished for nobody in 40 min)
   MLX_VLM_BG_DECODE_PER_PREFILL: "4"        # while only background rows decode, a user's cold prefill gets the GPU
   MLX_VLM_APC_CHECKPOINTS_PER_REQUEST: "3"  # one request stores at most 3 prefix snapshots (background rows store none)
   HF_HUB_OFFLINE: "1"                       # --trust-remote-code is on, so never let the server fetch code at runtime
