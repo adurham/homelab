@@ -15,9 +15,9 @@ studio_llm_port: 52600
 
 # --- the serving code: an immutable tag of the fork, installed into a release dir keyed by the lock inputs ---
 studio_llm_fork_repo: "https://github.com/adurham/mlx-vlm.git"
-studio_llm_fork_tag: "v0.8.3+adurham.1"
-studio_llm_fork_commit: "36521f871f1b47ee500a3184b98c62a808e40e30"        # the commit the tag must resolve to
-studio_llm_fork_version: "0.8.3+adurham.1"
+studio_llm_fork_tag: "v0.8.3+adurham.2"
+studio_llm_fork_commit: "b742871dbfd0f73f56906c4a107e837346ef56ee"        # the commit the tag must resolve to
+studio_llm_fork_version: "0.8.3+adurham.2"
 studio_llm_python: "3.12"
 studio_llm_extra_pip:                                                   # not pulled in by mlx-vlm itself, but Qwen4 needs them; versions come from files/constraints.txt
   - "xgrammar"
@@ -44,10 +44,14 @@ studio_llm_env:
   APC_ENABLED: "1"                          # prefix cache; off by default => every turn re-prefilled the whole prompt
   APC_DISK_ENABLED: "0"
   APC_MEMORY_MAX_GB: "16"
-  APC_CHECKPOINT_ENTRIES: "8"               # 2 lets concurrent sessions evict each other's system prompt
+  APC_CHECKPOINT_ENTRIES: "24"              # 2 lets sessions evict each other's system prompt; 8 was still churned by background jobs (42% of cold prefill time re-did a prompt already seen)
   APC_EXACT_MIN_TOKENS: "1024"              # 16 let tiny aux requests evict big prompts (12 tiny requests evicted a 16.6K prompt)
   MLX_VLM_DECODE_PER_PREFILL: "16"          # decoders keep a share of the GPU during a peer's prefill (9 -> ~31-39 tok/s)
   MLX_VLM_PREFILL_CAP_ACTIVE: "512"
+  MLX_VLM_PRIORITY_QUEUE: "1"               # a user's streaming session is admitted before background jobs (waits of 60-150 s -> ~0)
+  MLX_VLM_INTERACTIVE_RESERVE: "1"          # one slot is never taken by a background job
+  MLX_VLM_BG_DECODE_PER_PREFILL: "4"        # while only background rows decode, a user's cold prefill gets the GPU
+  MLX_VLM_APC_CHECKPOINTS_PER_REQUEST: "3"  # one request stores at most 3 prefix snapshots (background rows store none)
   HF_HUB_OFFLINE: "1"                       # --trust-remote-code is on, so never let the server fetch code at runtime
 
 # --- the other (multi-node) lane: it owns the GPU while it listens on these ---

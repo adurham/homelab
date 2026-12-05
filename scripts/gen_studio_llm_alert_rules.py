@@ -50,6 +50,13 @@ R = [
      "Each miss re-reads 15-60K tokens (13-50 s). Causes seen: snapshot slots evicted by tiny requests (APC_EXACT_MIN_TOKENS), too few "
      "slots (APC_CHECKPOINT_ENTRIES), or a prompt prefix that changes between turns. Check the volatile tier in agent/system_prompt.py.",
      "OK"),
+    ("studio_llm_interactive_wait", "A user's request waited for a slot on the local lane",
+     'hermes_local_lane_interactive_wait_seconds_6h{quantile="0.9"} > 20 and on(instance, job) hermes_local_lane_interactive_requests_6h >= 5',
+     "1h", "warning", "Streaming (user) requests are waiting more than 20 s for a slot (p90, last 6 h)",
+     "Every slot is held by something else. The server runs user sessions (stream=True) ahead of background jobs (stream=False) and keeps one "
+     "slot free for them (MLX_VLM_INTERACTIVE_RESERVE=1), so a long wait means several user sessions at once, or the lane is running a build "
+     "without the priority patch. Check class= and queue_wait= on the 'Prefill started' lines in ~/Library/Logs/studio-llm.log on macstudio-m4-1.",
+     "OK"),
     ("studio_llm_slow_decode", "Local lane decode is slow",
      "(hermes_local_lane_decode_tok_s{quantile=\"0.5\"} < bool 30)",
      "6h", "warning", "Median decode on the local lane is under 30 tok/s",
