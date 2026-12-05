@@ -123,6 +123,19 @@ lan_dhcp_reservations:
     hostname: cam-233
     options:
       router: 192.168.86.56
+  # Dedicated hack console: 2nd Switch 2, refurb, wifi MAC 98:e2:55:3d:1f:40,
+  # firmware 23.0.1 (held; 23.5.0 closes the FS escape). Pinned to the forge the
+  # same way the original was: gateway+DNS .56, and sw2hack-isolate.service on
+  # the forge DROPs everything it would forward off-subnet, so the console can
+  # reach the workstation on the LAN but never Nintendo. Never give this MAC a
+  # plain lease: one update check moves it to 23.5.0 and ends kaiHEN.
+  - mac: 98:e2:55:3d:1f:40
+    ip: 192.168.86.107
+    hostname: switch2-hack
+    options:
+      router: 192.168.86.56
+      dns: 192.168.86.56
+
   # Original Switch 2 (the console that was held back for the hack lane). It ran
   # gateway+DNS pinned to the forge while it was the exploit console. Pin removed
   # 2026-12-04 so the console can go online normally again (it updates to 23.5.0
