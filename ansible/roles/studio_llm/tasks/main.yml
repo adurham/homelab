@@ -6,7 +6,7 @@
 - name: Derived values
   ansible.builtin.set_fact:
     studio_llm_env_sha: "{{ (studio_llm_env | to_json(sort_keys=True) ~ studio_llm_max_seqs ~ studio_llm_draft_block_size ~ studio_llm_max_tokens) | hash('sha1') | truncate(12, True, '') }}"
-    studio_llm_release_id: "{{ (studio_llm_fork_commit ~ studio_llm_python ~ (studio_llm_extra_pip | join(',')) ) | hash('sha1') | truncate(12, True, '') }}"
+    studio_llm_release_id: "{{ (studio_llm_fork_commit ~ studio_llm_python ~ (studio_llm_extra_pip | join(',')) ~ lookup('ansible.builtin.file', 'constraints.txt')) | hash('sha1') | truncate(12, True, '') }}"
 
 - name: Directories
   ansible.builtin.file:
@@ -38,10 +38,17 @@
     creates: "{{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python"
   when: not studio_llm_release_stat.stat.exists
 
-- name: Install the fork at the pinned tag, plus Qwen4's extra deps
+- name: Ship the constraints file (exact versions of every dependency, taken from the venv the numbers were measured on)
+  ansible.builtin.copy:
+    src: constraints.txt
+    dest: "{{ studio_llm_dir }}/releases/constraints-{{ studio_llm_release_id }}.txt"
+    mode: "0644"
+
+- name: Install the fork at the pinned tag, plus Qwen4's extra deps, under the constraints file
   ansible.builtin.command:
     cmd: >-
       {{ studio_llm_uv }} pip install --python {{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python
+      --constraint {{ studio_llm_dir }}/releases/constraints-{{ studio_llm_release_id }}.txt
       "mlx-vlm @ git+{{ studio_llm_fork_repo }}@{{ studio_llm_fork_tag }}" {{ studio_llm_extra_pip | map('quote') | join(' ') }}
   when: not studio_llm_release_stat.stat.exists
   register: studio_llm_pip
@@ -82,6 +89,7 @@
   args:
     executable: /bin/bash
   register: studio_llm_free_gb
+  check_mode: false
   changed_when: false
 
 - name: Refuse to download weights without room
@@ -104,6 +112,7 @@
   args:
     executable: /bin/bash
   register: studio_llm_model_size
+  check_mode: false
   changed_when: false
   failed_when: studio_llm_model_size.stdout | int < (studio_llm_model_bytes | int * 0.95)
 
@@ -190,6 +199,7 @@
     print("match" if not bad else "drift:" + ",".join(bad))
     PY
   register: studio_llm_stamp_check
+  check_mode: false
   changed_when: false
 
 - name: Report whether a restart is needed (never restarts here)

@@ -5,6 +5,7 @@
     url: "http://127.0.0.1:{{ studio_llm_port }}/health"
     return_content: true
     timeout: 10
+  check_mode: false
   register: studio_llm_health
 
 - name: The pinned model is the one loaded and ready
@@ -35,6 +36,7 @@
   args:
     executable: /bin/bash
   register: studio_llm_proc_check
+  check_mode: false
   changed_when: false
 
 - name: The drafter loaded (no silent fallback to plain decoding)
@@ -42,12 +44,14 @@
   args:
     executable: /bin/bash
   register: studio_llm_drafter_line
+  check_mode: false
   changed_when: false
   failed_when: studio_llm_drafter_line.stdout | length == 0
 
 - name: Wired memory limit is set
   ansible.builtin.command: /usr/sbin/sysctl -n iogpu.wired_limit_mb
   register: studio_llm_wired
+  check_mode: false
   changed_when: false
   failed_when: studio_llm_wired.stdout | int != studio_llm_wired_limit_mb | int
 
@@ -59,11 +63,13 @@
     body: {model: "gpt-4o", max_tokens: 5, messages: [{role: user, content: "hi"}]}
     status_code: 404
     timeout: 20
+  check_mode: false
 
 - name: Still the same model afterwards
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ studio_llm_port }}/health"
     return_content: true
+  check_mode: false
   register: studio_llm_health2
   failed_when: studio_llm_health2.json.loaded_model != studio_llm_model_path
 
@@ -79,6 +85,7 @@
       reasoning_effort: low
       messages: [{role: user, content: "What is 17*23? Reply with only the number."}]
     timeout: 120
+  check_mode: false
   register: studio_llm_gen
   failed_when: "'391' not in (studio_llm_gen.json.choices[0].message.content | default(''))"
 
@@ -86,6 +93,7 @@
   ansible.builtin.shell: "set -o pipefail; df -g {{ studio_llm_models_dir }} | awk 'NR==2 {print $4}'"
   args:
     executable: /bin/bash
+  check_mode: false
   register: studio_llm_free_after
   changed_when: false
 

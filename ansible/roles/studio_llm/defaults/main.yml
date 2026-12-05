@@ -19,8 +19,8 @@ studio_llm_fork_tag: "v0.8.3+adurham.1"
 studio_llm_fork_commit: "36521f871f1b47ee500a3184b98c62a808e40e30"        # the commit the tag must resolve to
 studio_llm_fork_version: "0.8.3+adurham.1"
 studio_llm_python: "3.12"
-studio_llm_extra_pip:                                                   # not pulled in by mlx-vlm itself, but Qwen4 needs them
-  - "xgrammar==0.2.9"
+studio_llm_extra_pip:                                                   # not pulled in by mlx-vlm itself, but Qwen4 needs them; versions come from files/constraints.txt
+  - "xgrammar"
   - "tiktoken"
 studio_llm_uv: /opt/homebrew/bin/uv
 
@@ -49,6 +49,9 @@ studio_llm_env:
   MLX_VLM_DECODE_PER_PREFILL: "16"          # decoders keep a share of the GPU during a peer's prefill (9 -> ~31-39 tok/s)
   MLX_VLM_PREFILL_CAP_ACTIVE: "512"
   HF_HUB_OFFLINE: "1"                       # --trust-remote-code is on, so never let the server fetch code at runtime
+
+# --- the other (multi-node) lane: it owns the GPU while it listens on these ---
+studio_llm_other_lane_ports: [52415, 52416]
 
 # --- watchdog ---
 studio_llm_canary_idle_secs: 180

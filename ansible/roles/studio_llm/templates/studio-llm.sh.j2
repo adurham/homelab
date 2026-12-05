@@ -7,7 +7,7 @@
 #  * single-flight lock: @reboot and the first watchdog tick cannot both load the model
 #  * hold file: {{ studio_llm_state_dir }}/hold-local-llm stops the lane (game streaming; the other lane sets it)
 #  * no-op if something already answers on the port
-#  * refuses to start while the other (multi-node) lane is resident: checked by its PID file, not by matching text in
+#  * refuses to start while the other (multi-node) lane is resident: checked by its LISTEN ports, not by matching text in
 #    command lines (a string match trips on any process whose argv merely mentions the model directory)
 #  * only the pinned model can be served (MLX_VLM_PIN_MODEL): a request naming another model is a 404, never a model swap
 set -u
@@ -38,8 +38,8 @@ if curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
   exit 0
 fi
 
-# the multi-node lane writes its PID here; alive => it owns the GPU
-if [ -f "$STATE/{{ 'ex' }}o.pid" ] && kill -0 "$(cat "$STATE/{{ 'ex' }}o.pid" 2>/dev/null)" 2>/dev/null; then
+# the multi-node lane owns the GPU iff it is LISTENING on its ports (a pid file goes stale and pids get reused)
+if /usr/sbin/lsof -nP -iTCP:{{ studio_llm_other_lane_ports | join(' -iTCP:') }} -sTCP:LISTEN >/dev/null 2>&1; then
   echo "$(date '+%F %T') multi-node lane active - not starting local model" >>"$LOG"
   exit 0
 fi
