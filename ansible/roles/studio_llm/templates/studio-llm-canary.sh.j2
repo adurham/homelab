@@ -1,0 +1,42 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Liveness + generation canary for the Studio local lane.
+#  * /v1/models proves the HTTP server is up, nothing more.
+#  * a GENERATION probe queues behind live work and can time out on a healthy server, so it only runs when the lane
+#    has been idle for IDLE_SECS.
+export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+PORT={{ studio_llm_port }}
+LOG="{{ studio_llm_log }}"
+IDLE_SECS=${IDLE_SECS:-{{ studio_llm_canary_idle_secs }}}
+
+if ! curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
+  echo "$(date '+%F %T') canary: no answer on :$PORT" >>"$LOG"
+  exit 1
+fi
+
+last=$(grep 'Request completed' "$LOG" | tail -1 | cut -c1-19)
+now=$(date '+%Y-%m-%d %H:%M:%S')
+last_s=$(date -j -f '%Y-%m-%d %H:%M:%S' "$last" '+%s' 2>/dev/null || echo 0)
+now_s=$(date -j -f '%Y-%m-%d %H:%M:%S' "$now" '+%s' 2>/dev/null || echo 0)
+if [ "$last" != "" ] && [ $((now_s - last_s)) -lt "$IDLE_SECS" ]; then
+  exit 0   # busy: liveness was enough, a generation probe would just queue
+fi
+
+TOK=$({{ studio_llm_dir }}/current/bin/python - <<'PY' 2>/dev/null
+import json, urllib.request
+r = urllib.request.Request("http://127.0.0.1:{{ studio_llm_port }}/v1/chat/completions",
+    data=json.dumps({"model": "{{ studio_llm_model_path }}",
+                     "messages": [{"role": "user", "content": "Say OK"}],
+                     "max_tokens": 2, "temperature": 0, "reasoning_effort": "off"}).encode(),
+    headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(r, timeout=120) as x:
+    d = json.loads(x.read())
+print((d["choices"][0]["message"].get("content") or "").strip()[:16])
+PY
+)
+if [ -n "$TOK" ]; then
+  echo "canary ok (idle probe): $TOK" >>"$LOG"
+  exit 0
+fi
+echo "$(date '+%F %T') canary: idle but generation failed" >>"$LOG"
+exit 1

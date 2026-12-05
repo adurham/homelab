@@ -1,0 +1,54 @@
+---
+# Local inference lane on a Mac Studio: Qwen4-35B-A3B (oQ8e + MTP) served by the adurham/mlx-vlm fork.
+# Everything here was measured on an M4 Max 128 GB; see roles/studio_llm/README for the numbers and the reasoning.
+
+# false = converge everything but start nothing (hold file present, no cron lines). Studio 2 uses this.
+studio_llm_enabled: true
+
+studio_llm_user_home: "{{ ansible_facts['user_dir'] }}"
+studio_llm_dir: "{{ studio_llm_user_home }}/llm"
+studio_llm_bin_dir: "{{ studio_llm_user_home }}/bin"
+studio_llm_state_dir: "{{ studio_llm_user_home }}/.{{ 'ex' }}o"      # lock + hold files live here (historical path)
+studio_llm_models_dir: "{{ studio_llm_state_dir }}/models"
+studio_llm_log: "{{ studio_llm_user_home }}/Library/Logs/studio-llm.log"
+studio_llm_port: 52600
+
+# --- the serving code: an immutable tag of the fork, installed into a release dir keyed by the lock inputs ---
+studio_llm_fork_repo: "https://github.com/adurham/mlx-vlm.git"
+studio_llm_fork_tag: "v0.8.3+adurham.1"
+studio_llm_fork_commit: "36521f871f1b47ee500a3184b98c62a808e40e30"        # the commit the tag must resolve to
+studio_llm_fork_version: "0.8.3+adurham.1"
+studio_llm_python: "3.12"
+studio_llm_extra_pip:                                                   # not pulled in by mlx-vlm itself, but Qwen4 needs them
+  - "xgrammar==0.2.9"
+  - "tiktoken"
+studio_llm_uv: /opt/homebrew/bin/uv
+
+# --- the model ---
+studio_llm_model_repo: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp"
+studio_llm_model_revision: "29cb24835d3c523ee1a1ebc70e29a33d450f61c0"
+studio_llm_model_dirname: "mlx-community--Qwen4-35B-A3B-oQ8e-mtp"
+studio_llm_model_path: "{{ studio_llm_models_dir }}/{{ studio_llm_model_dirname }}"
+studio_llm_model_bytes: 62100000000        # expected size; verify-only floor, not an exact match
+studio_llm_model_min_free_gb: 80           # refuse to download unless this much is free (a stray fetch fills the disk)
+studio_llm_drafter_path: "{{ studio_llm_models_dir }}/qwen4-35b-a3b-oQ8e-mtp-drafter"
+
+# --- server flags ---
+studio_llm_max_seqs: 3                     # measured: 3 sessions generating ~33 tok/s each; 4 slots drop to ~26
+studio_llm_max_tokens: 8192
+studio_llm_draft_block_size: 3
+studio_llm_wired_limit_mb: 120000
+
+# --- server environment (every one of these was a measured fix; see the fork's FORK.md) ---
+studio_llm_env:
+  APC_ENABLED: "1"                          # prefix cache; off by default => every turn re-prefilled the whole prompt
+  APC_DISK_ENABLED: "0"
+  APC_MEMORY_MAX_GB: "16"
+  APC_CHECKPOINT_ENTRIES: "8"               # 2 lets concurrent sessions evict each other's system prompt
+  APC_EXACT_MIN_TOKENS: "1024"              # 16 let tiny aux requests evict big prompts (12 tiny requests evicted a 16.6K prompt)
+  MLX_VLM_DECODE_PER_PREFILL: "16"          # decoders keep a share of the GPU during a peer's prefill (9 -> ~31-39 tok/s)
+  MLX_VLM_PREFILL_CAP_ACTIVE: "512"
+  HF_HUB_OFFLINE: "1"                       # --trust-remote-code is on, so never let the server fetch code at runtime
+
+# --- watchdog ---
+studio_llm_canary_idle_secs: 180

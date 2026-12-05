@@ -1,0 +1,72 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Studio local inference: Qwen4-35B-A3B oQ8e-mtp (35B MoE, ~3.8B active) via the adurham/mlx-vlm fork {{ studio_llm_fork_version }}.
+# MLX-native by policy (no llama.cpp/GGUF). OpenAI-compatible on :{{ studio_llm_port }}.
+#
+# Guards:
+#  * single-flight lock: @reboot and the first watchdog tick cannot both load the model
+#  * hold file: {{ studio_llm_state_dir }}/hold-local-llm stops the lane (game streaming; the other lane sets it)
+#  * no-op if something already answers on the port
+#  * refuses to start while the other (multi-node) lane is resident: checked by its PID file, not by matching text in
+#    command lines (a string match trips on any process whose argv merely mentions the model directory)
+#  * only the pinned model can be served (MLX_VLM_PIN_MODEL): a request naming another model is a 404, never a model swap
+set -u
+export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+RELEASE="{{ studio_llm_dir }}/current"
+PY="$RELEASE/bin/python"
+MODEL="{{ studio_llm_model_path }}"
+DRAFTER="{{ studio_llm_drafter_path }}"
+PORT={{ studio_llm_port }}
+LOG="{{ studio_llm_log }}"
+STATE="{{ studio_llm_state_dir }}"
+HOLD="$STATE/hold-local-llm"
+LOCK="$STATE/studio-llm.lock"
+
+if ! mkdir "$LOCK" 2>/dev/null; then
+  echo "$(date '+%F %T') another start is in flight - exiting" >>"$LOG"
+  exit 0
+fi
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+
+if [ -f "$HOLD" ]; then
+  echo "$(date '+%F %T') hold file present - not starting" >>"$LOG"
+  exit 0
+fi
+
+if curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
+  echo "$(date '+%F %T') already serving on :$PORT" >>"$LOG"
+  exit 0
+fi
+
+# the multi-node lane writes its PID here; alive => it owns the GPU
+if [ -f "$STATE/{{ 'ex' }}o.pid" ] && kill -0 "$(cat "$STATE/{{ 'ex' }}o.pid" 2>/dev/null)" 2>/dev/null; then
+  echo "$(date '+%F %T') multi-node lane active - not starting local model" >>"$LOG"
+  exit 0
+fi
+
+if [ "$(/usr/sbin/sysctl -n iogpu.wired_limit_mb)" != "{{ studio_llm_wired_limit_mb }}" ]; then
+  sudo -n /usr/sbin/sysctl iogpu.wired_limit_mb={{ studio_llm_wired_limit_mb }} || echo "WARN: could not set wired limit" >&2
+fi
+
+# stamp: what this process was started from, so a read-only verify can compare it with the desired state
+mkdir -p "{{ studio_llm_dir }}/run"
+cat > "{{ studio_llm_dir }}/run/stamp.json" <<STAMP
+{"started":"$(date '+%F %T')","release":"$(readlink "$RELEASE")","fork_commit":"{{ studio_llm_fork_commit }}","fork_version":"{{ studio_llm_fork_version }}","model_revision":"{{ studio_llm_model_revision }}","env_sha":"{{ studio_llm_env_sha }}","max_seqs":{{ studio_llm_max_seqs }},"draft_block":{{ studio_llm_draft_block_size }}}
+STAMP
+
+export MLX_VLM_PIN_MODEL="$MODEL"
+{% for k, v in studio_llm_env | dictsort %}
+export {{ k }}={{ v | quote }}
+{% endfor %}
+
+exec "$PY" -m mlx_vlm.server \
+  --model "$MODEL" \
+  --host 0.0.0.0 \
+  --port "$PORT" \
+  --max-tokens {{ studio_llm_max_tokens }} \
+  --max-num-seqs {{ studio_llm_max_seqs }} \
+  --draft-model "$DRAFTER" \
+  --draft-kind mtp \
+  --draft-block-size {{ studio_llm_draft_block_size }} \
+  --trust-remote-code \
+  >>"$LOG" 2>&1

@@ -1,0 +1,26 @@
+---
+# Local-inference lane on the Mac Studios (Qwen4-35B-A3B + the adurham/mlx-vlm fork).
+#
+#   # converge (never restarts the running server; reports whether a restart is needed, then verifies read-only):
+#   ansible-playbook ansible/deploy_studio_llm.yml
+#   # see what would change without touching anything:
+#   ansible-playbook ansible/deploy_studio_llm.yml --check --diff
+#   # restart at a quiet moment with automatic rollback (only when the report says a restart is needed):
+#   ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_do_restart=true --limit studio-1
+#   # one-time root step (sudoers for the wired-memory sysctl + log rotation); needs Adam's sudo password:
+#   ansible-playbook ansible/deploy_studio_llm.yml --tags bootstrap -K
+#
+# studio-2 is a test box: it converges the whole role but with studio_llm_enabled=false (hold file, no cron, nothing started).
+- name: One-time root bootstrap
+  hosts: mac_studios
+  gather_facts: true
+  tags: [bootstrap, never]
+  roles:
+    - studio_llm_bootstrap
+
+- name: Converge the local-inference lane
+  hosts: mac_studios
+  gather_facts: true
+  serial: 1
+  roles:
+    - studio_llm

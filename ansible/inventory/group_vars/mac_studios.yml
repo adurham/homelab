@@ -1,0 +1,10 @@
+---
+# Connection settings for the two Mac Studios (group `mac_studios` in inventory/mac_studios.yml). They must live HERE,
+# not in the inventory file's vars: block: inventory-file group vars rank below group_vars/all.yml, which pins
+# ansible_user: root (wrong for the Macs).
+#
+# Direct over Tailscale with the fleet key; no jump host. The Studios have no passwordless sudo.
+ansible_user: adam.durham
+ansible_ssh_private_key_file: ~/.ssh/id_mac_fleet
+ansible_ssh_common_args: '-o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes'
+ansible_python_interpreter: /usr/bin/python3

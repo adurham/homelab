@@ -1,0 +1,18 @@
+---
+# The two Mac Studio M4 Max (128 GB) nodes. Reached directly over Tailscale as adam.durham with the fleet key.
+#
+# studio-1 is the production local-inference lane (:52600, serves Hermes).
+# studio-2 is a TEST box that normally hosts the OOT/Bloodborne game rigs. It converges the full role so the setup is
+# proven reproducible and so upgrades land there first, but with studio_llm_enabled=false: no cron lines, hold file
+# present, nothing is started. Flip the var to make it a second node (Adam: "not yet").
+all:
+  children:
+    mac_studios:
+      # connection settings live in inventory/group_vars/mac_studios.yml (all.yml pins ansible_user: root and outranks vars: here)
+      hosts:
+        studio-1:
+          ansible_host: 100.91.246.26
+          studio_llm_enabled: true
+        studio-2:
+          ansible_host: 100.66.38.13
+          studio_llm_enabled: false

@@ -1,0 +1,208 @@
+---
+# Converges the Studio local-inference lane. Never restarts the running server by itself: a change to the release, the
+# launcher or the env only moves the symlink / rewrites files and flags `studio_llm_restart_needed`; the restart is the
+# separate, quiet-moment, auto-rolling-back step in tasks/restart.yml (run with -e studio_llm_do_restart=true).
+
+- name: Derived values
+  ansible.builtin.set_fact:
+    studio_llm_env_sha: "{{ (studio_llm_env | to_json(sort_keys=True) ~ studio_llm_max_seqs ~ studio_llm_draft_block_size ~ studio_llm_max_tokens) | hash('sha1') | truncate(12, True, '') }}"
+    studio_llm_release_id: "{{ (studio_llm_fork_commit ~ studio_llm_python ~ (studio_llm_extra_pip | join(',')) ) | hash('sha1') | truncate(12, True, '') }}"
+
+- name: Directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ studio_llm_dir }}"
+    - "{{ studio_llm_dir }}/releases"
+    - "{{ studio_llm_dir }}/run"
+    - "{{ studio_llm_bin_dir }}"
+    - "{{ studio_llm_state_dir }}"
+    - "{{ studio_llm_models_dir }}"
+
+- name: Log directory exists (a system directory, so create if missing and never change its mode)
+  ansible.builtin.command:
+    cmd: "mkdir -p {{ studio_llm_log | dirname | quote }}"
+    creates: "{{ studio_llm_log | dirname }}"
+
+# ---------- release (never mutate the live venv) ----------
+- name: Does this release already exist?
+  ansible.builtin.stat:
+    path: "{{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python"
+  register: studio_llm_release_stat
+
+- name: Build the release venv
+  ansible.builtin.command:
+    cmd: "{{ studio_llm_uv }} venv {{ studio_llm_dir }}/releases/{{ studio_llm_release_id }} --python {{ studio_llm_python }}"
+    creates: "{{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python"
+  when: not studio_llm_release_stat.stat.exists
+
+- name: Install the fork at the pinned tag, plus Qwen4's extra deps
+  ansible.builtin.command:
+    cmd: >-
+      {{ studio_llm_uv }} pip install --python {{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python
+      "mlx-vlm @ git+{{ studio_llm_fork_repo }}@{{ studio_llm_fork_tag }}" {{ studio_llm_extra_pip | map('quote') | join(' ') }}
+  when: not studio_llm_release_stat.stat.exists
+  register: studio_llm_pip
+
+- name: The installed build must be exactly the pinned commit and version
+  ansible.builtin.shell: |
+    set -eu
+    P={{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python
+    "$P" - <<'PY'
+    import importlib.metadata as m, json, sys
+    d = m.distribution("mlx-vlm")
+    ver = d.version
+    url = json.loads(d.read_text("direct_url.json") or "{}")
+    commit = (url.get("vcs_info") or {}).get("commit_id", "")
+    ok = ver == "{{ studio_llm_fork_version }}" and commit == "{{ studio_llm_fork_commit }}"
+    print(f"mlx-vlm {ver} commit {commit} ok={ok}")
+    sys.exit(0 if ok else 1)
+    PY
+  changed_when: false
+  register: studio_llm_build_check
+
+- name: Point `current` at this release
+  ansible.builtin.file:
+    src: "{{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}"
+    dest: "{{ studio_llm_dir }}/current"
+    state: link
+    force: true
+  register: studio_llm_link
+
+# ---------- weights (verify-only; download only if absent and there is room) ----------
+- name: Model files present?
+  ansible.builtin.stat:
+    path: "{{ studio_llm_model_path }}/model.safetensors.index.json"
+  register: studio_llm_model_stat
+
+- name: Free disk (GB) on the models volume
+  ansible.builtin.shell: "set -o pipefail; df -g {{ studio_llm_models_dir }} | awk 'NR==2 {print $4}'"
+  args:
+    executable: /bin/bash
+  register: studio_llm_free_gb
+  changed_when: false
+
+- name: Refuse to download weights without room
+  ansible.builtin.assert:
+    that: studio_llm_free_gb.stdout | int >= studio_llm_model_min_free_gb
+    fail_msg: "Model is missing and only {{ studio_llm_free_gb.stdout }} GB is free (need {{ studio_llm_model_min_free_gb }}). Free space by hand first."
+  when: not studio_llm_model_stat.stat.exists
+
+- name: Download the pinned model revision
+  ansible.builtin.command:
+    cmd: >-
+      {{ studio_llm_dir }}/current/bin/python -m huggingface_hub.commands.huggingface_cli download
+      {{ studio_llm_model_repo }} --revision {{ studio_llm_model_revision }} --local-dir {{ studio_llm_model_path }}
+  environment:
+    HF_HUB_OFFLINE: "0"
+  when: not studio_llm_model_stat.stat.exists
+
+- name: Weights must be the expected size (cheap integrity floor)
+  ansible.builtin.shell: "set -o pipefail; du -sk {{ studio_llm_model_path }} | awk '{print $1*1024}'"
+  args:
+    executable: /bin/bash
+  register: studio_llm_model_size
+  changed_when: false
+  failed_when: studio_llm_model_size.stdout | int < (studio_llm_model_bytes | int * 0.95)
+
+# ---------- drafter (derived from the weights; keyed to model revision + fork commit) ----------
+- name: Drafter stamp
+  ansible.builtin.stat:
+    path: "{{ studio_llm_drafter_path }}/.built-for"
+  register: studio_llm_drafter_stamp
+
+- name: Split the MTP drafter out of the weights
+  ansible.builtin.shell: |
+    set -eu
+    {{ studio_llm_dir }}/current/bin/python - <<'PY'
+    import json, os
+    from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
+    src = "{{ studio_llm_model_path }}"
+    out = "{{ studio_llm_drafter_path }}"
+    cfg = json.load(open(src + "/config.json"))
+    get_mtp_splitter(source_config=cfg).split(src, out)
+    open(out + "/.built-for", "w").write("{{ studio_llm_model_revision }}+{{ studio_llm_fork_commit }}")
+    PY
+  when: not studio_llm_drafter_stamp.stat.exists
+  register: studio_llm_drafter_built
+
+- name: Is the existing drafter built for this model revision and fork commit?
+  ansible.builtin.slurp:
+    src: "{{ studio_llm_drafter_path }}/.built-for"
+  register: studio_llm_drafter_built_for
+  failed_when: false
+
+- name: Warn when the drafter is stale
+  ansible.builtin.debug:
+    msg: "Drafter built-for '{{ studio_llm_drafter_built_for.content | default('') | b64decode }}' != wanted '{{ studio_llm_model_revision }}+{{ studio_llm_fork_commit }}'. Delete {{ studio_llm_drafter_path }} and re-run."
+  when: >-
+    studio_llm_drafter_built_for.content is defined and
+    (studio_llm_drafter_built_for.content | b64decode) != (studio_llm_model_revision ~ '+' ~ studio_llm_fork_commit)
+
+# ---------- launcher, canary, schedule ----------
+- name: Launcher
+  ansible.builtin.template:
+    src: studio-llm.sh.j2
+    dest: "{{ studio_llm_bin_dir }}/studio-llm.sh"
+    mode: "0755"
+  register: studio_llm_launcher
+
+- name: Canary
+  ansible.builtin.template:
+    src: studio-llm-canary.sh.j2
+    dest: "{{ studio_llm_bin_dir }}/studio-llm-canary.sh"
+    mode: "0755"
+
+- name: Hold file (present when the lane is disabled on this host)
+  ansible.builtin.file:
+    path: "{{ studio_llm_state_dir }}/hold-local-llm"
+    state: "{{ 'absent' if (studio_llm_enabled | bool) else 'touch' }}"
+    mode: "0644"
+    modification_time: preserve
+    access_time: preserve
+
+- name: Start at boot
+  ansible.builtin.cron:
+    name: studio-llm start at boot
+    special_time: reboot
+    job: "nohup /bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh >> {{ studio_llm_user_home }}/Library/Logs/studio-llm.cron.log 2>&1 &"
+    state: "{{ 'present' if (studio_llm_enabled | bool) else 'absent' }}"
+
+- name: Watchdog every 5 minutes
+  ansible.builtin.cron:
+    name: studio-llm watchdog
+    minute: "*/5"
+    job: "{{ studio_llm_bin_dir }}/studio-llm-canary.sh || nohup /bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh >> {{ studio_llm_user_home }}/Library/Logs/studio-llm.cron.log 2>&1 &"
+    state: "{{ 'present' if (studio_llm_enabled | bool) else 'absent' }}"
+
+- name: Does the running server match the desired state? (stamp vs desired)
+  ansible.builtin.shell: |
+    S={{ studio_llm_dir }}/run/stamp.json
+    [ -f "$S" ] || { echo "no-stamp"; exit 0; }
+    python3 - "$S" <<'PY'
+    import json, sys
+    s = json.load(open(sys.argv[1]))
+    want = {"fork_commit": "{{ studio_llm_fork_commit }}", "model_revision": "{{ studio_llm_model_revision }}", "env_sha": "{{ studio_llm_env_sha }}",
+            "max_seqs": {{ studio_llm_max_seqs }}, "draft_block": {{ studio_llm_draft_block_size }}}
+    bad = [k for k, v in want.items() if s.get(k) != v]
+    print("match" if not bad else "drift:" + ",".join(bad))
+    PY
+  register: studio_llm_stamp_check
+  changed_when: false
+
+- name: Report whether a restart is needed (never restarts here)
+  ansible.builtin.debug:
+    msg: >-
+      running server vs desired: {{ studio_llm_stamp_check.stdout }}.
+      {% if (studio_llm_enabled | bool) and studio_llm_stamp_check.stdout != 'match' %}A RESTART IS NEEDED: run the restart step (-e studio_llm_do_restart=true) at a quiet moment.{% endif %}
+
+- name: Restart step (quiet-moment, with rollback)
+  ansible.builtin.include_tasks: restart.yml
+  when: (studio_llm_enabled | bool) and (studio_llm_do_restart | default(false) | bool)
+
+# ---------- read-only verify: always runs ----------
+- name: Verify
+  ansible.builtin.include_tasks: verify.yml
+  when: studio_llm_enabled | bool

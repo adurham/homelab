@@ -1,0 +1,35 @@
+---
+# ONE-TIME root bootstrap for a Mac Studio, run by Adam: ansible-playbook ... deploy_studio_llm_bootstrap.yml -K
+# (the Studios have no passwordless sudo, so this cannot run unattended).
+#
+# 1. sudoers drop-in for EXACTLY the wired-memory sysctl. The launcher runs `sudo -n /usr/sbin/sysctl iogpu.wired_limit_mb=N`
+#    on every start, because that setting resets on reboot: a hand-set value does not persist.
+# 2. newsyslog rule: macOS has no logrotate, and the server log grows without bound.
+- name: Sudoers drop-in for the wired limit only
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/studio-llm
+    owner: root
+    group: wheel
+    mode: "0440"
+    content: |
+      # {{ ansible_managed }}
+      {{ ansible_user }} ALL=(root) NOPASSWD: /usr/sbin/sysctl iogpu.wired_limit_mb={{ studio_llm_wired_limit_mb | default(120000) }}
+    validate: /usr/sbin/visudo -cf %s
+  become: true
+
+- name: Rotate the server log
+  ansible.builtin.copy:
+    dest: /etc/newsyslog.d/studio-llm.conf
+    owner: root
+    group: wheel
+    mode: "0644"
+    content: |
+      # logfilename                                  [owner:group]   mode count size(KB) when flags
+      /Users/{{ ansible_user }}/Library/Logs/studio-llm.log  {{ ansible_user }}:staff  644  7  51200  *  NJ
+      /Users/{{ ansible_user }}/Library/Logs/studio-llm.cron.log  {{ ansible_user }}:staff  644  3  5120  *  NJ
+  become: true
+
+- name: Apply the wired limit right now
+  ansible.builtin.command: /usr/sbin/sysctl iogpu.wired_limit_mb={{ studio_llm_wired_limit_mb | default(120000) }}
+  become: true
+  changed_when: true
