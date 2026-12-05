@@ -1,0 +1,41 @@
+---
+# Provision JUST the local-inference-lane alert rules on the Grafana pair, one node at a time.
+#
+# Why not deploy_grafana_rules.yml: that includes the whole grafana role (Go install, plugins, ...). This pushes the one
+# generated file (scripts/gen_studio_llm_alert_rules.py -> roles/grafana/files/alerting_rules_studio_llm.yml) to the same
+# path the role uses, so the role stays idempotent against it, and restarts Grafana only on the node that changed.
+#
+#   ansible-playbook ansible/deploy_studio_llm_rules.yml --check --diff
+#   ansible-playbook ansible/deploy_studio_llm_rules.yml
+- name: Provision the studio-llm alert rules
+  hosts: grafana
+  gather_facts: false
+  serial: 1
+  tasks:
+    - name: Alert rules file
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/roles/grafana/files/alerting_rules_studio_llm.yml"
+        dest: /etc/grafana/provisioning/alerting/rules_studio_llm.yml
+        mode: '0644'
+      notify: Restart Grafana
+
+    # Run the restart now, on this node, so the next node is never touched while this one is down.
+    - name: Apply the restart before moving to the next node
+      ansible.builtin.meta: flush_handlers
+
+    - name: Grafana answers before the other node is touched
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/api/health
+        status_code: 200
+      register: studio_llm_grafana_health
+      until: studio_llm_grafana_health.status == 200
+      retries: 20
+      delay: 3
+      changed_when: false
+      check_mode: false
+
+  handlers:
+    - name: Restart Grafana
+      ansible.builtin.service:
+        name: grafana-server
+        state: restarted
