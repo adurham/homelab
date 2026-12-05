@@ -4,9 +4,29 @@
 # separate, quiet-moment, auto-rolling-back step in tasks/restart.yml (run with -e studio_llm_do_restart=true).
 
 - name: Derived values
+  tags: [always]
   ansible.builtin.set_fact:
     studio_llm_env_sha: "{{ (studio_llm_env | to_json(sort_keys=True) ~ studio_llm_max_seqs ~ studio_llm_draft_block_size ~ studio_llm_max_tokens) | hash('sha1') | truncate(12, True, '') }}"
     studio_llm_release_id: "{{ (studio_llm_fork_commit ~ studio_llm_python ~ (studio_llm_extra_pip | join(',')) ~ lookup('ansible.builtin.file', 'constraints.txt')) | hash('sha1') | truncate(12, True, '') }}"
+
+# An unmanaged launcher guards on `pgrep -f "<name of the other lane>|mlx_lm.server"`, a text match on ANY command line. The
+# thermalforge fan daemon runs with that name in its argv on both Studios, so that launcher refuses to start the lane whenever the
+# daemon is up: a crash is never recovered by the watchdog, and a rollback that relaunches it leaves the lane down (found by
+# rehearsing the cutover on studio-2). Replace the guard with the listen-port check BEFORE capturing the rollback target.
+- name: Is there an unmanaged launcher to adopt?
+  ansible.builtin.stat:
+    path: "{{ studio_llm_bin_dir }}/studio-llm.sh"
+  register: studio_llm_existing_launcher
+
+- name: Adopt the existing launcher - guard on the other lane's listen ports, not on a text match
+  ansible.builtin.replace:
+    path: "{{ studio_llm_bin_dir }}/studio-llm.sh"
+    regexp: '^if pgrep -f "{{ "ex" }}o\|mlx_lm\.server" >/dev/null 2>&1; then$'
+    replace: 'if /usr/sbin/lsof -nP -iTCP:{{ studio_llm_other_lane_ports | join(" -iTCP:") }} -sTCP:LISTEN >/dev/null 2>&1; then'
+    backup: true
+  when:
+    - studio_llm_existing_launcher.stat.exists
+    - studio_llm_do_restart | default(false) | bool
 
 - name: Capture what is running NOW, before this play changes anything (the rollback target)
   ansible.builtin.shell: |
@@ -20,6 +40,7 @@
   when: (studio_llm_do_restart | default(false) | bool)
 
 - name: Directories
+  tags: [build]
   ansible.builtin.file:
     path: "{{ item }}"
     state: directory
@@ -33,29 +54,34 @@
     - "{{ studio_llm_models_dir }}"
 
 - name: Log directory exists (a system directory, so create if missing and never change its mode)
+  tags: [build]
   ansible.builtin.command:
     cmd: "mkdir -p {{ studio_llm_log | dirname | quote }}"
     creates: "{{ studio_llm_log | dirname }}"
 
 # ---------- release (never mutate the live venv) ----------
 - name: Does this release already exist?
+  tags: [build]
   ansible.builtin.stat:
     path: "{{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python"
   register: studio_llm_release_stat
 
 - name: Build the release venv
+  tags: [build]
   ansible.builtin.command:
     cmd: "{{ studio_llm_uv }} venv {{ studio_llm_dir }}/releases/{{ studio_llm_release_id }} --python {{ studio_llm_python }}"
     creates: "{{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python"
   when: not studio_llm_release_stat.stat.exists
 
 - name: Ship the constraints file (exact versions of every dependency, taken from the venv the numbers were measured on)
+  tags: [build]
   ansible.builtin.copy:
     src: constraints.txt
     dest: "{{ studio_llm_dir }}/releases/constraints-{{ studio_llm_release_id }}.txt"
     mode: "0644"
 
 - name: Install the fork at the pinned tag, plus Qwen4's extra deps, under the constraints file
+  tags: [build]
   ansible.builtin.command:
     cmd: >-
       {{ studio_llm_uv }} pip install --python {{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python
@@ -65,6 +91,7 @@
   register: studio_llm_pip
 
 - name: The installed build must be exactly the pinned commit and version
+  tags: [build]
   ansible.builtin.shell: |
     set -eu
     P={{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python

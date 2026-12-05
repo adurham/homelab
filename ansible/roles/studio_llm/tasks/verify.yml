@@ -32,6 +32,7 @@
         echo "$ENV" | grep -qx {{ (k ~ '=' ~ v) | quote }} || bad="$bad {{ k }}"
         {% endfor %}
         echo "$ENV" | grep -q '^MLX_VLM_PIN_MODEL=' || bad="$bad MLX_VLM_PIN_MODEL"
+        echo "$CMD" | grep -q "^{{ studio_llm_dir }}/current/bin/python " || bad="$bad not-launched-from-current-release"
         echo "$CMD" | grep -q -- '--max-num-seqs {{ studio_llm_max_seqs }}' || bad="$bad max-num-seqs"
         echo "$CMD" | grep -q -- '--draft-kind mtp' || bad="$bad draft-kind"
         echo "$CMD" | grep -q -- '--draft-block-size {{ studio_llm_draft_block_size }}' || bad="$bad draft-block-size"
