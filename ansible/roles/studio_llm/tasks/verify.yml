@@ -53,6 +53,14 @@
       changed_when: false
       failed_when: studio_llm_drafter_line.stdout | length == 0
 
+    - name: The passwordless sudo rule for the wired limit exists (it is what re-applies the limit after a reboot)
+      ansible.builtin.shell: "set -o pipefail; sudo -n -l | grep -q -- 'iogpu.wired_limit_mb.={{ studio_llm_wired_limit_mb }}'"
+      args:
+        executable: /bin/bash
+      register: studio_llm_sudo_rule
+      changed_when: false
+      check_mode: false
+
     - name: Wired memory limit is set
       ansible.builtin.command: /usr/sbin/sysctl -n iogpu.wired_limit_mb
       register: studio_llm_wired

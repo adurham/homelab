@@ -55,3 +55,8 @@ studio_llm_other_lane_ports: [52415, 52416]
 
 # --- watchdog ---
 studio_llm_canary_idle_secs: 180
+
+# --- log rotation (user-level, no root: macOS has no logrotate and newsyslog needs sudo) ---
+# The canary copy-truncates the server log when it passes this size. The server and launcher append (>>), so truncating is safe.
+studio_llm_log_max_mb: 50
+studio_llm_log_keep: 5

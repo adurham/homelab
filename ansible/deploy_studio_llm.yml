@@ -7,17 +7,12 @@
 #   ansible-playbook ansible/deploy_studio_llm.yml --check --diff
 #   # restart at a quiet moment with automatic rollback (only when the report says a restart is needed):
 #   ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_do_restart=true --limit studio-1
-#   # one-time root step (sudoers for the wired-memory sysctl + log rotation); needs Adam's sudo password:
-#   ansible-playbook ansible/deploy_studio_llm.yml --tags bootstrap -K
+#
+# No root step is needed. The wired-memory limit survives reboots because the launcher re-applies it on every start through the
+# NOPASSWD sudoers rule both Studios already carry for exactly `/usr/sbin/sysctl iogpu.wired_limit_mb=120000` (verify.yml checks the rule
+# exists). Log rotation is done by the canary, in user space.
 #
 # studio-2 is a test box: it converges the whole role but with studio_llm_enabled=false (hold file, no cron, nothing started).
-- name: One-time root bootstrap
-  hosts: mac_studios
-  gather_facts: true
-  tags: [bootstrap, never]
-  roles:
-    - studio_llm_bootstrap
-
 - name: Converge the local-inference lane
   hosts: mac_studios
   gather_facts: true
