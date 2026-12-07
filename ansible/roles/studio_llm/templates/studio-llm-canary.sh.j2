@@ -39,7 +39,7 @@ r = urllib.request.Request("http://127.0.0.1:{{ studio_llm_port }}/v1/chat/compl
     data=json.dumps({"model": "{{ studio_llm_model_path }}",
                      "messages": [{"role": "user", "content": "Say OK"}],
                      "max_tokens": 2, "temperature": 0, "reasoning_effort": "off"}).encode(),
-    headers={"Content-Type": "application/json"})
+    headers={"Content-Type": "application/json", "X-MLX-Class": "background"})   # a probe, never a person: keeps `class=*` lines meaning "Hermes forgot the label"
 with urllib.request.urlopen(r, timeout=120) as x:
     d = json.loads(x.read())
 print((d["choices"][0]["message"].get("content") or "").strip()[:16])
