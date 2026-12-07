@@ -15,9 +15,9 @@ studio_llm_port: 52600
 
 # --- the serving code: an immutable tag of the fork, installed into a release dir keyed by the lock inputs ---
 studio_llm_fork_repo: "https://github.com/adurham/mlx-vlm.git"
-studio_llm_fork_tag: "v0.8.3+adurham.5"
-studio_llm_fork_commit: "0719f56aeefe730b4397322bc03da17a99539295"        # the commit the tag must resolve to
-studio_llm_fork_version: "0.8.3+adurham.5"
+studio_llm_fork_tag: "v0.8.3+adurham.6"
+studio_llm_fork_commit: "52f04aeeae15029d80d451fd2f436e11b1d25bcc"        # the commit the tag must resolve to
+studio_llm_fork_version: "0.8.3+adurham.6"
 # The MTP drafter is split out of the weights by mlx_vlm/speculative code. Key it to the commit where that code last changed,
 # NOT to every fork release, or each scheduler-only release would trigger a pointless rebuild. Bump this only when a diff touches
 # mlx_vlm/speculative/ or mlx_vlm/models/ (git diff <old> <new> -- mlx_vlm/speculative mlx_vlm/models).
@@ -62,6 +62,7 @@ studio_llm_env:
   MLX_VLM_APC_CHECKPOINTS_PER_REQUEST: "3"  # one request stores at most 3 prefix snapshots (background rows store none)
   MLX_VLM_BG_LABEL_STORE: "1"               # a request Hermes labels background (review fork, delegated child) is a LOOP: keep its prefix (20K prompt: turns 2-3 go 16 s -> ~1 s)
   MLX_VLM_BG_ENTRY_MAX: "8"                 # ...but at most 8 of the 24 entries, and never by evicting a person's (12 loops later a person's cached turn: 6.4 s -> 1.8 s)
+  MLX_VLM_TOOL_PARSER_DEFAULT: "qwen3_coder"  # Qwen4 leaves chat_template unset, so no tool parser was inferred and every tool call came back as raw text (an agent child looped 10+ min); unset = RAW TEXT, set = structured tool_calls
   HF_HUB_OFFLINE: "1"                       # --trust-remote-code is on, so never let the server fetch code at runtime
 
 # --- the other (multi-node) lane: it owns the GPU while it listens on these ---
