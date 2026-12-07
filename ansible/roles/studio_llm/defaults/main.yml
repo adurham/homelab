@@ -15,9 +15,9 @@ studio_llm_port: 52600
 
 # --- the serving code: an immutable tag of the fork, installed into a release dir keyed by the lock inputs ---
 studio_llm_fork_repo: "https://github.com/adurham/mlx-vlm.git"
-studio_llm_fork_tag: "v0.8.3+adurham.3"
-studio_llm_fork_commit: "8d78c0e1f1bdf5fff2560855ecde74bcdc8b39f1"        # the commit the tag must resolve to
-studio_llm_fork_version: "0.8.3+adurham.3"
+studio_llm_fork_tag: "v0.8.3+adurham.4"
+studio_llm_fork_commit: "3c7bfc360ebfcf616f069cd8a381d05bbf934052"        # the commit the tag must resolve to
+studio_llm_fork_version: "0.8.3+adurham.4"
 # The MTP drafter is split out of the weights by mlx_vlm/speculative code. Key it to the commit where that code last changed,
 # NOT to every fork release, or each scheduler-only release would trigger a pointless rebuild. Bump this only when a diff touches
 # mlx_vlm/speculative/ or mlx_vlm/models/ (git diff <old> <new> -- mlx_vlm/speculative mlx_vlm/models).
