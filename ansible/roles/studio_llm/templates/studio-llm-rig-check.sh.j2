@@ -1,0 +1,40 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Is a game rig (or anything that could start one) active on this Mac?
+#   exit 0 = clear      exit 1 = a rig is present (the reason is printed)      exit 2 = cannot tell (callers treat that as present)
+# The OOT / Bloodborne rigs live on this Mac and always win over the local LLM, so every doubt resolves to "present".
+# Test overrides (never set in production): RIG_PORTS, RIG_PROCS, RIG_YIELD_ON_CONSOLE.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+PORTS="${RIG_PORTS-{{ studio_llm_rig_ports | join(' ') }}}"
+PROCS="${RIG_PROCS-{{ studio_llm_rig_procs | join(' ') }}}"
+CONSOLE="${RIG_YIELD_ON_CONSOLE-{{ '1' if (studio_llm_rig_yield_on_console_login | bool) else '0' }}}"
+
+# 1. a GUI session exists. The rigs are LaunchAgents and GUI apps: with nobody logged in at the console none of them can run.
+if [ "$CONSOLE" = 1 ]; then
+  u=$(/usr/bin/stat -f %Su /dev/console 2>/dev/null) || { echo "cannot read the console owner"; exit 2; }
+  case "$u" in
+    root|loginwindow) ;;
+    *) echo "console session open for $u"; exit 1 ;;
+  esac
+fi
+
+# 2. a rig port is listening (Bloodborne 707x, OOT 708x, the OOT hop 7090)
+if [ -n "$PORTS" ]; then
+  [ -x /usr/sbin/lsof ] || { echo "lsof missing"; exit 2; }
+  args=""
+  for p in $PORTS; do args="$args -iTCP:$p"; done
+  # shellcheck disable=SC2086
+  hit=$(/usr/sbin/lsof -nP $args -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {print $1 ":" $9; exit}')
+  [ -z "$hit" ] || { echo "rig port listening ($hit)"; exit 1; }
+fi
+
+# 3. a rig process is running
+for n in $PROCS; do
+  /usr/bin/pgrep -x "$n" >/dev/null 2>&1
+  case $? in
+    0) echo "rig process running ($n)"; exit 1 ;;
+    1) ;;
+    *) echo "pgrep failed for $n"; exit 2 ;;
+  esac
+done
+exit 0

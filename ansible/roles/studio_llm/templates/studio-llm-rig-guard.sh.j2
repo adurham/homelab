@@ -1,0 +1,58 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Rig-first guard. Cron starts this every minute; one run polls every 5 s for ~55 s, so a rig signal is acted on within ~8 s.
+#   rig signal (see studio-llm-rig-check.sh) -> touch rig-hold, stop the server NOW (SIGTERM, SIGKILL 3 s later; in-flight requests
+#                                                lose, which is what "rigs always win" means; the Hermes side falls back to cloud)
+#   quiet for RIG_QUIET_SECS                  -> remove rig-hold; the watchdog cron then restarts the lane (the launcher re-checks first)
+# Test overrides (never set in production): RIG_QUIET_SECS, RIG_ITERATIONS, RIG_STATE_DIR plus the check script's own.
+set -u
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+STATE="${RIG_STATE_DIR:-{{ studio_llm_state_dir }}}"
+LOG="{{ studio_llm_log }}"
+PORT={{ studio_llm_port }}
+CHECK="{{ studio_llm_bin_dir }}/studio-llm-rig-check.sh"
+QUIET="${RIG_QUIET_SECS-{{ studio_llm_rig_quiet_secs }}}"
+ITER="${RIG_ITERATIONS-11}"
+HOLD="$STATE/rig-hold"
+SEEN="$STATE/rig-last-seen"
+LOCK="$STATE/rig-guard.lock"
+
+say() { echo "$(date '+%F %T') rig-guard: $*" >>"$LOG"; }
+
+# single flight; a lock older than 3 minutes is a dead run's
+if ! mkdir "$LOCK" 2>/dev/null; then
+  age=$(( $(date +%s) - $(stat -f %m "$LOCK" 2>/dev/null || echo 0) ))
+  [ "$age" -gt 180 ] || exit 0
+  rmdir "$LOCK" 2>/dev/null; mkdir "$LOCK" 2>/dev/null || exit 0
+fi
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+
+stop_server() {
+  pgrep -f "mlx_vlm.server.*$PORT" >/dev/null 2>&1 || return 0
+  pkill -TERM -f "mlx_vlm.server.*$PORT" 2>/dev/null
+  sleep 3
+  pkill -KILL -f "mlx_vlm.server.*$PORT" 2>/dev/null
+  say "server stopped"
+}
+
+i=0
+while [ "$i" -lt "$ITER" ]; do
+  i=$((i + 1))
+  reason=$("$CHECK" 2>&1); rc=$?
+  now=$(date +%s)
+  if [ "$rc" -ne 0 ]; then
+    [ "$rc" -eq 1 ] || reason="cannot tell: $reason"
+    [ -f "$HOLD" ] || say "yielding ($reason)"
+    echo "$now" >"$SEEN"
+    touch "$HOLD"
+    stop_server
+  elif [ -f "$HOLD" ]; then
+    last=$(cat "$SEEN" 2>/dev/null || echo 0)
+    if [ $((now - last)) -ge "$QUIET" ]; then
+      rm -f "$HOLD"
+      say "no rig signal for ${QUIET}s - the lane may start again"
+    fi
+  fi
+  [ "$i" -lt "$ITER" ] && sleep 5
+done
+exit 0

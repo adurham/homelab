@@ -20,6 +20,10 @@ if [ -f "$LOG" ] && [ "$(stat -f %z "$LOG")" -gt "$MAX_BYTES" ]; then
   echo "$(date '+%F %T') canary: rotated the log" >>"$LOG"
 fi
 
+{% if studio_llm_rig_guard | bool %}
+# held for a rig: not an outage, and exiting 0 keeps the watchdog from launching anything (the guard clears the hold)
+[ -f "{{ studio_llm_state_dir }}/rig-hold" ] && exit 0
+{% endif %}
 if ! curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
   echo "$(date '+%F %T') canary: no answer on :$PORT" >>"$LOG"
   exit 1

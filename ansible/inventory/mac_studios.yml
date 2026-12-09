@@ -2,9 +2,10 @@
 # The two Mac Studio M4 Max (128 GB) nodes. Reached directly over Tailscale as adam.durham with the fleet key.
 #
 # studio-1 is the production local-inference lane (:52600, serves Hermes).
-# studio-2 is a TEST box that normally hosts the OOT/Bloodborne game rigs. It converges the full role so the setup is
-# proven reproducible and so upgrades land there first, but with studio_llm_enabled=false: no cron lines, hold file
-# present, nothing is started. Flip the var to make it a second node (Adam: "not yet").
+# studio-2 hosts the OOT/Bloodborne game rigs and is the SECOND local-inference node (Adam: "go", 2026-12-08). The rigs always win:
+# studio_llm_rig_guard=true installs a guard that stops the server within seconds of any rig signal (rig ports, rig processes, a console
+# login, or a check that cannot run) and only lets it back after studio_llm_rig_quiet_secs of quiet. The launcher refuses to start
+# while a signal is present. See roles/studio_llm/defaults/main.yml.
 all:
   children:
     mac_studios:
@@ -15,4 +16,5 @@ all:
           studio_llm_enabled: true
         studio-2:
           ansible_host: 100.66.38.13
-          studio_llm_enabled: false
+          studio_llm_enabled: true
+          studio_llm_rig_guard: true

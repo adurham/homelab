@@ -202,6 +202,26 @@
     dest: "{{ studio_llm_bin_dir }}/studio-llm-canary.sh"
     mode: "0755"
 
+- name: Rig check (is a game rig active on this Mac?)
+  ansible.builtin.template:
+    src: studio-llm-rig-check.sh.j2
+    dest: "{{ studio_llm_bin_dir }}/studio-llm-rig-check.sh"
+    mode: "0755"
+  when: studio_llm_rig_guard | bool
+
+- name: Rig guard (stops the server within seconds of a rig signal)
+  ansible.builtin.template:
+    src: studio-llm-rig-guard.sh.j2
+    dest: "{{ studio_llm_bin_dir }}/studio-llm-rig-guard.sh"
+    mode: "0755"
+  when: studio_llm_rig_guard | bool
+
+- name: Rig guard cron (every minute; one run polls every 5 s for ~55 s)
+  ansible.builtin.cron:
+    name: studio-llm rig guard
+    job: "{{ studio_llm_bin_dir }}/studio-llm-rig-guard.sh >/dev/null 2>&1"
+    state: "{{ 'present' if (studio_llm_rig_guard | bool) else 'absent' }}"
+
 - name: Hold file (present when the lane is disabled on this host)
   ansible.builtin.file:
     path: "{{ studio_llm_state_dir }}/hold-local-llm"

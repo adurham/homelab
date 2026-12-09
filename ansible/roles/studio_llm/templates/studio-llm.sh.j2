@@ -33,6 +33,18 @@ if [ -f "$HOLD" ]; then
   exit 0
 fi
 
+{% if studio_llm_rig_guard | bool %}
+# rig-first: never start next to a game rig. An unreadable check counts as "rig present".
+if [ -f "$STATE/rig-hold" ]; then
+  echo "$(date '+%F %T') rig-hold present - not starting" >>"$LOG"
+  exit 0
+fi
+if ! rigwhy=$("{{ studio_llm_bin_dir }}/studio-llm-rig-check.sh" 2>&1); then
+  echo "$(date '+%F %T') rig signal ($rigwhy) - not starting" >>"$LOG"
+  exit 0
+fi
+
+{% endif %}
 if curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
   echo "$(date '+%F %T') already serving on :$PORT" >>"$LOG"
   exit 0

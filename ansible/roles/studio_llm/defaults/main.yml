@@ -69,6 +69,17 @@ studio_llm_env:
 # --- the other (multi-node) lane: it owns the GPU while it listens on these ---
 studio_llm_other_lane_ports: [52415, 52416]
 
+# --- rig-first guard (a node that shares its GPU with the OOT / Bloodborne game rigs; Studio 2) ---
+# false (default, Studio 1) = none of this is installed and the launcher/canary render exactly as before.
+# true = the local LLM never runs next to a rig: a cron guard polls every ~5 s and stops the server on any signal (no drain: in-flight requests
+# lose and Hermes falls back to cloud), the launcher refuses to start while a signal is present or cannot be read, and the lane comes back only
+# after studio_llm_rig_quiet_secs without a signal.
+studio_llm_rig_guard: false
+studio_llm_rig_ports: [7071, 7073, 7074, 7078, 7081, 7083, 7084, 7088, 7090]   # Bloodborne 707x, OOT 708x, the OOT byte-pipe hop 7090
+studio_llm_rig_procs: [Starlight, bb-probe, bbgpu-host]                          # exact process names (pgrep -x)
+studio_llm_rig_quiet_secs: 600
+studio_llm_rig_yield_on_console_login: true    # the rigs are LaunchAgents/GUI apps: a console login is a precursor, so it counts as a signal
+
 # --- watchdog ---
 studio_llm_canary_idle_secs: 180
 
