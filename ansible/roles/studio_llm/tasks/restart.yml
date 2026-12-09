@@ -18,7 +18,7 @@
     for i in $(seq 1 60); do pgrep -f "mlx_vlm.server.*{{ studio_llm_port }}" >/dev/null || break; sleep 1; done
     pgrep -f "mlx_vlm.server.*{{ studio_llm_port }}" >/dev/null && { pkill -9 -f "mlx_vlm.server.*{{ studio_llm_port }}"; sleep 3; }
     for i in $(seq 1 30); do f=$(memory_pressure | awk '/free percentage/ {gsub("%","",$5); print $5}'); [ "${f:-0}" -ge 85 ] && break; sleep 2; done
-    rmdir {{ studio_llm_state_dir }}/studio-llm.lock 2>/dev/null || true
+    rm -rf {{ studio_llm_state_dir }}/studio-llm.lock
   args:
     executable: /bin/bash
   changed_when: true
@@ -80,7 +80,7 @@
         [ -f {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev ] && cp -p {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev {{ studio_llm_bin_dir }}/studio-llm-canary.sh
         {% if studio_llm_prev_release.stdout | length > 0 %}ln -sfn {{ studio_llm_prev_release.stdout }} {{ studio_llm_dir }}/current{% endif %}
 
-        rmdir {{ studio_llm_state_dir }}/studio-llm.lock 2>/dev/null || true
+        rm -rf {{ studio_llm_state_dir }}/studio-llm.lock
         nohup /bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh >> {{ studio_llm_user_home }}/Library/Logs/studio-llm.cron.log 2>&1 &
       changed_when: true
     - name: Is the rolled-back lane serving again?

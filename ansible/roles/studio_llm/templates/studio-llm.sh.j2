@@ -4,7 +4,9 @@
 # MLX-native by policy (no llama.cpp/GGUF). OpenAI-compatible on :{{ studio_llm_port }}.
 #
 # Guards:
-#  * single-flight lock: @reboot and the first watchdog tick cannot both load the model
+#  * single-flight lock: @reboot and the first watchdog tick cannot both load the model. The lock records its owner's pid; this script
+#    exec()s into the server (same pid), so its EXIT trap never runs while the server lives, and a crashed server used to leave the
+#    lock behind for ever ("another start is in flight" on every watchdog tick, nothing restarted). A lock whose pid is dead is stale.
 #  * hold file: {{ studio_llm_state_dir }}/hold-local-llm stops the lane (game streaming; the other lane sets it)
 #  * no-op if something already answers on the port
 #  * refuses to start while the other (multi-node) lane is resident: checked by its LISTEN ports, not by matching text in
@@ -23,10 +25,17 @@ HOLD="$STATE/hold-local-llm"
 LOCK="$STATE/studio-llm.lock"
 
 if ! mkdir "$LOCK" 2>/dev/null; then
-  echo "$(date '+%F %T') another start is in flight - exiting" >>"$LOG"
-  exit 0
+  owner=$(cat "$LOCK/pid" 2>/dev/null || true)
+  if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null && ps -o command= -p "$owner" 2>/dev/null | grep -qE 'mlx_vlm\.server|studio-llm\.sh'; then
+    echo "$(date '+%F %T') another start is in flight - exiting" >>"$LOG"
+    exit 0
+  fi
+  echo "$(date '+%F %T') stale lock (owner ${owner:-unknown} is gone) - taking it over" >>"$LOG"
+  rm -rf "$LOCK"
+  mkdir "$LOCK" 2>/dev/null || { echo "$(date '+%F %T') another start is in flight - exiting" >>"$LOG"; exit 0; }
 fi
-trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+echo $$ >"$LOCK/pid"
+trap 'rm -rf "$LOCK"' EXIT INT TERM
 
 if [ -f "$HOLD" ]; then
   echo "$(date '+%F %T') hold file present - not starting" >>"$LOG"
@@ -47,6 +56,12 @@ fi
 {% endif %}
 if curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
   echo "$(date '+%F %T') already serving on :$PORT" >>"$LOG"
+  exit 0
+fi
+
+# a server for this port exists but did not answer in 5 s (busy, or still loading): never start a second one beside it
+if pgrep -f "mlx_vlm.server.*$PORT" >/dev/null 2>&1; then
+  echo "$(date '+%F %T') a server process for :$PORT exists but did not answer - not starting another" >>"$LOG"
   exit 0
 fi
 
