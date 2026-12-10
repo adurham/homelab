@@ -1,0 +1,10 @@
+[Unit]
+Description=Probe the Studio local-LLM lanes every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
