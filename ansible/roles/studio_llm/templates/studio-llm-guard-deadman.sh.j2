@@ -1,0 +1,24 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Dead-man for the rig-first guard. The guard is what keeps the LLM server off the game rigs; if its cron stops, nothing else would, and a
+# healthy server would sit next to a rig until a human noticed. So: when the guard's heartbeat (rig-guard-tick) is older than
+# {{ studio_llm_rig_guard_max_tick_age }}s, or missing, stop the server. Fail closed: the lane is off until the guard is back.
+# Only ever stops the LLM server; never touches a rig process and never writes rig-hold (nothing would clear it). Once the guard ticks again the
+# watchdog starts the lane (the launcher refuses to start while the tick is stale, so the two cannot flap).
+# Test overrides (never set in production): RIG_STATE_DIR, RIG_MAX_TICK_AGE.
+set -u
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+STATE="${RIG_STATE_DIR:-{{ studio_llm_state_dir }}}"
+LOG="{{ studio_llm_log }}"
+PORT={{ studio_llm_port }}
+MAX="${RIG_MAX_TICK_AGE-{{ studio_llm_rig_guard_max_tick_age }}}"
+TICK="$STATE/rig-guard-tick"
+
+age=$(( $(date +%s) - $(stat -f %m "$TICK" 2>/dev/null || echo 0) ))
+[ "$age" -gt "$MAX" ] || exit 0
+pgrep -f "mlx_vlm.server.*$PORT" >/dev/null 2>&1 || exit 0
+echo "$(date '+%F %T') guard-deadman: rig guard has not ticked for ${age}s - stopping the server (fail closed)" >>"$LOG"
+pkill -TERM -f "mlx_vlm.server.*$PORT" 2>/dev/null
+sleep 3
+pkill -KILL -f "mlx_vlm.server.*$PORT" 2>/dev/null
+exit 0

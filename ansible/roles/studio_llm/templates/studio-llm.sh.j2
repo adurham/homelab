@@ -48,6 +48,12 @@ if [ -f "$STATE/rig-hold" ]; then
   echo "$(date '+%F %T') rig-hold present - not starting" >>"$LOG"
   exit 0
 fi
+# a guard that is not ticking protects nobody: fail closed (a missing tick is the deadest state, so it reads as ancient)
+tick_age=$(( $(date +%s) - $(stat -f %m "$STATE/rig-guard-tick" 2>/dev/null || echo 0) ))
+if [ "$tick_age" -gt {{ studio_llm_rig_guard_max_tick_age }} ]; then
+  echo "$(date '+%F %T') rig guard is not ticking (last tick ${tick_age}s ago) - not starting" >>"$LOG"
+  exit 0
+fi
 if ! rigwhy=$("{{ studio_llm_bin_dir }}/studio-llm-rig-check.sh" 2>&1); then
   echo "$(date '+%F %T') rig signal ($rigwhy) - not starting" >>"$LOG"
   exit 0

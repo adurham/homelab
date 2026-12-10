@@ -16,6 +16,9 @@ ITER="${RIG_ITERATIONS-11}"
 HOLD="$STATE/rig-hold"
 SEEN="$STATE/rig-last-seen"
 LOCK="$STATE/rig-guard.lock"
+# Heartbeat: touched at the END of every completed poll (check + enforcement done), only by the run that holds the lock. A run that bailed on
+# a lock held by a hung run never reaches it. Probe/alert read its age; the launcher and the dead-man check fail closed when it goes stale.
+TICK="$STATE/rig-guard-tick"
 
 say() { echo "$(date '+%F %T') rig-guard: $*" >>"$LOG"; }
 
@@ -53,6 +56,7 @@ while [ "$i" -lt "$ITER" ]; do
       say "no rig signal for ${QUIET}s - the lane may start again"
     fi
   fi
+  touch "$TICK"
   [ "$i" -lt "$ITER" ] && sleep 5
 done
 exit 0

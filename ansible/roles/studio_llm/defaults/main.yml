@@ -79,6 +79,10 @@ studio_llm_rig_ports: [7071, 7073, 7074, 7078, 7081, 7083, 7084, 7088, 7090]   #
 studio_llm_rig_procs: [Starlight, bb-probe, bbgpu-host]                          # exact process names (pgrep -x)
 studio_llm_rig_quiet_secs: 600
 studio_llm_rig_yield_on_console_login: true    # the rigs are LaunchAgents/GUI apps: a console login is a precursor, so it counts as a signal
+# A guard that stops ticking protects nobody. Its heartbeat file (rig-guard-tick) is touched every ~5 s; older than this (or missing) the launcher
+# refuses to start the server and a dead-man cron stops a running one. 420 s clears the guard's own 180 s stale-lock takeover with margin; the
+# Grafana guard_stale alert fires at 300 s, so a human hears about it before the lane is cut.
+studio_llm_rig_guard_max_tick_age: 420
 
 # --- watchdog ---
 studio_llm_canary_idle_secs: 180
