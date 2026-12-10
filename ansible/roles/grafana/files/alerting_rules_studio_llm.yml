@@ -3,6 +3,11 @@
 # Group studio-llm (5m): the 6-hourly report, ~/.hermes/scripts/local_lane_report.py on amd-workstation -> node_exporter textfile -> VictoriaMetrics.
 # Group studio-llm-lane (1m): per-node liveness, studio-llm-probe.py on amd-workstation (user timer, every minute).
 apiVersion: 1
+deleteRules:
+  - orgId: 1
+    uid: studio_llm_down
+  - orgId: 1
+    uid: studio_llm_report_stale
 groups:
   - orgId: 1
     name: studio-llm

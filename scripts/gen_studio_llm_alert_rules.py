@@ -292,6 +292,15 @@ def group(name, interval, rules):
     return {"orgId": 1, "name": name, "folder": "Infrastructure", "interval": interval, "rules": [rule(*r) for r in rules]}
 
 
-doc = {"apiVersion": 1, "groups": [group("studio-llm", "5m", R), group("studio-llm-lane", "1m", LANE)]}
+# Grafana does not delete a provisioned alert rule just because it left the file; it needs an explicit deleteRules entry (idempotent).
+# studio_llm_down read the 6-hourly report, which cannot tell a rig taking Studio 2 down on purpose from a crash (replaced by
+# studio_lane_down_<node>); studio_llm_report_stale became one rule per node.
+RETIRED = ["studio_llm_down", "studio_llm_report_stale"]
+
+doc = {
+    "apiVersion": 1,
+    "deleteRules": [{"orgId": 1, "uid": uid} for uid in RETIRED],
+    "groups": [group("studio-llm", "5m", R), group("studio-llm-lane", "1m", LANE)],
+}
 OUT.write_text(HEADER + yaml.dump(doc, Dumper=IndentedDumper, sort_keys=False, width=1_000_000, allow_unicode=True))
 print(f"wrote {OUT} with {len(R)} + {len(LANE)} rules")
