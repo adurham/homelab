@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Generate ansible/roles/grafana/files/alerting_rules_studio_llm.yml (Grafana unified-alerting provisioning).
 
-Metrics come from ~/.hermes/scripts/local_lane_report.py on amd-workstation (node_exporter textfile
-hermes_local_lane.prom, refreshed every 6 h), plus the standard node_exporter textfile staleness metric.
-Per the standing rule, alerts originate in Grafana; the collector only writes metrics.
+Two groups:
+  studio-llm       (5m)  metrics from ~/.hermes/scripts/local_lane_report.py on amd-workstation (node_exporter textfile
+                         hermes_local_lane.prom, refreshed every 6 h): latency, cache, errors, disk, swap.
+  studio-llm-lane  (1m)  per-node liveness from ansible/files/workstation/studio-llm-probe.py (user timer, every minute): is the node
+                         observable, is the lane down without a rig hold, is Studio 2's rig guard still ticking.
+Per the standing rule, alerts originate in Grafana; the collectors only write metrics.
 
 Run:  python3 scripts/gen_studio_llm_alert_rules.py  (rewrites the YAML; commit both)
 """
-import pathlib, textwrap
+import pathlib
+
+import yaml
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / "ansible/roles/grafana/files/alerting_rules_studio_llm.yml"
 
@@ -83,81 +88,145 @@ R = [
      "OK"),
 ]
 
-HEAD = """# Local inference lane (Studio 1, Qwen4 + the adurham/mlx-vlm fork) alerts.
+# ---- per-node LIVENESS rules (group studio-llm-lane, evaluated every minute) -------------------------------------------------------------------
+# Source: hermes_lane_probe_* from ansible/files/workstation/studio-llm-probe.py (user timer on amd-workstation, every minute). Not from the
+# 6-hourly report: a carried 6 h sample cannot see a crash, a dead rig guard or a mid-game hold in time.
+#
+# Studio 2 is DELIBERATELY taken down by the rig-first guard (a game rig always wins), so "down" must mean "down and nobody asked for it":
+# lane_held (a rig hold or a manual hold-local-llm) mutes it. Each rule's bad condition evaluates to 1 (the threshold is "> 0").
+# Everything is wrapped in max/min by (node): one series per node, never a leftover duplicate.
+NODES = [
+    # label, ssh host, severity when it is down, rig-first guard runs there
+    ("studio-1", "macstudio-m4-1", "critical", False),
+    ("studio-2", "macstudio-m4-2", "warning", True),
+]
+
+
+def lane_rules():
+    out = []
+    for node, host, sev, guard in NODES:
+        n = node.replace("-", "_")
+        pretty = node.replace("studio-", "Studio ")
+        sel = f'{{node="{node}"}}'
+        out.append((
+            f"studio_lane_blind_{n}", f"{pretty} local lane cannot be observed",
+            f"(time() - max(hermes_lane_probe_timestamp_seconds{sel}) > bool 300) or absent_over_time(hermes_lane_probe_timestamp_seconds{sel}[10m])",
+            "3m", "warning", f"No successful state read of {pretty} for 5 minutes",
+            f"The probe (user timer studio-llm-probe on amd-workstation, every minute) has not read {host}'s lane state for 5 minutes: the probe "
+            f"stopped (systemctl --user status studio-llm-probe.timer), the workstation's metrics stopped reaching VictoriaMetrics, or {host} "
+            "is unreachable over ssh. Every liveness alert for this node is blind while this fires. Try: ssh " + host + " uptime.",
+            "Alerting", node))
+        out.append((
+            f"studio_lane_down_{n}", f"{pretty} local lane is down",
+            f"(1 - max by (node) (max_over_time(hermes_lane_probe_up{sel}[5m]))) unless on(node) "
+            f"(max by (node) (max_over_time(hermes_lane_probe_lane_held{sel}[5m])) >= 1)",
+            "5m", sev, f"The {pretty} lane (:52600) has had no ready model for 10 minutes and nothing is holding it off",
+            (f"/health has reported no ready model on every probe for 5 minutes, and neither a rig hold nor hold-local-llm is set, so this is "
+             f"not a game rig and not a manual stop. Hermes falls back to cloud, so nothing is broken for the user. See ~/Library/Logs/"
+             f"studio-llm.log on {host}; the watchdog should have restarted it within 5 minutes."
+             + (" A rig that starts takes the lane down on purpose (that is muted here): before restarting anything check `ls ~/.exo/rig-hold` on "
+                f"{host}, and never start the server by hand next to a running rig. Redeploy: ansible-playbook ansible/deploy_studio_llm.yml "
+                f"--limit {node}." if guard else
+                f" Redeploy/rollback: ansible-playbook ansible/deploy_studio_llm.yml --limit {node} -e studio_llm_do_restart=true.")),
+            "OK", node))
+        if not guard:
+            continue
+        out.append((
+            f"studio_lane_guard_stale_{n}", f"{pretty} rig guard has stopped ticking",
+            f"max by (node) (hermes_lane_probe_guard_tick_age_seconds{sel}) > bool 300",
+            "2m", "critical", f"The rig-first guard on {pretty} has not completed a poll for 5 minutes",
+            f"The guard (cron, every minute, polls every 5 s) is what keeps the LLM server off the game rigs on {host}. Its heartbeat file "
+            "~/.exo/rig-guard-tick is older than 5 minutes or missing (999999). At 7 minutes the dead-man cron stops the server and the launcher "
+            "refuses to start it, so the lane is cut until the guard is back. Check: ssh " + host + " 'crontab -l | grep guard; ls -l ~/.exo/"
+            "rig-guard-tick ~/.exo/rig-guard.lock; tail -5 ~/Library/Logs/studio-llm.log'. A rig-guard.lock directory older than 3 minutes is a dead "
+            "run's; the next run takes it over.",
+            "OK", node))
+        out.append((
+            f"studio_lane_hold_stuck_{n}", f"{pretty} rig hold is not being cleared",
+            f"max by (node) (hermes_lane_probe_rig_signal_age_seconds{sel}) > bool 900",
+            "3m", "warning", f"A rig hold on {pretty} is 15 minutes past its last rig signal",
+            "rig-hold exists but no rig signal has been seen for more than 15 minutes. The guard removes it after 600 s of quiet, so the guard is "
+            f"not clearing it (dead, or stuck on a lock). The lane stays off until it does. See ~/Library/Logs/studio-llm.log on {host}.",
+            "OK", node))
+        out.append((
+            f"studio_lane_up_during_hold_{n}", f"{pretty} LLM server is running during a rig hold",
+            f"min by (node) (min_over_time(hermes_lane_probe_up{sel}[4m])) * on(node) min by (node) (min_over_time(hermes_lane_probe_rig_hold{sel}[4m]))",
+            "1m", "critical", f"The {pretty} LLM server has been serving for 4 minutes while a rig hold is set",
+            "The guard stops the server within seconds of a rig signal and the launcher refuses to start while rig-hold exists, so a server that "
+            f"is ready for 4 straight minutes during a hold means a game rig is sharing the GPU with it. Stop it now: ssh {host} "
+            "'pkill -f \"mlx_vlm.server.*52600\"' (never a rig process), then check the guard.",
+            "OK", node))
+    return out
+
+
+LANE = lane_rules()
+
+HEADER = """# Local inference lane alerts (Studio 1 and Studio 2, Qwen4 + the adurham/mlx-vlm fork).
 # Generated by scripts/gen_studio_llm_alert_rules.py; edit the generator, not this file.
-# Source metrics: ~/.hermes/scripts/local_lane_report.py on amd-workstation -> node_exporter textfile -> VictoriaMetrics.
-apiVersion: 1
-groups:
-- orgId: 1
-  name: studio-llm
-  folder: Infrastructure
-  interval: 5m
-  rules:
+# Group studio-llm (5m): the 6-hourly report, ~/.hermes/scripts/local_lane_report.py on amd-workstation -> node_exporter textfile -> VictoriaMetrics.
+# Group studio-llm-lane (1m): per-node liveness, studio-llm-probe.py on amd-workstation (user timer, every minute).
 """
 
-def rule(uid, title, expr, for_, sev, summary, desc, nodata):
-    q = lambda s: "'" + s.replace("'", "''") + "'"
-    return textwrap.dedent(f"""\
-      - uid: {uid}
-        title: {q(title)}
-        condition: C
-        data:
-        - refId: A
-          relativeTimeRange:
-            from: 600
-            to: 0
-          datasourceUid: victoriametrics
-          model:
-            datasource:
-              type: prometheus
-              uid: victoriametrics
-            editorMode: code
-            expr: {q(expr)}
-            instant: true
-            intervalMs: 1000
-            maxDataPoints: 43200
-            range: false
-            refId: A
-        - refId: C
-          datasourceUid: __expr__
-          model:
-            conditions:
-            - evaluator:
-                params:
-                - 0
-                type: gt
-              operator:
-                type: and
-              query:
-                params:
-                - A
-              reducer:
-                type: last
-                params: []
-              type: query
-            datasource:
-              name: Expression
-              type: __expr__
-              uid: __expr__
-            expression: A
-            intervalMs: 1000
-            maxDataPoints: 43200
-            refId: C
-            type: threshold
-        noDataState: {nodata}
-        execErrState: Error
-        for: {for_}
-        annotations:
-          summary: {q(summary)}
-          description: {q(desc)}
-        labels:
-          severity: {sev}
-          lane: studio-llm
-        isPaused: false
-""")
 
-def indent(block, n=2):
-    return "".join((" " * n + l if l.strip() else l) for l in block.splitlines(True))
+class IndentedDumper(yaml.SafeDumper):
+    """Indent block sequences under their key (yamllint's default), which PyYAML does not do on its own."""
 
-OUT.write_text(HEAD + "".join(indent(rule(*r)) for r in R))
-print(f"wrote {OUT} with {len(R)} rules")
+    def increase_indent(self, flow=False, indentless=False):
+        return super().increase_indent(flow, False)
+
+
+def rule(uid, title, expr, for_, sev, summary, desc, nodata, node=None):
+    labels = {"severity": sev, "lane": "studio-llm"}
+    if node:
+        labels["node"] = node
+    query = {
+        "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+        "editorMode": "code",
+        "expr": expr,
+        "instant": True,
+        "intervalMs": 1000,
+        "maxDataPoints": 43200,
+        "range": False,
+        "refId": "A",
+    }
+    threshold = {
+        "conditions": [
+            {
+                "evaluator": {"params": [0], "type": "gt"},
+                "operator": {"type": "and"},
+                "query": {"params": ["A"]},
+                "reducer": {"type": "last", "params": []},
+                "type": "query",
+            }
+        ],
+        "datasource": {"name": "Expression", "type": "__expr__", "uid": "__expr__"},
+        "expression": "A",
+        "intervalMs": 1000,
+        "maxDataPoints": 43200,
+        "refId": "C",
+        "type": "threshold",
+    }
+    return {
+        "uid": uid,
+        "title": title,
+        "condition": "C",
+        "data": [
+            {"refId": "A", "relativeTimeRange": {"from": 600, "to": 0}, "datasourceUid": "victoriametrics", "model": query},
+            {"refId": "C", "datasourceUid": "__expr__", "model": threshold},
+        ],
+        "noDataState": nodata,
+        "execErrState": "Error",
+        "for": for_,
+        "annotations": {"summary": summary, "description": desc},
+        "labels": labels,
+        "isPaused": False,
+    }
+
+
+def group(name, interval, rules):
+    return {"orgId": 1, "name": name, "folder": "Infrastructure", "interval": interval, "rules": [rule(*r) for r in rules]}
+
+
+doc = {"apiVersion": 1, "groups": [group("studio-llm", "5m", R), group("studio-llm-lane", "1m", LANE)]}
+OUT.write_text(HEADER + yaml.dump(doc, Dumper=IndentedDumper, sort_keys=False, width=1_000_000, allow_unicode=True))
+print(f"wrote {OUT} with {len(R)} + {len(LANE)} rules")
