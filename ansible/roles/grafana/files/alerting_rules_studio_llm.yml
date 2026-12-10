@@ -9,8 +9,8 @@ groups:
     folder: Infrastructure
     interval: 5m
     rules:
-      - uid: studio_llm_report_stale
-        title: Local lane report has stopped updating
+      - uid: studio_llm_report_stale_studio_1
+        title: Studio 1 local lane report has stopped updating
         condition: C
         data:
           - refId: A
@@ -23,7 +23,7 @@ groups:
                 type: prometheus
                 uid: victoriametrics
               editorMode: code
-              expr: (time() - hermes_local_lane_report_timestamp_seconds > bool 32400) or absent_over_time(hermes_local_lane_report_timestamp_seconds[10h])
+              expr: (time() - max(hermes_local_lane_report_timestamp_seconds{node="studio-1"}) > bool 32400) or absent_over_time(hermes_local_lane_report_timestamp_seconds{node="studio-1"}[10h])
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -59,14 +59,15 @@ groups:
         execErrState: Error
         for: 30m
         annotations:
-          summary: The Studio local-lane report is more than 9 hours old (it runs every 6 h)
-          description: hermes_local_lane_report_timestamp_seconds is older than 9 h or missing. The cron job 'local-lane-report' on amd-workstation (script ~/.hermes/scripts/local_lane_report.py) has stopped, or it cannot reach the Studio. Every other lane alert is blind while this fires.
+          summary: The Studio 1 local-lane report is more than 9 hours old (it runs every 6 h)
+          description: hermes_local_lane_report_timestamp_seconds{node="studio-1"} is older than 9 h or missing. The cron job 'local-lane-report' on amd-workstation (script ~/.hermes/scripts/local_lane_report.py) has stopped, or it cannot read macstudio-m4-1 over ssh. Every report-based alert for this node is blind while this fires.
         labels:
           severity: warning
           lane: studio-llm
+          node: studio-1
         isPaused: false
-      - uid: studio_llm_down
-        title: Local lane is not serving
+      - uid: studio_llm_report_stale_studio_2
+        title: Studio 2 local lane report has stopped updating
         condition: C
         data:
           - refId: A
@@ -79,7 +80,7 @@ groups:
                 type: prometheus
                 uid: victoriametrics
               editorMode: code
-              expr: hermes_local_lane_up < bool 1
+              expr: (time() - max(hermes_local_lane_report_timestamp_seconds{node="studio-2"}) > bool 32400) or absent_over_time(hermes_local_lane_report_timestamp_seconds{node="studio-2"}[10h])
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -113,13 +114,14 @@ groups:
               type: threshold
         noDataState: OK
         execErrState: Error
-        for: 10m
+        for: 30m
         annotations:
-          summary: The Studio 1 local lane (:52600) is not ready
-          description: 'The lane''s /health says no model is ready. Hermes falls back to cloud for the aux tasks and delegation, so nothing is broken for the user, but the local share is zero. See ~/Library/Logs/studio-llm.log on macstudio-m4-1; the watchdog should restart it within 5 minutes. Redeploy/rollback: ansible-playbook ansible/deploy_studio_llm.yml --limit studio-1 -e studio_llm_do_restart=true.'
+          summary: The Studio 2 local-lane report is more than 9 hours old (it runs every 6 h)
+          description: hermes_local_lane_report_timestamp_seconds{node="studio-2"} is older than 9 h or missing. The cron job 'local-lane-report' on amd-workstation (script ~/.hermes/scripts/local_lane_report.py) has stopped, or it cannot read macstudio-m4-2 over ssh. Every report-based alert for this node is blind while this fires.
         labels:
-          severity: critical
+          severity: warning
           lane: studio-llm
+          node: studio-2
         isPaused: false
       - uid: studio_llm_server_errors
         title: Local lane is returning server errors
@@ -135,7 +137,7 @@ groups:
                 type: prometheus
                 uid: victoriametrics
               editorMode: code
-              expr: hermes_local_lane_http_500_6h > bool 5
+              expr: max by (node) (hermes_local_lane_http_500_6h) > bool 5
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -171,8 +173,8 @@ groups:
         execErrState: Error
         for: 0s
         annotations:
-          summary: More than 5 HTTP 500s from the local lane in the last 6 h
-          description: 'A client is sending something the server rejects (historically reasoning_effort ''medium''/''max'', which Qwen4 does not accept) or the server is failing (Metal out of memory, APC admission). Check: grep -a ''Unexpected error'' ~/Library/Logs/studio-llm.log on macstudio-m4-1.'
+          summary: More than 5 HTTP 500s from the {{ $labels.node }} local lane in the last 6 h
+          description: 'A client is sending something the server rejects (historically reasoning_effort ''medium''/''max'', which Qwen4 does not accept) or the server is failing (Metal out of memory, APC admission). Check: grep -a ''Unexpected error'' ~/Library/Logs/studio-llm.log on the Mac behind {{ $labels.node }} (studio-1 = macstudio-m4-1, studio-2 = macstudio-m4-2).'
         labels:
           severity: warning
           lane: studio-llm
@@ -191,7 +193,7 @@ groups:
                 type: prometheus
                 uid: victoriametrics
               editorMode: code
-              expr: hermes_local_lane_http_404_6h > bool 0
+              expr: max by (node) (hermes_local_lane_http_404_6h) > bool 0
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -227,8 +229,8 @@ groups:
         execErrState: Error
         for: 0s
         annotations:
-          summary: HTTP 404 model_not_found from the pinned local lane
-          description: 'The server is pinned to one model (MLX_VLM_PIN_MODEL). A client is still configured with a different model name, so its calls fail and fall back to cloud. Find it with: grep -a '' 404 '' ~/Library/Logs/studio-llm.log (client IP) and fix its model name.'
+          summary: HTTP 404 model_not_found from the pinned {{ $labels.node }} local lane
+          description: 'The server is pinned to one model (MLX_VLM_PIN_MODEL). A client is still configured with a different model name, so its calls fail and fall back to cloud. Find it with: grep -a '' 404 '' ~/Library/Logs/studio-llm.log on the Mac behind {{ $labels.node }} (studio-1 = macstudio-m4-1, studio-2 = macstudio-m4-2) (client IP) and fix its model name.'
         labels:
           severity: warning
           lane: studio-llm
@@ -247,7 +249,7 @@ groups:
                 type: prometheus
                 uid: victoriametrics
               editorMode: code
-              expr: hermes_local_lane_model_reloads_6h > bool 2
+              expr: max by (node) (hermes_local_lane_model_reloads_6h{node="studio-1"}) > bool 2
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -284,10 +286,11 @@ groups:
         for: 0s
         annotations:
           summary: More than two model loads in the last 6 h
-          description: Each load is ~20-70 s of downtime. A planned deploy adds one. Several mean crashes, a watchdog restart loop, or clients requesting other models on an unpinned server.
+          description: 'Each load is ~20-70 s of downtime. A planned deploy adds one. Several mean crashes, a watchdog restart loop, or clients requesting other models on an unpinned server. (Studio 1 only: every rig cycle on Studio 2 is a reload by design.)'
         labels:
           severity: warning
           lane: studio-llm
+          node: studio-1
         isPaused: false
       - uid: studio_llm_cache_misses
         title: Local lane prefix cache is not helping real traffic
@@ -303,7 +306,7 @@ groups:
                 type: prometheus
                 uid: victoriametrics
               editorMode: code
-              expr: (hermes_local_lane_cache_continuations_6h >= bool 20) * (hermes_local_lane_cache_hit_ratio_6h < bool 0.6)
+              expr: (max by (node) (hermes_local_lane_cache_continuations_6h{node="studio-1"}) >= bool 20) * (max by (node) (hermes_local_lane_cache_hit_ratio_6h{node="studio-1"}) < bool 0.6)
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -340,10 +343,11 @@ groups:
         for: 6h
         annotations:
           summary: Under 60% of tool-loop turns are served from the prefix cache
-          description: 'Each miss re-reads 15-60K tokens (13-50 s). Causes seen: snapshot slots evicted by tiny requests (APC_EXACT_MIN_TOKENS), too few slots (APC_CHECKPOINT_ENTRIES), or a prompt prefix that changes between turns. Check the volatile tier in agent/system_prompt.py.'
+          description: 'Each miss re-reads 15-60K tokens (13-50 s). Causes seen: snapshot slots evicted by tiny requests (APC_EXACT_MIN_TOKENS), too few slots (APC_CHECKPOINT_ENTRIES), more than ~3 concurrent conversations on one node (measured on Studio 2: 4 children gave a 23% hit rate, 2 gave 95%), or a prompt prefix that changes between turns. Check the volatile tier in agent/system_prompt.py. (Studio 1 only.)'
         labels:
           severity: warning
           lane: studio-llm
+          node: studio-1
         isPaused: false
       - uid: studio_llm_interactive_wait
         title: A user's request waited for a slot on the local lane
@@ -359,7 +363,7 @@ groups:
                 type: prometheus
                 uid: victoriametrics
               editorMode: code
-              expr: hermes_local_lane_interactive_wait_seconds_6h{quantile="0.9"} > 20 and on(instance, job) hermes_local_lane_interactive_requests_6h >= 5
+              expr: (max by (node) (hermes_local_lane_interactive_wait_seconds_6h{quantile="0.9",node="studio-1"}) > 20) and on(node) (max by (node) (hermes_local_lane_interactive_requests_6h{node="studio-1"}) >= 5)
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -396,10 +400,11 @@ groups:
         for: 1h
         annotations:
           summary: Streaming (user) requests are waiting more than 20 s for a slot (p90, last 6 h)
-          description: Every slot is held by something else. The server runs user sessions (stream=True) ahead of background jobs (stream=False) and keeps one slot free for them (MLX_VLM_INTERACTIVE_RESERVE=1), so a long wait means several user sessions at once, or the lane is running a build without the priority patch. Check class= and queue_wait= on the 'Prefill started' lines in ~/Library/Logs/studio-llm.log on macstudio-m4-1.
+          description: Every slot is held by something else. The server runs user sessions (stream=True) ahead of background jobs (stream=False) and keeps one slot free for them (MLX_VLM_INTERACTIVE_RESERVE=1), so a long wait means several user sessions at once, or the lane is running a build without the priority patch. Check class= and queue_wait= on the 'Prefill started' lines in ~/Library/Logs/studio-llm.log on macstudio-m4-1. (Studio 1 only.)
         labels:
           severity: warning
           lane: studio-llm
+          node: studio-1
         isPaused: false
       - uid: studio_llm_slow_decode
         title: Local lane decode is slow
@@ -415,7 +420,7 @@ groups:
                 type: prometheus
                 uid: victoriametrics
               editorMode: code
-              expr: (hermes_local_lane_decode_tok_s{quantile="0.5"} < bool 30)
+              expr: (max by (node) (hermes_local_lane_decode_tok_s{quantile="0.5",node="studio-1"}) < bool 30)
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -452,13 +457,14 @@ groups:
         for: 6h
         annotations:
           summary: Median decode on the local lane is under 30 tok/s
-          description: 'Measured healthy: ~75 tok/s on code with one session, ~33-41 tok/s with three decoding. Under 30 at the median means contention (long prefills, more than 3 sessions) or MTP not drafting. Verify with the lane report and the drafter-loaded check.'
+          description: 'Measured healthy: ~75 tok/s on code with one session, ~33-41 tok/s with three decoding. Under 30 at the median means contention (long prefills, more than 3 sessions) or MTP not drafting. Verify with the lane report and the drafter-loaded check. (Studio 1 only.)'
         labels:
           severity: warning
           lane: studio-llm
+          node: studio-1
         isPaused: false
       - uid: studio_llm_disk_low
-        title: Studio 1 model disk is almost full
+        title: A Studio model disk is almost full
         condition: C
         data:
           - refId: A
@@ -471,7 +477,7 @@ groups:
                 type: prometheus
                 uid: victoriametrics
               editorMode: code
-              expr: hermes_local_lane_disk_free_gb < bool 25
+              expr: max by (node) (hermes_local_lane_disk_free_gb) < bool 25
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -507,14 +513,14 @@ groups:
         execErrState: Error
         for: 30m
         annotations:
-          summary: Under 25 GB free on Studio 1
-          description: A model is 62 GB. A stray download or a new release venv can fill the disk and break a restart. Free space (old weights under ~/.exo/models) before the next deploy.
+          summary: Under 25 GB free on {{ $labels.node }}
+          description: A model is 62 GB. A stray download or a new release venv can fill the disk and break a restart. Free space (old weights under ~/.exo/models) before the next deploy. Mac behind {{ $labels.node }} (studio-1 = macstudio-m4-1, studio-2 = macstudio-m4-2).
         labels:
           severity: warning
           lane: studio-llm
         isPaused: false
       - uid: studio_llm_swapping
-        title: Studio 1 is swapping
+        title: A Studio is swapping
         condition: C
         data:
           - refId: A
@@ -527,7 +533,7 @@ groups:
                 type: prometheus
                 uid: victoriametrics
               editorMode: code
-              expr: hermes_local_lane_swap_used_mb > bool 4096
+              expr: (max by (node) (hermes_local_lane_swap_used_mb) > bool 4096) unless on(node) (max by (node) (hermes_lane_probe_lane_held) >= 1)
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -563,8 +569,8 @@ groups:
         execErrState: Error
         for: 1h
         annotations:
-          summary: More than 4 GB of swap in use on Studio 1
-          description: The lane (62 GB weights + 16 GB prefix cache + KV) should not swap on a 128 GB Mac. Something else is using memory.
+          summary: More than 4 GB of swap in use on {{ $labels.node }}
+          description: 'The lane (62 GB weights + 16 GB prefix cache + KV) should not swap on a 128 GB Mac. Something else is using memory. Muted while a rig hold is set: a game rig legitimately uses the memory the lane gave up.'
         labels:
           severity: warning
           lane: studio-llm

@@ -16,76 +16,141 @@ import yaml
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / "ansible/roles/grafana/files/alerting_rules_studio_llm.yml"
 
-# uid, title, expr (an expression that is > 0 / true when bad), for, severity, summary, description, noDataState
+# uid, title, expr (an expression that is > 0 / true when bad), for, severity, summary, description, noDataState[, node label]
+#
+# Report-based rules (6-hourly). Rules that make sense on BOTH nodes aggregate `by (node)`: one instance per node, and {{ $labels.node }} in the
+# text. Rules that only make sense on Studio 1 select node="studio-1" and carry the label: Studio 2 is taken down by the rig-first guard on
+# purpose, so every rig cycle is a model reload, a cold cache, and a window with almost no traffic - reload / cache / wait / decode alerts there
+# would be noise. Liveness of both nodes is the studio-llm-lane group below, not these.
+MAC = "(studio-1 = macstudio-m4-1, studio-2 = macstudio-m4-2)"
 R = [
-    ("studio_llm_report_stale", "Local lane report has stopped updating",
-     "(time() - hermes_local_lane_report_timestamp_seconds > bool 32400) or absent_over_time(hermes_local_lane_report_timestamp_seconds[10h])",
-     "30m", "warning", "The Studio local-lane report is more than 9 hours old (it runs every 6 h)",
-     "hermes_local_lane_report_timestamp_seconds is older than 9 h or missing. The cron job 'local-lane-report' on amd-workstation "
-     "(script ~/.hermes/scripts/local_lane_report.py) has stopped, or it cannot reach the Studio. Every other lane alert is blind while this fires.",
-     "OK"),
-    ("studio_llm_down", "Local lane is not serving",
-     "hermes_local_lane_up < bool 1",
-     "10m", "critical", "The Studio 1 local lane (:52600) is not ready",
-     "The lane's /health says no model is ready. Hermes falls back to cloud for the aux tasks and delegation, so nothing is broken for the "
-     "user, but the local share is zero. See ~/Library/Logs/studio-llm.log on macstudio-m4-1; the watchdog should restart it within 5 minutes. "
-     "Redeploy/rollback: ansible-playbook ansible/deploy_studio_llm.yml --limit studio-1 -e studio_llm_do_restart=true.",
-     "OK"),
-    ("studio_llm_server_errors", "Local lane is returning server errors",
-     "hermes_local_lane_http_500_6h > bool 5",
-     "0s", "warning", "More than 5 HTTP 500s from the local lane in the last 6 h",
-     "A client is sending something the server rejects (historically reasoning_effort 'medium'/'max', which Qwen4 does not accept) or the server "
-     "is failing (Metal out of memory, APC admission). Check: grep -a 'Unexpected error' ~/Library/Logs/studio-llm.log on macstudio-m4-1.",
-     "OK"),
-    ("studio_llm_model_refused", "A client asked the local lane for a model it does not serve",
-     "hermes_local_lane_http_404_6h > bool 0",
-     "0s", "warning", "HTTP 404 model_not_found from the pinned local lane",
-     "The server is pinned to one model (MLX_VLM_PIN_MODEL). A client is still configured with a different model name, so its calls fail "
-     "and fall back to cloud. Find it with: grep -a ' 404 ' ~/Library/Logs/studio-llm.log (client IP) and fix its model name.",
-     "OK"),
-    ("studio_llm_reload", "Local lane reloaded its model unexpectedly",
-     "hermes_local_lane_model_reloads_6h > bool 2",
-     "0s", "warning", "More than two model loads in the last 6 h",
-     "Each load is ~20-70 s of downtime. A planned deploy adds one. Several mean crashes, a watchdog restart loop, or clients "
-     "requesting other models on an unpinned server.",
-     "OK"),
-    ("studio_llm_cache_misses", "Local lane prefix cache is not helping real traffic",
-     "(hermes_local_lane_cache_continuations_6h >= bool 20) * (hermes_local_lane_cache_hit_ratio_6h < bool 0.6)",
-     "6h", "warning", "Under 60% of tool-loop turns are served from the prefix cache",
-     "Each miss re-reads 15-60K tokens (13-50 s). Causes seen: snapshot slots evicted by tiny requests (APC_EXACT_MIN_TOKENS), too few "
-     "slots (APC_CHECKPOINT_ENTRIES), or a prompt prefix that changes between turns. Check the volatile tier in agent/system_prompt.py.",
-     "OK"),
-    ("studio_llm_interactive_wait", "A user's request waited for a slot on the local lane",
-     'hermes_local_lane_interactive_wait_seconds_6h{quantile="0.9"} > 20 and on(instance, job) hermes_local_lane_interactive_requests_6h >= 5',
-     "1h", "warning", "Streaming (user) requests are waiting more than 20 s for a slot (p90, last 6 h)",
-     "Every slot is held by something else. The server runs user sessions (stream=True) ahead of background jobs (stream=False) and keeps one "
-     "slot free for them (MLX_VLM_INTERACTIVE_RESERVE=1), so a long wait means several user sessions at once, or the lane is running a build "
-     "without the priority patch. Check class= and queue_wait= on the 'Prefill started' lines in ~/Library/Logs/studio-llm.log on macstudio-m4-1.",
-     "OK"),
-    ("studio_llm_slow_decode", "Local lane decode is slow",
-     "(hermes_local_lane_decode_tok_s{quantile=\"0.5\"} < bool 30)",
-     "6h", "warning", "Median decode on the local lane is under 30 tok/s",
-     "Measured healthy: ~75 tok/s on code with one session, ~33-41 tok/s with three decoding. Under 30 at the median means contention "
-     "(long prefills, more than 3 sessions) or MTP not drafting. Verify with the lane report and the drafter-loaded check.",
-     "OK"),
-    ("studio_llm_disk_low", "Studio 1 model disk is almost full",
-     "hermes_local_lane_disk_free_gb < bool 25",
-     "30m", "warning", "Under 25 GB free on Studio 1",
-     "A model is 62 GB. A stray download or a new release venv can fill the disk and break a restart. Free space (old weights under "
-     "~/.exo/models) before the next deploy.",
-     "OK"),
-    ("studio_llm_swapping", "Studio 1 is swapping",
-     "hermes_local_lane_swap_used_mb > bool 4096",
-     "1h", "warning", "More than 4 GB of swap in use on Studio 1",
-     "The lane (62 GB weights + 16 GB prefix cache + KV) should not swap on a 128 GB Mac. Something else is using memory.",
-     "OK"),
-    ("studio_llm_aux_not_local", "A local aux task is mostly running on cloud",
-     "(sum by (task) (hermes_local_lane_task_calls{where=\"cloud\"}) > bool 10) * (sum by (task) (hermes_local_lane_task_calls{where=\"cloud\"}) "
-     "> bool sum by (task) (hermes_local_lane_task_calls{where=\"local\"}))",
-     "12h", "warning", "A task configured for the local lane ran mostly on cloud",
-     "background_review, memory_extraction or session_search is routed to studio-mlx, but over half of its recent calls went to cloud: "
-     "errors on the local call (see studio_llm_server_errors) or a config that points elsewhere.",
-     "OK"),
+    (
+        f"studio_llm_report_stale_{node.replace('-', '_')}",
+        f"{node.replace('studio-', 'Studio ')} local lane report has stopped updating",
+        f'(time() - max(hermes_local_lane_report_timestamp_seconds{{node="{node}"}}) > bool 32400) or '
+        f'absent_over_time(hermes_local_lane_report_timestamp_seconds{{node="{node}"}}[10h])',
+        "30m",
+        "warning",
+        f"The {node.replace('studio-', 'Studio ')} local-lane report is more than 9 hours old (it runs every 6 h)",
+        f"hermes_local_lane_report_timestamp_seconds{{node=\"{node}\"}} is older than 9 h or missing. The cron job 'local-lane-report' on "
+        f"amd-workstation (script ~/.hermes/scripts/local_lane_report.py) has stopped, or it cannot read {host} over ssh. "
+        "Every report-based alert for this node is blind while this fires.",
+        "OK",
+        node,
+    )
+    for node, host in (("studio-1", "macstudio-m4-1"), ("studio-2", "macstudio-m4-2"))
+] + [
+    (
+        "studio_llm_server_errors",
+        "Local lane is returning server errors",
+        "max by (node) (hermes_local_lane_http_500_6h) > bool 5",
+        "0s",
+        "warning",
+        "More than 5 HTTP 500s from the {{ $labels.node }} local lane in the last 6 h",
+        "A client is sending something the server rejects (historically reasoning_effort 'medium'/'max', which Qwen4 does not accept) or the "
+        "server is failing (Metal out of memory, APC admission). Check: grep -a 'Unexpected error' ~/Library/Logs/studio-llm.log on the Mac "
+        f"behind {{{{ $labels.node }}}} {MAC}.",
+        "OK",
+    ),
+    (
+        "studio_llm_model_refused",
+        "A client asked the local lane for a model it does not serve",
+        "max by (node) (hermes_local_lane_http_404_6h) > bool 0",
+        "0s",
+        "warning",
+        "HTTP 404 model_not_found from the pinned {{ $labels.node }} local lane",
+        "The server is pinned to one model (MLX_VLM_PIN_MODEL). A client is still configured with a different model name, so its calls fail "
+        "and fall back to cloud. Find it with: grep -a ' 404 ' ~/Library/Logs/studio-llm.log on the Mac behind {{ $labels.node }} "
+        f"{MAC} (client IP) and fix its model name.",
+        "OK",
+    ),
+    (
+        "studio_llm_reload",
+        "Local lane reloaded its model unexpectedly",
+        'max by (node) (hermes_local_lane_model_reloads_6h{node="studio-1"}) > bool 2',
+        "0s",
+        "warning",
+        "More than two model loads in the last 6 h",
+        "Each load is ~20-70 s of downtime. A planned deploy adds one. Several mean crashes, a watchdog restart loop, or clients "
+        "requesting other models on an unpinned server. (Studio 1 only: every rig cycle on Studio 2 is a reload by design.)",
+        "OK",
+        "studio-1",
+    ),
+    (
+        "studio_llm_cache_misses",
+        "Local lane prefix cache is not helping real traffic",
+        '(max by (node) (hermes_local_lane_cache_continuations_6h{node="studio-1"}) >= bool 20) * '
+        '(max by (node) (hermes_local_lane_cache_hit_ratio_6h{node="studio-1"}) < bool 0.6)',
+        "6h",
+        "warning",
+        "Under 60% of tool-loop turns are served from the prefix cache",
+        "Each miss re-reads 15-60K tokens (13-50 s). Causes seen: snapshot slots evicted by tiny requests (APC_EXACT_MIN_TOKENS), too few "
+        "slots (APC_CHECKPOINT_ENTRIES), more than ~3 concurrent conversations on one node (measured on Studio 2: 4 children gave a 23% hit "
+        "rate, 2 gave 95%), or a prompt prefix that changes between turns. Check the volatile tier in agent/system_prompt.py. (Studio 1 only.)",
+        "OK",
+        "studio-1",
+    ),
+    (
+        "studio_llm_interactive_wait",
+        "A user's request waited for a slot on the local lane",
+        '(max by (node) (hermes_local_lane_interactive_wait_seconds_6h{quantile="0.9",node="studio-1"}) > 20) and on(node) '
+        '(max by (node) (hermes_local_lane_interactive_requests_6h{node="studio-1"}) >= 5)',
+        "1h",
+        "warning",
+        "Streaming (user) requests are waiting more than 20 s for a slot (p90, last 6 h)",
+        "Every slot is held by something else. The server runs user sessions (stream=True) ahead of background jobs (stream=False) and keeps one "
+        "slot free for them (MLX_VLM_INTERACTIVE_RESERVE=1), so a long wait means several user sessions at once, or the lane is running a build "
+        "without the priority patch. Check class= and queue_wait= on the 'Prefill started' lines in ~/Library/Logs/studio-llm.log on "
+        "macstudio-m4-1. (Studio 1 only.)",
+        "OK",
+        "studio-1",
+    ),
+    (
+        "studio_llm_slow_decode",
+        "Local lane decode is slow",
+        '(max by (node) (hermes_local_lane_decode_tok_s{quantile="0.5",node="studio-1"}) < bool 30)',
+        "6h",
+        "warning",
+        "Median decode on the local lane is under 30 tok/s",
+        "Measured healthy: ~75 tok/s on code with one session, ~33-41 tok/s with three decoding. Under 30 at the median means contention "
+        "(long prefills, more than 3 sessions) or MTP not drafting. Verify with the lane report and the drafter-loaded check. (Studio 1 only.)",
+        "OK",
+        "studio-1",
+    ),
+    (
+        "studio_llm_disk_low",
+        "A Studio model disk is almost full",
+        "max by (node) (hermes_local_lane_disk_free_gb) < bool 25",
+        "30m",
+        "warning",
+        "Under 25 GB free on {{ $labels.node }}",
+        "A model is 62 GB. A stray download or a new release venv can fill the disk and break a restart. Free space (old weights under "
+        f"~/.exo/models) before the next deploy. Mac behind {{{{ $labels.node }}}} {MAC}.",
+        "OK",
+    ),
+    (
+        "studio_llm_swapping",
+        "A Studio is swapping",
+        "(max by (node) (hermes_local_lane_swap_used_mb) > bool 4096) unless on(node) (max by (node) (hermes_lane_probe_lane_held) >= 1)",
+        "1h",
+        "warning",
+        "More than 4 GB of swap in use on {{ $labels.node }}",
+        "The lane (62 GB weights + 16 GB prefix cache + KV) should not swap on a 128 GB Mac. Something else is using memory. Muted while a "
+        "rig hold is set: a game rig legitimately uses the memory the lane gave up.",
+        "OK",
+    ),
+    (
+        "studio_llm_aux_not_local",
+        "A local aux task is mostly running on cloud",
+        '(sum by (task) (hermes_local_lane_task_calls{where="cloud"}) > bool 10) * (sum by (task) (hermes_local_lane_task_calls{where="cloud"}) '
+        '> bool sum by (task) (hermes_local_lane_task_calls{where="local"}))',
+        "12h",
+        "warning",
+        "A task configured for the local lane ran mostly on cloud",
+        "background_review, memory_extraction or session_search is routed to studio-mlx, but over half of its recent calls went to cloud: "
+        "errors on the local call (see studio_llm_server_errors) or a config that points elsewhere.",
+        "OK",
+    ),
 ]
 
 # ---- per-node LIVENESS rules (group studio-llm-lane, evaluated every minute) -------------------------------------------------------------------
