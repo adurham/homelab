@@ -24,6 +24,23 @@ Game rigs always win. `studio_llm_rig_guard: true` installs, under `~/bin` on th
 Everything fails closed: an unreadable check counts as a rig, a dead guard cuts the lane. A hold older than 600 s of quiet means the guard is not
 clearing it.
 
+## Admission cap: a full node says "full" instead of queueing (Studio 2)
+
+`studio_llm_admission_max_inflight` (per host, 0 = off) sets the fork's `MLX_VLM_ADMISSION_MAX_INFLIGHT`. At N generation requests in the server
+(running + queued) a NEW request that Hermes labelled `normal` or `background` is refused at once: HTTP 503, `Retry-After: 3`, body
+`code: at_capacity`. Interactive and unlabelled requests (a person, the canary) are never refused. Studio 2 runs 2: `MLX_VLM_INTERACTIVE_RESERVE=1`
+leaves two slots open to background work anyway, and four children behind three slots gave a 280 s queue, 46 s prefills and a 23% cache hit
+where two gave 10 s, 1.7 s and 95%. Studio 1 is deliberately left at 0 (its production path is unchanged).
+
+Hermes retries a 503 three times (3 s apart, honouring `Retry-After`), then walks the role's `fallback_providers` chain. That chain only
+exists if each entry is a `{provider, model}` mapping: **a bare string (`- ollama-cloud`) is silently dropped**, and a child with no chain
+dies with "add a backup provider". Every delegation option had bare strings until 2026-12-11, so a local-lane failure of any kind (a crash, a rig
+taking the node down, a 500) killed the child instead of moving it to cloud. `hermes fallback check --live` shows whether a chain entry works.
+
+Measured 2026-12-11, the same 7 children twice (4 on Studio 2, 3 on Studio 1): with the cap on but no working fallback, 2 of the 4 Studio 2
+children died (70 refusals from retry loops); with fallbacks repaired, **7 of 7 completed, 2 overflowed to cloud (nous), 5 stayed local, 7
+refusals**, prefix-cache hit 94.5% (Studio 1) and 95.2% (Studio 2), mean prefill 1.2 s and 1.0 s, every test file valid against the reference module.
+
 ## Monitoring (collectors write metrics, Grafana alerts; nothing alerts from a script)
 
 Everything runs on `amd-workstation` (the only box that reaches the tailnet) and lands in node_exporter's textfile directory.
