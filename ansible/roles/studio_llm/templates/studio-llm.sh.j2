@@ -88,7 +88,7 @@ cat > "{{ studio_llm_dir }}/run/stamp.json" <<STAMP
 STAMP
 
 export MLX_VLM_PIN_MODEL="$MODEL"
-{% for k, v in studio_llm_env | dictsort %}
+{% for k, v in studio_llm_env_all | dictsort %}
 export {{ k }}={{ v | quote }}
 {% endfor %}
 

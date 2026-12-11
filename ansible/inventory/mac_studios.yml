@@ -18,3 +18,4 @@ all:
           ansible_host: 100.66.38.13
           studio_llm_enabled: true
           studio_llm_rig_guard: true
+          studio_llm_admission_max_inflight: 2     # measured: 2 children = 95% cache hit, 10 s queue; 4 = 23%, 280 s. A 3rd labelled request is refused (503) and falls back to cloud

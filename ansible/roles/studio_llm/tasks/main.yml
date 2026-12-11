@@ -6,7 +6,7 @@
 - name: Derived values
   tags: [always]
   ansible.builtin.set_fact:
-    studio_llm_env_sha: "{{ (studio_llm_env | to_json(sort_keys=True) ~ studio_llm_max_seqs ~ studio_llm_draft_block_size ~ studio_llm_max_tokens) | hash('sha1') | truncate(12, True, '') }}"
+    studio_llm_env_sha: "{{ (studio_llm_env_all | to_json(sort_keys=True) ~ studio_llm_max_seqs ~ studio_llm_draft_block_size ~ studio_llm_max_tokens) | hash('sha1') | truncate(12, True, '') }}"
     studio_llm_release_id: "{{ (studio_llm_fork_commit ~ studio_llm_python ~ (studio_llm_extra_pip | join(',')) ~ lookup('ansible.builtin.file', 'constraints.txt')) | hash('sha1') | truncate(12, True, '') }}"
 
 # An unmanaged launcher guards on `pgrep -f "<name of the other lane>|mlx_lm.server"`, a text match on ANY command line. The

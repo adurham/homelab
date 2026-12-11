@@ -15,9 +15,9 @@ studio_llm_port: 52600
 
 # --- the serving code: an immutable tag of the fork, installed into a release dir keyed by the lock inputs ---
 studio_llm_fork_repo: "https://github.com/adurham/mlx-vlm.git"
-studio_llm_fork_tag: "v0.8.3+adurham.7"
-studio_llm_fork_commit: "4a47c40182b42d1d1aeb7d4df20974726d81c675"        # the commit the tag must resolve to
-studio_llm_fork_version: "0.8.3+adurham.7"
+studio_llm_fork_tag: "v0.8.3+adurham.8"
+studio_llm_fork_commit: "0204daf30c66d8a990f522399f1d2dd4b6ae7061"        # the commit the tag must resolve to
+studio_llm_fork_version: "0.8.3+adurham.8"
 # The MTP drafter is split out of the weights by mlx_vlm/speculative code. Key it to the commit where that code last changed,
 # NOT to every fork release, or each scheduler-only release would trigger a pointless rebuild. Bump this only when a diff touches
 # mlx_vlm/speculative/ or mlx_vlm/models/ (git diff <old> <new> -- mlx_vlm/speculative mlx_vlm/models).
@@ -65,6 +65,13 @@ studio_llm_env:
   MLX_VLM_EFFORT_ALIASES: "1"               # Hermes sends none/medium/max, Qwen4 accepts only off/low/high/xhigh: without this those are HTTP 500s that push children onto the cloud fallback
   MLX_VLM_TOOL_PARSER_DEFAULT: "qwen3_coder"  # Qwen4 leaves chat_template unset, so no tool parser was inferred and every tool call came back as raw text (an agent child looped 10+ min); unset = RAW TEXT, set = structured tool_calls
   HF_HUB_OFFLINE: "1"                       # --trust-remote-code is on, so never let the server fetch code at runtime
+
+# Per-node admission cap (fork patch 13): at N generation requests in the server (running + queued) a NEW request Hermes labelled normal or
+# background is refused at once with HTTP 503 + Retry-After, and Hermes retries a couple of times and then falls back to cloud, instead of
+# queueing behind full slots (4 children behind 3 slots: 280 s queue, 46 s prefill, 23% cache hits; 2 children: 10 s, 1.7 s, 95%).
+# 0 (default) = off and the launcher renders exactly as before. Interactive and unlabelled requests are never refused.
+studio_llm_admission_max_inflight: 0
+studio_llm_env_all: "{{ studio_llm_env | combine({'MLX_VLM_ADMISSION_MAX_INFLIGHT': (studio_llm_admission_max_inflight | string)} if (studio_llm_admission_max_inflight | int) > 0 else {}) }}"
 
 # --- the other (multi-node) lane: it owns the GPU while it listens on these ---
 studio_llm_other_lane_ports: [52415, 52416]

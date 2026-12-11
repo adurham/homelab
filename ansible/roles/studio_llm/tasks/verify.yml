@@ -28,7 +28,7 @@
         ENV=$(ps -wwE -p "$PID" | tr ' ' '\n')
         CMD=$(ps -o command= -p "$PID")
         bad=""
-        {% for k, v in studio_llm_env | dictsort %}
+        {% for k, v in studio_llm_env_all | dictsort %}
         echo "$ENV" | grep -qx {{ (k ~ '=' ~ v) | quote }} || bad="$bad {{ k }}"
         {% endfor %}
         echo "$ENV" | grep -q '^MLX_VLM_PIN_MODEL=' || bad="$bad MLX_VLM_PIN_MODEL"
