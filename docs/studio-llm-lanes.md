@@ -3,10 +3,10 @@
 Two Mac Studios (M4 Max, 128 GB) each serve Qwen4-35B-A3B (oQ8e + MTP) from the `adurham/mlx-vlm` fork on `:52600`
 (OpenAI-compatible). Built and deployed by `ansible/roles/studio_llm` (`ansible/deploy_studio_llm.yml`).
 
-| node | host | tailnet | role | rig guard |
-|---|---|---|---|---|
-| `studio-1` | `macstudio-m4-1` | `100.91.246.26` | production lane (Hermes aux tasks, `jr-coder`) | off |
-| `studio-2` | `macstudio-m4-2` | `100.66.38.13` | fan-out node (`local-tester`, `local-code-analyzer`); shares the Mac with the OOT / Bloodborne game rigs | **on** |
+| node | host | tailnet | role | rig guard | admission cap |
+|---|---|---|---|---|---|
+| `studio-1` | `macstudio-m4-1` | `100.91.246.26` | production lane (Hermes aux tasks, `jr-coder`) | off | **3** |
+| `studio-2` | `macstudio-m4-2` | `100.66.38.13` | fan-out node (`local-tester`, `local-code-analyzer`); shares the Mac with the OOT / Bloodborne game rigs | **on** | **2** |
 
 **Capacity rule (measured on Studio 2):** more than ~3 concurrent conversations per node collapses the prefix cache. 4 children gave a 23% cache
 hit, 280 s queue wait and 46 s prefill per request; 2 children gave 95%, 10 s and 1.7 s. A node is not a bigger lane, it is 3 more slots.
@@ -24,18 +24,17 @@ Game rigs always win. `studio_llm_rig_guard: true` installs, under `~/bin` on th
 Everything fails closed: an unreadable check counts as a rig, a dead guard cuts the lane. A hold older than 600 s of quiet means the guard is not
 clearing it.
 
-## Admission cap: a full node says "full" instead of queueing (Studio 2)
+## Admission cap: a full node says "full" instead of queueing (Studio 1: 3, Studio 2: 2)
 
 `studio_llm_admission_max_inflight` (per host, 0 = off) sets the fork's `MLX_VLM_ADMISSION_MAX_INFLIGHT`. At N generation requests in the server
 (running + queued) a NEW request that Hermes labelled `normal` or `background` is refused at once: HTTP 503, `Retry-After: 3`, body
 `code: at_capacity`. Interactive and unlabelled requests (a person, the canary) are never refused. Studio 2 runs 2: `MLX_VLM_INTERACTIVE_RESERVE=1`
 leaves two slots open to background work anyway, and four children behind three slots gave a 280 s queue, 46 s prefills and a 23% cache hit
-where two gave 10 s, 1.7 s and 95%. Studio 1 is deliberately left at 0 (its production path is unchanged).
+where two gave 10 s, 1.7 s and 95%. Studio 1 runs 3 (`v0.8.3+adurham.8`, deployed 2026-12-13), capping at its 3-slot boundary so a 4th request overflows cleanly to `ollama-cloud-team` instead of queueing.
 
-Hermes retries a 503 three times (3 s apart, honouring `Retry-After`), then walks the role's `fallback_providers` chain. That chain only
+Hermes retries a 503 three times (3 s apart, honouring `Retry-After`), then walks the role's `fallback_providers` chain (or `main-agent` for auxiliary tasks). That chain only
 exists if each entry is a `{provider, model}` mapping: **a bare string (`- ollama-cloud`) is silently dropped**, and a child with no chain
-dies with "add a backup provider". Every delegation option had bare strings until 2026-12-11, so a local-lane failure of any kind (a crash, a rig
-taking the node down, a 500) killed the child instead of moving it to cloud. `hermes fallback check --live` shows whether a chain entry works.
+dies with "add a backup provider". Every delegation option across `default` and all six lane profiles (`comma-pm`, `hub-pm`, `nest-pm`, `ps5-pm`, `shark-pm`, `switch-pm`) now uses `{provider, model}` mappings (`ollama-cloud-team` -> `nous`). `hermes fallback check --live` shows whether the primary chain entries work.
 
 Measured 2026-12-11, the same 7 children twice (4 on Studio 2, 3 on Studio 1): with the cap on but no working fallback, 2 of the 4 Studio 2
 children died (70 refusals from retry loops); with fallbacks repaired, **7 of 7 completed, 2 overflowed to cloud (nous), 5 stayed local, 7
@@ -47,8 +46,8 @@ Everything runs on `amd-workstation` (the only box that reaches the tailnet) and
 
 | collector | cadence | file | metrics |
 |---|---|---|---|
-| `ansible/files/workstation/studio-llm-probe.py` (user timer `studio-llm-probe.timer`) | 1 min | `hermes_lane_probe.prom` | `hermes_lane_probe_*{node}`: `up`, `http_ok`, `ssh_ok`, `rig_hold`, `hold_local`, `lane_held`, `rig_signal_age_seconds`, `guard_tick_age_seconds`, `server_procs`, `lock_present`, `timestamp_seconds` |
-| `ansible/files/workstation/local_lane_report.py` (Hermes cron `local-lane-report`) | 6 h | `hermes_local_lane.prom` | `hermes_local_lane_*{node}`: latency, cache, 4xx/5xx, reloads, disk, swap, report timestamp; `task_calls` is Hermes-side and has no node |
+| `ansible/files/workstation/studio-llm-probe.py` (user timer `studio-llm-probe.timer`) | 1 min | `hermes_lane_probe.prom` | `hermes_lane_probe_*{node}`: `up`, `http_ok`, `ssh_ok`, `rig_hold`, `hold_local`, `lane_held`, `rig_signal_age_seconds`, `guard_tick_age_seconds`, `server_procs`, `lock_present`, `admission_cap`, `admission_refused_total`, `in_flight`, `last_completed_age_seconds`, `timestamp_seconds`, plus Hermes-side `broken_fallback_warnings_15m`, `at_capacity_failures_15m` |
+| `ansible/files/workstation/local_lane_report.py` (Hermes cron `local-lane-report`) | 6 h | `hermes_local_lane.prom` | `hermes_local_lane_*{node}`: latency, cache, 4xx/5xx, `admission_refused*`, reloads, disk, swap, report timestamp; `task_calls` is Hermes-side and has no node |
 
 Install (both are repo copies; the live copies must match):
 
@@ -70,6 +69,10 @@ Group `studio-llm-lane` (every minute, from the probe):
 | `studio_lane_guard_stale_studio_2` | guard heartbeat older than 5 min (critical) | the dead-man cuts the lane at 7 min |
 | `studio_lane_hold_stuck_studio_2` | a hold 15 min past its last rig signal | the guard is not clearing it |
 | `studio_lane_up_during_hold_studio_2` | server ready for 4 straight minutes while a hold is set (critical) | a rig is sharing the GPU with the server |
+| `studio_lane_cap_refusal_storm_<node>` | >= 5 cap refusals/min in >= 3 of last 5 min | healthy burst overflow clears in 10-15 s; sustained refusals indicate broken fallbacks or heavy over-capacity fanout |
+| `studio_lane_at_cap_wedged_<node>` | `in_flight >= admission_cap` and `last_completed_age >= 600 s` while `up == 1` (`for: 2m`) | node wedged at cap with zero completions |
+| `studio_lane_broken_fallback` | `fallback_providers has no usable routes` in `agent.log` (last 15 min) | a role has malformed/bare-string `fallback_providers` |
+| `studio_lane_at_capacity_terminal_failure` | delegated child ended with `at_capacity` error (last 15 min) | a child died on 503 instead of overflowing to cloud |
 
 Group `studio-llm` (every 5 min, from the 6-hourly report): `report_stale_<node>` (9 h), `server_errors`, `model_refused`, `disk_low` (< 25 GB), `swapping` (muted
 during a hold), and Studio 1 only: `reload`, `cache_misses`, `interactive_wait`, `slow_decode`. Studio 2 is excluded from those four on purpose: every

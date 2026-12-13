@@ -108,8 +108,8 @@ def collect(host, ip):
     iwait_6h, bwait_6h = [], []  # queue waits (s) of interactive / background requests in the last 6 h
     rows_p, rows_d = [], []
     errs = Counter()
-    n404 = n500 = loads = req = 0
-    n404r = n500r = loadsr = 0
+    n404 = n500 = n503 = loads = req = 0
+    n404r = n500r = n503r = loadsr = 0
     for line in log_text.split("\n"):
         t = ts(line)
         if "Loading model:" in line:
@@ -135,6 +135,10 @@ def collect(host, ip):
             n500 += 1
             if t is not None and t >= RS:
                 n500r += 1
+        if "Admission refused:" in line:
+            n503 += 1
+            if t is not None and t >= RS:
+                n503r += 1
         if "Request completed" in line:
             req += 1
         if "APCAdmissionError" in line or "cannot fit the APC" in line:
@@ -164,9 +168,11 @@ def collect(host, ip):
         req=req,
         n404=n404,
         n500=n500,
+        n503=n503,
         loads=loads,
         n404r=n404r,
         n500r=n500r,
+        n503r=n503r,
         loadsr=loadsr,
         errs=errs,
         iwait_6h=iwait_6h,
@@ -316,6 +322,8 @@ for node, _, _ in NODES:
     m("background_requests_6h", len(r["bwait_6h"]), lab(node))
     m("http_404_6h", r["n404r"], lab(node))
     m("http_500_6h", r["n500r"], lab(node))
+    m("admission_refused", r["n503"], lab(node))
+    m("admission_refused_6h", r["n503r"], lab(node))
     m("model_reloads_6h", r["loadsr"], lab(node))
     m("disk_free_gb", int(free) if free.isdigit() else None, lab(node))
     m("swap_used_mb", float(swap) if swap.replace(".", "", 1).isdigit() else None, lab(node))
@@ -338,6 +346,8 @@ HELP = {
     "cache_continuations_6h": "Tool-loop continuations in the last 6 hours.",
     "http_404_6h": "HTTP 404 model_not_found in the last 6 hours.",
     "http_500_6h": "HTTP 500 in the last 6 hours.",
+    "admission_refused": "Admission cap refusals (HTTP 503 at_capacity) in the report window.",
+    "admission_refused_6h": "Admission cap refusals (HTTP 503 at_capacity) in the last 6 hours.",
     "model_reloads_6h": "Model loads in the last 6 hours (a planned deploy is one; every rig stop/start on Studio 2 is one).",
     "interactive_wait_seconds_6h": "Time a user's streaming request waited for a slot before its prefill started, last 6 h, by quantile.",
     "interactive_requests_6h": "Streaming (interactive) requests started in the last 6 hours.",

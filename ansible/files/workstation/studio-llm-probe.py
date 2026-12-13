@@ -37,13 +37,40 @@ MISSING = 999999
 
 # Runs on the Mac (BSD stat/pgrep). Prints key=value lines; nothing here can change state.
 REMOTE = r"""
-S="$HOME/.exo"; now=$(date +%s)
+S="$HOME/.exo"; L="$HOME/Library/Logs/studio-llm.log"; now=$(date +%s)
 age() { m=$(stat -f %m "$1" 2>/dev/null) && echo $((now - m)) || echo -1; }
 echo "hold_age=$(age "$S/rig-hold")"
 echo "tick_age=$(age "$S/rig-guard-tick")"
 echo "hold_local=$([ -f "$S/hold-local-llm" ] && echo 1 || echo 0)"
 echo "lock=$([ -d "$S/studio-llm.lock" ] && echo 1 || echo 0)"
+pid=$(pgrep -f 'mlx_vlm.server.*52600' | head -1)
 echo "procs=$(pgrep -f 'mlx_vlm.server.*52600' | wc -l | tr -d ' ')"
+cap=$([ -n "$pid" ] && ps -wwE -p "$pid" 2>/dev/null | tr ' ' '\n' | sed -n 's/^MLX_VLM_ADMISSION_MAX_INFLIGHT=//p' | head -1 || true)
+echo "cap=${cap:-0}"
+pstart=$([ -n "$pid" ] && ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ' '_' | sed 's/^_//;s/_$//' || true)
+echo "proc_start=${pstart:-none}"
+rline=$(grep -aE 'Loading model:|Admission refused:' "$L" 2>/dev/null | tail -1 || true)
+if printf '%s' "$rline" | grep -q 'Admission refused:'; then
+  rtot=$(printf '%s' "$rline" | sed -n 's/.*refused_total=\([0-9][0-9]*\).*/\1/p')
+  echo "refused_total=${rtot:-0}"
+  echo "refused_seen=1"
+elif printf '%s' "$rline" | grep -q 'Loading model:'; then
+  echo "refused_total=0"
+  echo "refused_seen=1"
+else
+  echo "refused_total=-1"
+  echo "refused_seen=0"
+fi
+ifline=$(grep -aE 'Loading model:|Request started:|Request completed:|Request failed:' "$L" 2>/dev/null | tail -1 || true)
+infl=$(printf '%s' "$ifline" | sed -n 's/.*in_flight=\([0-9][0-9]*\).*/\1/p')
+echo "in_flight=${infl:-0}"
+cline=$(grep -a 'Request completed:' "$L" 2>/dev/null | tail -1 | cut -c1-19 || true)
+cts=$([ -n "$cline" ] && date -j -f '%Y-%m-%d %H:%M:%S' "$cline" '+%s' 2>/dev/null || echo -1)
+if [ "$cts" -ge 0 ] 2>/dev/null; then
+  echo "last_completed_age=$((now - cts))"
+else
+  echo "last_completed_age=-1"
+fi
 """
 
 
@@ -94,21 +121,135 @@ def read_state(host):
     if out.returncode != 0:
         return None
     state = {}
+    str_state = {}
     for line in out.stdout.splitlines():
         key, _, val = line.partition("=")
-        if key and val.lstrip("-").isdigit():
-            state[key.strip()] = int(val)
-    return state if {"hold_age", "tick_age", "hold_local", "lock", "procs"} <= state.keys() else None
+        k = key.strip()
+        v = val.strip()
+        if k == "proc_start":
+            str_state[k] = v
+        elif k and v.lstrip("-").isdigit():
+            state[k] = int(v)
+    if not ({"hold_age", "tick_age", "hold_local", "lock", "procs"} <= state.keys()):
+        return None
+    state.update(str_state)
+    return state
 
 
-def probe(node):
+def _state_cache_path():
+    home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    return os.path.join(home, "cache", "studio_llm_probe_state.json")
+
+
+def _load_cache():
+    try:
+        with open(_state_cache_path(), encoding="utf-8") as fh:
+            d = json.load(fh)
+            return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_cache(cache):
+    path = _state_cache_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def probe_hermes_local_health(window_s=900):
+    """Count recent broken-fallback warnings in agent.log and terminal at_capacity child failures."""
+    home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    now = time.time()
+    cutoff = now - window_s
+    broken_warnings = 0
+    for suffix in ("", ".1"):
+        log_path = os.path.join(home, "logs", "agent.log" + suffix)
+        if not os.path.isfile(log_path):
+            continue
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if "fallback_providers has no usable routes" not in line:
+                        continue
+                    ts_str = line[:19]
+                    try:
+                        ts = time.mktime(time.strptime(ts_str, "%Y-%m-%d %H:%M:%S"))
+                    except ValueError:
+                        continue
+                    if ts >= cutoff:
+                        broken_warnings += 1
+        except OSError:
+            continue
+
+    at_cap_failures = 0
+    deleg_dir = os.path.join(home, "cache", "delegation", "live")
+    if os.path.isdir(deleg_dir):
+        try:
+            with os.scandir(deleg_dir) as it:
+                for entry in it:
+                    if not entry.is_dir():
+                        continue
+                    try:
+                        if entry.stat().st_mtime < cutoff:
+                            continue
+                    except OSError:
+                        continue
+                    mpath = os.path.join(entry.path, "manifest.json")
+                    if not os.path.isfile(mpath):
+                        continue
+                    try:
+                        manifest = json.load(open(mpath, encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    for task in manifest.get("tasks") or []:
+                        if task.get("status") != "failed":
+                            continue
+                        tlog = task.get("log")
+                        if not tlog or not os.path.isfile(tlog):
+                            continue
+                        try:
+                            with open(tlog, encoding="utf-8", errors="replace") as tfh:
+                                tfh.seek(max(0, os.path.getsize(tlog) - 4096))
+                                tail = tfh.read()
+                            if "at_capacity" in tail or "lane at capacity" in tail:
+                                at_cap_failures += 1
+                        except OSError:
+                            continue
+        except OSError:
+            pass
+    return broken_warnings, at_cap_failures
+
+
+def probe(node, prev_cache=None):
     name, host, ip, guard = node
     http_ok, up = read_health(ip)
     state = read_state(host)
     rows = [("http_ok", http_ok), ("up", up), ("ssh_ok", 0 if state is None else 1), ("guard_expected", guard)]
+    cache_entry = dict((prev_cache or {}).get(name) or {})
     if state is not None:
         held = 1 if state["hold_age"] >= 0 else 0
         local = state["hold_local"]
+        pstart = str(state.get("proc_start") or "none")
+        refused_seen = state.get("refused_seen", 0)
+        refused_raw = state.get("refused_total", -1)
+        if refused_seen and refused_raw >= 0:
+            refused_total = refused_raw
+        elif (
+            pstart != "none"
+            and cache_entry.get("proc_start") == pstart
+            and isinstance(cache_entry.get("refused_total"), int)
+        ):
+            refused_total = cache_entry["refused_total"]
+        else:
+            refused_total = 0
+        if pstart != "none":
+            cache_entry = {"proc_start": pstart, "refused_total": refused_total}
         rows += [
             ("rig_hold", held),
             ("hold_local", local),
@@ -116,41 +257,75 @@ def probe(node):
             ("server_procs", state["procs"]),
             ("lock_present", state["lock"]),
             ("timestamp_seconds", int(time.time())),
+            ("admission_cap", max(0, state.get("cap", 0))),
+            ("admission_refused_total", refused_total),
+            ("in_flight", max(0, state.get("in_flight", 0))),
         ]
+        if state.get("last_completed_age", -1) >= 0:
+            rows.append(("last_completed_age_seconds", state["last_completed_age"]))
         if held:
             rows.append(("rig_signal_age_seconds", state["hold_age"]))
         if guard:
             rows.append(("guard_tick_age_seconds", MISSING if state["tick_age"] < 0 else state["tick_age"]))
-    return name, rows
+    return name, rows, cache_entry
 
 
 HELP = {
-    "http_ok": "1 when /health answered 200 (10 s per try, one retry) from the workstation.",
-    "up": "1 when /health reports a loaded, ready model.",
-    "ssh_ok": "1 when the Mac's rig/guard state could be read over ssh (0: the Mac is unreachable, which is not the same as the server being down).",
-    "guard_expected": "1 when a rig-first guard runs on this node and its heartbeat must be fresh.",
-    "rig_hold": "1 while rig-hold exists: a game rig keeps the lane off on purpose.",
-    "hold_local": "1 while hold-local-llm exists: the lane is switched off by hand/ansible.",
-    "lane_held": "1 when the lane is intentionally off (a rig hold or a manual hold); 'down' is then expected.",
-    "server_procs": "Processes matching the mlx_vlm server on :52600.",
-    "lock_present": "1 while the launcher's single-flight lock directory exists.",
-    "timestamp_seconds": "Unix time of this node's last successful state read (alert when stale).",
-    "rig_signal_age_seconds": "Seconds since the guard last saw a rig signal (rig-hold mtime); the guard clears the hold after 600 s of quiet.",
-    "guard_tick_age_seconds": f"Seconds since the rig guard's last completed poll; {MISSING} when its heartbeat file is missing.",
+    "http_ok": ("gauge", "1 when /health answered 200 (10 s per try, one retry) from the workstation."),
+    "up": ("gauge", "1 when /health reports a loaded, ready model."),
+    "ssh_ok": (
+        "gauge",
+        "1 when the Mac's rig/guard state could be read over ssh (0: the Mac is unreachable, which is not the same as the server being down).",
+    ),
+    "guard_expected": ("gauge", "1 when a rig-first guard runs on this node and its heartbeat must be fresh."),
+    "rig_hold": ("gauge", "1 while rig-hold exists: a game rig keeps the lane off on purpose."),
+    "hold_local": ("gauge", "1 while hold-local-llm exists: the lane is switched off by hand/ansible."),
+    "lane_held": (
+        "gauge",
+        "1 when the lane is intentionally off (a rig hold or a manual hold); 'down' is then expected.",
+    ),
+    "server_procs": ("gauge", "Processes matching the mlx_vlm server on :52600."),
+    "lock_present": ("gauge", "1 while the launcher's single-flight lock directory exists."),
+    "timestamp_seconds": ("gauge", "Unix time of this node's last successful state read (alert when stale)."),
+    "admission_cap": ("gauge", "Configured MLX_VLM_ADMISSION_MAX_INFLIGHT on the running server (0 = cap off)."),
+    "admission_refused_total": (
+        "counter",
+        "Monotonic AdmissionMiddleware refusal count since server start (preserved across log rotation).",
+    ),
+    "in_flight": ("gauge", "Latest in_flight count logged by the server."),
+    "last_completed_age_seconds": ("gauge", "Seconds since the last Request completed line in the server log."),
+    "rig_signal_age_seconds": (
+        "gauge",
+        "Seconds since the guard last saw a rig signal (rig-hold mtime); the guard clears the hold after 600 s of quiet.",
+    ),
+    "guard_tick_age_seconds": (
+        "gauge",
+        f"Seconds since the rig guard's last completed poll; {MISSING} when its heartbeat file is missing.",
+    ),
+    "broken_fallback_warnings_15m": (
+        "gauge",
+        "Count of 'fallback_providers has no usable routes' warnings in agent.log in the last 15 minutes.",
+    ),
+    "at_capacity_failures_15m": (
+        "gauge",
+        "Count of delegated child failures ending on HTTP 503 at_capacity in the last 15 minutes.",
+    ),
 }
 
 
-def render(results):
+def render(results, fleet_rows=()):
     by_metric = {}
     for name, rows in results:
         for metric, val in rows:
             by_metric.setdefault(metric, []).append(f'hermes_lane_probe_{metric}{{node="{name}"}} {val}')
+    for metric, val in fleet_rows:
+        by_metric.setdefault(metric, []).append(f"hermes_lane_probe_{metric} {val}")
     out = []
-    for metric in HELP:
+    for metric, (mtype, help_text) in HELP.items():
         if metric in by_metric:
             out += [
-                f"# HELP hermes_lane_probe_{metric} {HELP[metric]}",
-                f"# TYPE hermes_lane_probe_{metric} gauge",
+                f"# HELP hermes_lane_probe_{metric} {help_text}",
+                f"# TYPE hermes_lane_probe_{metric} {mtype}",
                 *by_metric[metric],
             ]
     return "\n".join(out) + "\n"
@@ -164,9 +339,23 @@ def main():
     nodes = (
         [tuple(n) for n in json.loads(os.environ["LANE_PROBE_NODES"])] if os.environ.get("LANE_PROBE_NODES") else NODES
     )
+    cache = _load_cache()
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes)) as pool:
-        results = list(pool.map(probe, nodes))
-    text = render(results)
+        raw_results = list(pool.map(lambda n: probe(n, cache), nodes))
+    results = []
+    new_cache = dict(cache)
+    for name, rows, centry in raw_results:
+        results.append((name, rows))
+        if centry:
+            new_cache[name] = centry
+    if not args.print:
+        _save_cache(new_cache)
+    broken_warnings, at_cap_failures = probe_hermes_local_health()
+    fleet_rows = [
+        ("broken_fallback_warnings_15m", broken_warnings),
+        ("at_capacity_failures_15m", at_cap_failures),
+    ]
+    text = render(results, fleet_rows)
     if args.print:
         sys.stdout.write(text)
         return 0

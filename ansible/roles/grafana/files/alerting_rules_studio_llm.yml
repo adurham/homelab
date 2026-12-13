@@ -755,6 +755,120 @@ groups:
           lane: studio-llm
           node: studio-1
         isPaused: false
+      - uid: studio_lane_cap_refusal_storm_studio_1
+        title: Studio 1 admission-cap refusal storm
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: victoriametrics
+            model:
+              datasource:
+                type: prometheus
+                uid: victoriametrics
+              editorMode: code
+              expr: sum_over_time((rate(hermes_lane_probe_admission_refused_total{node="studio-1"}[2m]) * 60 >= bool 5)[5m:1m]) >= bool 3
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                    params: []
+                  type: query
+              datasource:
+                name: Expression
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: Studio 1 is refusing >= 5 requests/min for >= 3 of the last 5 minutes
+          description: 'AdmissionMiddleware on macstudio-m4-1 has refused >= 5 normal/background requests per minute in at least 3 of the last 5 minutes. Healthy burst overflow finishes in ~10-15 s (1-2 minutes); sustained refusals mean broken fallback retries or heavy over-capacity fanout. Check: grep -a ''Admission refused:'' ~/Library/Logs/studio-llm.log on macstudio-m4-1 and ~/.hermes/logs/agent.log.'
+        labels:
+          severity: warning
+          lane: studio-llm
+          node: studio-1
+        isPaused: false
+      - uid: studio_lane_at_cap_wedged_studio_1
+        title: Studio 1 lane wedged at admission cap
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: victoriametrics
+            model:
+              datasource:
+                type: prometheus
+                uid: victoriametrics
+              editorMode: code
+              expr: (max by (node) (hermes_lane_probe_admission_cap{node="studio-1"}) > bool 0) * (max by (node) (hermes_lane_probe_in_flight{node="studio-1"}) >= bool max by (node) (hermes_lane_probe_admission_cap{node="studio-1"})) * (max by (node) (hermes_lane_probe_last_completed_age_seconds{node="studio-1"}) >= bool 600) * (max by (node) (hermes_lane_probe_up{node="studio-1"}) > bool 0)
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                    params: []
+                  type: query
+              datasource:
+                name: Expression
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        annotations:
+          summary: Studio 1 has been at its admission cap with no completed request for 10+ minutes
+          description: in_flight >= admission_cap on macstudio-m4-1 and no Request completed line has appeared in ~/Library/Logs/studio-llm.log for >= 10 minutes while /health still says ready. Check ~/Library/Logs/studio-llm.log on macstudio-m4-1.
+        labels:
+          severity: warning
+          lane: studio-llm
+          node: studio-1
+        isPaused: false
       - uid: studio_lane_blind_studio_2
         title: Studio 2 local lane cannot be observed
         condition: C
@@ -864,6 +978,120 @@ groups:
         annotations:
           summary: The Studio 2 lane (:52600) has had no ready model for 10 minutes and nothing is holding it off
           description: '/health has reported no ready model on every probe for 5 minutes, and neither a rig hold nor hold-local-llm is set, so this is not a game rig and not a manual stop. Hermes falls back to cloud, so nothing is broken for the user. See ~/Library/Logs/studio-llm.log on macstudio-m4-2; the watchdog should have restarted it within 5 minutes. A rig that starts takes the lane down on purpose (that is muted here): before restarting anything check `ls ~/.exo/rig-hold` on macstudio-m4-2, and never start the server by hand next to a running rig. Redeploy: ansible-playbook ansible/deploy_studio_llm.yml --limit studio-2.'
+        labels:
+          severity: warning
+          lane: studio-llm
+          node: studio-2
+        isPaused: false
+      - uid: studio_lane_cap_refusal_storm_studio_2
+        title: Studio 2 admission-cap refusal storm
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: victoriametrics
+            model:
+              datasource:
+                type: prometheus
+                uid: victoriametrics
+              editorMode: code
+              expr: sum_over_time((rate(hermes_lane_probe_admission_refused_total{node="studio-2"}[2m]) * 60 >= bool 5)[5m:1m]) >= bool 3
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                    params: []
+                  type: query
+              datasource:
+                name: Expression
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: Studio 2 is refusing >= 5 requests/min for >= 3 of the last 5 minutes
+          description: 'AdmissionMiddleware on macstudio-m4-2 has refused >= 5 normal/background requests per minute in at least 3 of the last 5 minutes. Healthy burst overflow finishes in ~10-15 s (1-2 minutes); sustained refusals mean broken fallback retries or heavy over-capacity fanout. Check: grep -a ''Admission refused:'' ~/Library/Logs/studio-llm.log on macstudio-m4-2 and ~/.hermes/logs/agent.log.'
+        labels:
+          severity: warning
+          lane: studio-llm
+          node: studio-2
+        isPaused: false
+      - uid: studio_lane_at_cap_wedged_studio_2
+        title: Studio 2 lane wedged at admission cap
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: victoriametrics
+            model:
+              datasource:
+                type: prometheus
+                uid: victoriametrics
+              editorMode: code
+              expr: (max by (node) (hermes_lane_probe_admission_cap{node="studio-2"}) > bool 0) * (max by (node) (hermes_lane_probe_in_flight{node="studio-2"}) >= bool max by (node) (hermes_lane_probe_admission_cap{node="studio-2"})) * (max by (node) (hermes_lane_probe_last_completed_age_seconds{node="studio-2"}) >= bool 600) * (max by (node) (hermes_lane_probe_up{node="studio-2"}) > bool 0)
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                    params: []
+                  type: query
+              datasource:
+                name: Expression
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        annotations:
+          summary: Studio 2 has been at its admission cap with no completed request for 10+ minutes
+          description: in_flight >= admission_cap on macstudio-m4-2 and no Request completed line has appeared in ~/Library/Logs/studio-llm.log for >= 10 minutes while /health still says ready. Check ~/Library/Logs/studio-llm.log on macstudio-m4-2.
         labels:
           severity: warning
           lane: studio-llm
@@ -1039,4 +1267,116 @@ groups:
           severity: critical
           lane: studio-llm
           node: studio-2
+        isPaused: false
+      - uid: studio_lane_broken_fallback
+        title: Hermes delegation fallback config has unusable routes
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: victoriametrics
+            model:
+              datasource:
+                type: prometheus
+                uid: victoriametrics
+              editorMode: code
+              expr: max(hermes_lane_probe_broken_fallback_warnings_15m) > bool 0
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                    params: []
+                  type: query
+              datasource:
+                name: Expression
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: A Hermes delegation role declared fallback_providers with no usable routes in the last 15 min
+          description: ~/.hermes/logs/agent.log logged 'fallback_providers has no usable routes' (typically a bare string entry instead of a {provider, model} dict). Fix the profile's config.yaml so overflow does not die on 503 at_capacity.
+        labels:
+          severity: warning
+          lane: studio-llm
+        isPaused: false
+      - uid: studio_lane_at_capacity_terminal_failure
+        title: A delegated child died on Studio at_capacity
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: victoriametrics
+            model:
+              datasource:
+                type: prometheus
+                uid: victoriametrics
+              editorMode: code
+              expr: max(hermes_lane_probe_at_capacity_failures_15m) > bool 0
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                    params: []
+                  type: query
+              datasource:
+                name: Expression
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: At least one delegated child failed terminally with HTTP 503 at_capacity in the last 15 min
+          description: A delegated subagent under ~/.hermes/cache/delegation/live/ failed with error at_capacity instead of falling back to cloud. Inspect the failing task-*.log and that role's fallback_providers chain.
+        labels:
+          severity: warning
+          lane: studio-llm
         isPaused: false

@@ -194,6 +194,24 @@ def lane_rules():
                 f"--limit {node}." if guard else
                 f" Redeploy/rollback: ansible-playbook ansible/deploy_studio_llm.yml --limit {node} -e studio_llm_do_restart=true.")),
             "OK", node))
+        out.append((
+            f"studio_lane_cap_refusal_storm_{n}", f"{pretty} admission-cap refusal storm",
+            f"sum_over_time((rate(hermes_lane_probe_admission_refused_total{sel}[2m]) * 60 >= bool 5)[5m:1m]) >= bool 3",
+            "0s", "warning", f"{pretty} is refusing >= 5 requests/min for >= 3 of the last 5 minutes",
+            f"AdmissionMiddleware on {host} has refused >= 5 normal/background requests per minute in at least 3 of the last 5 minutes. "
+            "Healthy burst overflow finishes in ~10-15 s (1-2 minutes); sustained refusals mean broken fallback retries or heavy over-capacity "
+            f"fanout. Check: grep -a 'Admission refused:' ~/Library/Logs/studio-llm.log on {host} and ~/.hermes/logs/agent.log.",
+            "OK", node))
+        out.append((
+            f"studio_lane_at_cap_wedged_{n}", f"{pretty} lane wedged at admission cap",
+            f"(max by (node) (hermes_lane_probe_admission_cap{sel}) > bool 0) * "
+            f"(max by (node) (hermes_lane_probe_in_flight{sel}) >= bool max by (node) (hermes_lane_probe_admission_cap{sel})) * "
+            f"(max by (node) (hermes_lane_probe_last_completed_age_seconds{sel}) >= bool 600) * "
+            f"(max by (node) (hermes_lane_probe_up{sel}) > bool 0)",
+            "2m", "warning", f"{pretty} has been at its admission cap with no completed request for 10+ minutes",
+            f"in_flight >= admission_cap on {host} and no Request completed line has appeared in ~/Library/Logs/studio-llm.log for >= 10 minutes "
+            f"while /health still says ready. Check ~/Library/Logs/studio-llm.log on {host}.",
+            "OK", node))
         if not guard:
             continue
         out.append((
@@ -221,6 +239,20 @@ def lane_rules():
             f"is ready for 4 straight minutes during a hold means a game rig is sharing the GPU with it. Stop it now: ssh {host} "
             "'pkill -f \"mlx_vlm.server.*52600\"' (never a rig process), then check the guard.",
             "OK", node))
+    out.append((
+        "studio_lane_broken_fallback", "Hermes delegation fallback config has unusable routes",
+        "max(hermes_lane_probe_broken_fallback_warnings_15m) > bool 0",
+        "0s", "warning", "A Hermes delegation role declared fallback_providers with no usable routes in the last 15 min",
+        "~/.hermes/logs/agent.log logged 'fallback_providers has no usable routes' (typically a bare string entry instead of a "
+        "{provider, model} dict). Fix the profile's config.yaml so overflow does not die on 503 at_capacity.",
+        "OK", None))
+    out.append((
+        "studio_lane_at_capacity_terminal_failure", "A delegated child died on Studio at_capacity",
+        "max(hermes_lane_probe_at_capacity_failures_15m) > bool 0",
+        "0s", "warning", "At least one delegated child failed terminally with HTTP 503 at_capacity in the last 15 min",
+        "A delegated subagent under ~/.hermes/cache/delegation/live/ failed with error at_capacity instead of falling back to cloud. "
+        "Inspect the failing task-*.log and that role's fallback_providers chain.",
+        "OK", None))
     return out
 
 
