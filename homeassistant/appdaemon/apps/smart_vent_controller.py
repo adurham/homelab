@@ -338,6 +338,29 @@ MAX_CLOSED_RATIO_HEATING_WARN = 0.25
 HEAT_RISE_WARN_F = 45.0
 HEAT_RISE_EMERGENCY_F = 51.0
 
+# ── Heating bias: give the coldest room a bigger share of the furnace ───────
+# The thermostat targets the whole-house MEAN (all 14 room sensors averaged),
+# so a room can sit 1.5-2.5F under the setpoint indefinitely: it is 1 of 14
+# votes and can never pull the house up. Its own dampers are already open, so
+# the only lever left is its SHARE of the supply air, which is set by the other
+# dampers. This bias spends a small, guarded amount of extra closure on the
+# rooms that are at/above target while one room is persistently behind.
+#
+# The safety guard is the one already in _apply_backpressure_rooms: supply-air
+# RISE over the return, warn 45F / emergency 51F against a measured 39.5F at
+# gas low fire. No extra closure is granted without a live rise sample, and
+# none once the rise is within HEAT_BIAS_GUARD_HEADROOM_F of the warn band.
+HEAT_BIAS_ENABLED = False          # ships dark; shadow-publishes first
+HEAT_BIAS_ENTITY = "sensor.smart_vent_heat_bias"
+HEAT_BIAS_MIN_GAP_F = 1.5          # room must be this far under the heat target
+HEAT_BIAS_RECOVER_F = 1.0          # ...and this close to disarm again
+HEAT_BIAS_ARM_CALLS = 2            # consecutive completed calls behind to arm
+HEAT_BIAS_EXTRA_CLOSED_GAS = 1     # extra closed vent-equivalents, gas low fire
+HEAT_BIAS_EXTRA_CLOSED_HP = 0      # heat pump: no extension (head pressure)
+HEAT_BIAS_GUARD_HEADROOM_F = 3.0   # stop adding closure this far below warn
+HEAT_BIAS_MAX_CAP = 0.60           # never exceed this fraction closed, ever
+HEAT_BIAS_T60_SEC = 3600           # trailing mean window per room
+
 # ── Equipment state: which form of the system is running, at which tap ───────
 # One blower serves three forms, and each form has its own airflow and its own
 # limit, so the enclosure has to be per-form rather than one global number:
@@ -1279,6 +1302,15 @@ class SmartVentController(hass.Hass):
         self._delivery_penalty = {}
         self._delivery_last = {}
 
+        # Heating-bias state (see the HEAT_BIAS_* constants): a 60-minute
+        # trailing mean per room, the completed-call arming counter, and the
+        # decision published each cycle.
+        self._t60_buf = {}
+        self._heat_bias_bad_calls = 0
+        self._heat_bias_armed = False
+        self._heat_bias_prev_action = None
+        self._heat_bias = {}
+
         # SATURATION state (2026-09-02). A room is "saturated" once we have
         # PROVEN, by running the escalation experiment and watching it fail,
         # that it is physically incapable of absorbing more airflow — its duct
@@ -1819,6 +1851,15 @@ class SmartVentController(hass.Hass):
             room_positions = self._auto_calculate(
                 hvac_mode, hvac_action, eff_cool, eff_heat
             )
+
+        # Heating bias: record the trailing window and decide whether the
+        # coldest room may buy extra closure this cycle. Runs BEFORE the budget
+        # so every pass plans against a budget that already includes it, and
+        # publishes its decision whether or not HEAT_BIAS_ENABLED is on (the
+        # shadow run is how the thresholds get judged).
+        self._update_room_t60()
+        self._evaluate_heat_bias(hvac_action, eff_heat)
+        self._publish_heat_bias()
 
         # Concentrate airflow toward any struggling room by throttling already-
         # comfortable rooms. Symmetric: helps hot rooms when cooling, cold rooms
@@ -5953,6 +5994,171 @@ class SmartVentController(hass.Hass):
             return False
         return (rec["gap"] - gap) < SETPOINT_NUDGE_RECIRC_GAIN_F
 
+    # ── Heating bias: which room is behind, and may we spend closure on it ───
+
+    def _update_room_t60(self):
+        """Append each room's temperature to its trailing window (HEAT_BIAS_T60_SEC).
+
+        A flat mean over the window, not an EMA: the arming rule is specified
+        against how the room behaved across a whole call cycle, and the room
+        sawtooths about 1F per hourly call, so an instantaneous reading either
+        flips state every cycle or never moves at all.
+        """
+        now = self.datetime()
+        cutoff = now - timedelta(seconds=HEAT_BIAS_T60_SEC)
+        buf_all = getattr(self, "_t60_buf", None)
+        if buf_all is None:
+            buf_all = self._t60_buf = {}
+        for zone_name, zone in ZONES.items():
+            for room_name, sensors in zone["rooms"].items():
+                temp = self._read_temp(sensors["temp"])
+                if temp is None:
+                    continue
+                buf = buf_all.setdefault((zone_name, room_name), [])
+                buf.append((now, float(temp)))
+                while buf and buf[0][0] < cutoff:
+                    buf.pop(0)
+
+    def _t60_mean(self, key):
+        """Mean temperature for `key` over the trailing window, or None."""
+        buf = (getattr(self, "_t60_buf", None) or {}).get(key) or []
+        if not buf:
+            return None
+        return sum(t for _, t in buf) / len(buf)
+
+    def _heat_bias_recipient(self):
+        """The coldest room that can actually receive heat, and its T60.
+
+        Excluded: rooms hard-capped at 0% (_main_bathroom_ f586 is dead, so the
+        clamp would silently eat every position we gave it) and heating
+        donor_only rooms (the cats are not a comfort target and their sensor
+        reads warm anyway).
+        """
+        best_key, best_t60 = None, None
+        for zone_name, zone in ZONES.items():
+            for room_name, room in zone["rooms"].items():
+                if room.get("max_vent_pct") == 0:
+                    continue
+                if (room.get("donor_only")
+                        and room.get("donor_only_heating") is not False):
+                    continue
+                if not room.get("vents"):
+                    continue
+                key = (zone_name, room_name)
+                t60 = self._t60_mean(key)
+                if t60 is None:
+                    continue
+                if best_t60 is None or t60 < best_t60:
+                    best_key, best_t60 = key, t60
+        return best_key, best_t60
+
+    def _evaluate_heat_bias(self, hvac_action, target_heat):
+        """Decide how much EXTRA damper closure the behind-room bias may spend.
+
+        Returns (and stores in self._heat_bias) the decision, which is published
+        every cycle whether or not the feature is enabled — that is how the
+        shadow run is judged. `allow` is what the passes may use; `would_allow`
+        is what they would have used with HEAT_BIAS_ENABLED on.
+
+        Arming is counted on COMPLETED calls: a room has to end two consecutive
+        heat calls at least HEAT_BIAS_MIN_GAP_F behind before we touch anything,
+        and it disarms once the room is back within HEAT_BIAS_RECOVER_F. That
+        hysteresis is what stops a 1F sawtooth from toggling the bias.
+        """
+        prev_action = getattr(self, "_heat_bias_prev_action", None)
+        self._heat_bias_prev_action = hvac_action
+
+        info = {
+            "armed": bool(getattr(self, "_heat_bias_armed", False)),
+            "allow": 0,
+            "would_allow": 0,
+            "recipient": None,
+            "gap": None,
+            "t60": None,
+            "state": None,
+            "rise": None,
+            "gate_ok": False,
+            "reason": "",
+        }
+
+        key, t60 = self._heat_bias_recipient()
+        if key is None or t60 is None or target_heat is None:
+            info["reason"] = "no eligible room / no heat setpoint"
+            self._heat_bias = info
+            return info
+
+        gap = float(target_heat) - float(t60)
+        info["recipient"] = f"{key[0]}/{key[1]}"
+        info["gap"] = round(gap, 2)
+        info["t60"] = round(float(t60), 2)
+
+        # Arm / disarm on call boundaries only.
+        if prev_action == "heating" and hvac_action != "heating":
+            if gap >= HEAT_BIAS_MIN_GAP_F:
+                self._heat_bias_bad_calls = getattr(self, "_heat_bias_bad_calls", 0) + 1
+            elif gap <= HEAT_BIAS_RECOVER_F:
+                self._heat_bias_bad_calls = 0
+            self._heat_bias_armed = (getattr(self, "_heat_bias_bad_calls", 0)
+                                     >= HEAT_BIAS_ARM_CALLS)
+        info["armed"] = bool(getattr(self, "_heat_bias_armed", False))
+
+        state, params, _si = self._state_params(hvac_action)
+        info["state"] = state
+        if not info["armed"]:
+            info["reason"] = "not armed (room has not ended enough calls behind)"
+            self._heat_bias = info
+            return info
+
+        # Safety: the same supply-air RISE guard that bounds normal closures.
+        supply_max, rise = (self._heating_rise() if hvac_action == "heating"
+                            else (None, None))
+        info["rise"] = None if rise is None else round(float(rise), 1)
+
+        extra = 0
+        if state == "gas_low":
+            extra = HEAT_BIAS_EXTRA_CLOSED_GAS
+        elif state in ("hp_heat_low", "hp_heat_high"):
+            extra = HEAT_BIAS_EXTRA_CLOSED_HP
+
+        warn = (params or {}).get("rise_warn") or HEAT_RISE_WARN_F
+        if extra and rise is None:
+            info["reason"] = "guard invalid (no rise sample) - no extra closure"
+            extra = 0
+        elif extra and float(rise) >= warn - HEAT_BIAS_GUARD_HEADROOM_F:
+            info["reason"] = (f"no headroom (rise {float(rise):.1f}F vs warn "
+                              f"{warn:.0f}F)")
+            extra = 0
+        elif extra:
+            info["reason"] = "armed: extra closure granted"
+
+        info["would_allow"] = int(extra)
+        info["gate_ok"] = bool(extra)
+        info["allow"] = int(extra) if HEAT_BIAS_ENABLED else 0
+        self._heat_bias = info
+        return info
+
+    def _publish_heat_bias(self):
+        """Publish this cycle's heating-bias decision (shadow run visibility)."""
+        info = getattr(self, "_heat_bias", None) or {}
+        self.set_state(
+            HEAT_BIAS_ENTITY,
+            state=str(info.get("allow", 0)),
+            attributes={
+                "friendly_name": "Smart Vent Heating Bias",
+                "icon": "mdi:thermometer-chevron-down",
+                "enabled": str(bool(HEAT_BIAS_ENABLED)).lower(),
+                "armed": str(bool(info.get("armed"))).lower(),
+                "would_allow": info.get("would_allow", 0),
+                "recipient": info.get("recipient"),
+                "gap_f": info.get("gap"),
+                "recipient_t60_f": info.get("t60"),
+                "equip_state": info.get("state"),
+                "rise_f": info.get("rise"),
+                "gate_ok": str(bool(info.get("gate_ok"))).lower(),
+                "reason": info.get("reason"),
+            },
+        )
+
     def _cycle_budget(self, hvac_action):
         """The closure budget for this cycle, computed ONCE before any pass runs.
 
@@ -5966,12 +6172,23 @@ class SmartVentController(hass.Hass):
         total = len(_get_all_vents())
         offline = self._offline_vent_count()
         cap = params.get("cap", MAX_CLOSED_RATIO_HEATING_WARN)
+        # Heating bias: the extra closure granted by _evaluate_heat_bias this
+        # cycle (0 unless armed, gas low fire, and the rise guard has headroom).
+        # It is added here, before any pass can spend it, so a pass cannot
+        # silently exceed the cap by closing rooms this budget did not know
+        # about. Never allowed past HEAT_BIAS_MAX_CAP.
+        bias_extra = int((getattr(self, "_heat_bias", {}) or {}).get("allow", 0) or 0)
+        max_closed_cmd = int(total * cap) - offline
+        if bias_extra:
+            max_closed_cmd = min(max_closed_cmd + bias_extra,
+                                 int(total * HEAT_BIAS_MAX_CAP) - offline)
         budget = {
             "state": state,
             "cap": cap,
             "total": total,
             "offline": offline,
-            "max_closed_cmd": max(0, int(total * cap) - offline),
+            "bias_extra": bias_extra,
+            "max_closed_cmd": max(0, max_closed_cmd),
             "rise_warn": params.get("rise_warn") or HEAT_RISE_WARN_F,
             "rise_emergency": params.get("rise_emergency") or HEAT_RISE_EMERGENCY_F,
         }
@@ -6107,9 +6324,20 @@ class SmartVentController(hass.Hass):
                     need_map=self._room_need)
 
             cap = state_cap
+            bias_extra = 0
             if self._heat_guard_level == "warn" or rise is None:
                 cap = min(cap, MAX_CLOSED_RATIO_HEATING_WARN)
-            max_closed = int(total_vents * cap)
+            else:
+                # The same allowance _cycle_budget handed the passes. Zero
+                # unless the bias is armed, this is gas low fire, and the rise
+                # guard has headroom; it is never allowed to push the closure
+                # past HEAT_BIAS_MAX_CAP. A warn-level guard above already
+                # drops it.
+                bias_extra = int((getattr(self, "_heat_bias", {}) or {})
+                                 .get("allow", 0) or 0)
+            max_closed = int(total_vents * cap) + bias_extra
+            if bias_extra:
+                max_closed = min(max_closed, int(total_vents * HEAT_BIAS_MAX_CAP))
             rise_txt = f"rise {rise:.1f}F" if rise is not None else "no rise sample"
             bp_label = f"heating {state} {cap:.0%} ({rise_txt})"
             return self._open_closed_rooms_for_backpressure(
