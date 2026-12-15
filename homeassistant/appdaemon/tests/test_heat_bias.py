@@ -136,8 +136,12 @@ def test_shadow_is_inert_but_reports_would_allow(monkeypatch):
     assert info["would_allow"] == 1
     assert info["allow"] == 0, "shadow mode must not spend closure"
     c._publish_heat_bias()
-    assert c.published[svc.HEAT_BIAS_ENTITY]["state"] == "0"
-    assert c.published[svc.HEAT_BIAS_ENTITY]["attributes"]["would_allow"] == 1
+    # The published STATE is what the bias would spend (so the recorder keeps
+    # a shadow history); the amount actually spent is the allow_spent attr.
+    assert c.published[svc.HEAT_BIAS_ENTITY]["state"] == "1"
+    attrs = c.published[svc.HEAT_BIAS_ENTITY]["attributes"]
+    assert attrs["would_allow"] == 1
+    assert attrs["allow_spent"] == 0, "shadow mode must not spend closure"
 
 
 def test_enabled_spends_one_closure(monkeypatch):

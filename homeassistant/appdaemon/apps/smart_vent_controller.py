@@ -6138,17 +6138,26 @@ class SmartVentController(hass.Hass):
         return info
 
     def _publish_heat_bias(self):
-        """Publish this cycle's heating-bias decision (shadow run visibility)."""
+        """Publish this cycle's heating-bias decision (shadow run visibility).
+
+        The STATE is `would_allow` — the decision the bias would act on — not
+        `allow`, which is pinned at 0 whenever the feature ships dark. A state
+        that never changes is a state the recorder never stores, so publishing
+        `allow` here left the whole shadow run with a single history point and
+        nothing to judge it by (found 2026-12-15, first morning of the run).
+        `allow` stays as an attribute for the cycles where the two differ.
+        """
         info = getattr(self, "_heat_bias", None) or {}
         self.set_state(
             HEAT_BIAS_ENTITY,
-            state=str(info.get("allow", 0)),
+            state=str(info.get("would_allow", 0)),
             attributes={
                 "friendly_name": "Smart Vent Heating Bias",
                 "icon": "mdi:thermometer-chevron-down",
                 "enabled": str(bool(HEAT_BIAS_ENABLED)).lower(),
                 "armed": str(bool(info.get("armed"))).lower(),
                 "would_allow": info.get("would_allow", 0),
+                "allow_spent": info.get("allow", 0),
                 "recipient": info.get("recipient"),
                 "gap_f": info.get("gap"),
                 "recipient_t60_f": info.get("t60"),
