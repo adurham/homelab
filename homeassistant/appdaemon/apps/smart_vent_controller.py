@@ -346,20 +346,38 @@ HEAT_RISE_EMERGENCY_F = 51.0
 # dampers. This bias spends a small, guarded amount of extra closure on the
 # rooms that are at/above target while one room is persistently behind.
 #
-# The safety guard is the one already in _apply_backpressure_rooms: supply-air
-# RISE over the return, warn 45F / emergency 51F against a measured 39.5F at
-# gas low fire. No extra closure is granted without a live rise sample, and
-# none once the rise is within HEAT_BIAS_GUARD_HEADROOM_F of the warn band.
-HEAT_BIAS_ENABLED = False          # ships dark; shadow-publishes first
+# v2 after the 2026-12-16 Fable review of the shadow run. The v1 trigger was
+# unreachable (1.5F on a 60-min mean, sampled only at call ends; the largest
+# mean gap ever recorded was 1.33F and the room recovers fastest right at the
+# end of a call), so nothing armed in 36h. v2 measures the gap against the
+# house MEAN rather than the setpoint (a whole-house sag is the thermostat's
+# problem, not the vents'), ranks recipients with a handicap so an empty guest
+# room cannot outrank the owner's bedroom, and decides the rise gate once per
+# call from the previous call's peak instead of re-testing an instantaneous
+# rise it is itself raising.
+HEAT_BIAS_ENABLED = False          # master: ships dark, shadow-publishes first
 HEAT_BIAS_ENTITY = "sensor.smart_vent_heat_bias"
-HEAT_BIAS_MIN_GAP_F = 1.5          # room must be this far under the heat target
-HEAT_BIAS_RECOVER_F = 1.0          # ...and this close to disarm again
+HEAT_BIAS_STATE_FILENAME = "smart_vent_controller_heat_bias_state.json"
+HEAT_BIAS_MIN_GAP_F = 1.0          # arm: mean-relative gap at call end
+HEAT_BIAS_RECOVER_F = 0.5          # disarm: mean-relative gap at call end
 HEAT_BIAS_ARM_CALLS = 2            # consecutive completed calls behind to arm
+HEAT_BIAS_DISARM_CALLS = 2         # consecutive comfortable calls to disarm
+HEAT_BIAS_MIN_ARMED_SEC = 10800    # 3h minimum armed dwell (one vent's effect
+                                   # is 0.3-0.8F, the same size as the hysteresis)
+HEAT_BIAS_EXPIRE_SEC = 10800       # armed expires after 3h with no heating
 HEAT_BIAS_EXTRA_CLOSED_GAS = 1     # extra closed vent-equivalents, gas low fire
 HEAT_BIAS_EXTRA_CLOSED_HP = 0      # heat pump: no extension (head pressure)
-HEAT_BIAS_GUARD_HEADROOM_F = 3.0   # stop adding closure this far below warn
 HEAT_BIAS_MAX_CAP = 0.60           # never exceed this fraction closed, ever
 HEAT_BIAS_T60_SEC = 3600           # trailing mean window per room
+HEAT_BIAS_T60_WARMUP_SEC = 2700    # need 45 min of samples before T60 counts
+HEAT_BIAS_MIN_CALL_SEC = 300       # shorter calls are not evidence (cycle noise)
+HEAT_BIAS_LONG_CALL_TICK_SEC = 2700  # a long call gets an arming chance at 45 min
+HEAT_BIAS_RISE_ENTER_F = 42.0      # previous call's peak must be under this
+HEAT_BIAS_RISE_HOLD_F = 44.0       # mid-call revoke when this call's peak hits it
+HEAT_BIAS_GUEST_HANDICAP_F = 0.5   # unoccupied non-priority rooms rank 0.5F lower
+HEAT_BIAS_REPICK_MARGIN_F = 0.3    # a new recipient must beat the latched one by this
+HEAT_BIAS_PRIORITY_ROOMS = {("downstairs", "Main Bedroom")}
+HEAT_BIAS_INELIGIBLE_ROOMS = {("downstairs", "Hallway")}
 
 # ── Equipment state: which form of the system is running, at which tap ───────
 # One blower serves three forms, and each form has its own airflow and its own
@@ -1303,13 +1321,29 @@ class SmartVentController(hass.Hass):
         self._delivery_last = {}
 
         # Heating-bias state (see the HEAT_BIAS_* constants): a 60-minute
-        # trailing mean per room, the completed-call arming counter, and the
-        # decision published each cycle.
+        # trailing mean per room, the completed-call arming counters, the
+        # latched recipient, the per-call peak rise, and the decision published
+        # each cycle. Persisted to disk and re-adopted across reloads, because
+        # a reload resets T60 and loses a call-end that is mid-flight.
         self._t60_buf = {}
+        self._t60_started_at = None
         self._heat_bias_bad_calls = 0
+        self._heat_bias_good_calls = 0
         self._heat_bias_armed = False
+        self._heat_bias_armed_at = None
         self._heat_bias_prev_action = None
+        self._heat_bias_recipient_key = None
+        self._heat_bias_call_started_at = None
+        self._heat_bias_call_peak_rise = None
+        self._heat_bias_last_call_peak_rise = None
+        self._heat_bias_call_revoked = False
+        self._heat_bias_last_heating_at = None
+        self._heat_bias_tick_at = None
         self._heat_bias = {}
+        self._heat_bias_persist_disable = False
+        self._heat_bias_last_persist_at = None
+        self._heat_bias_last_persist_snap = None
+        self._restore_heat_bias_state()
 
         # SATURATION state (2026-09-02). A room is "saturated" once we have
         # PROVEN, by running the escalation experiment and watching it fail,
@@ -3619,6 +3653,14 @@ class SmartVentController(hass.Hass):
                 # heating (Main Bedroom); Cat Room stays out in both seasons.
                 if (heating and sensors.get("donor_only")
                         and sensors.get("donor_only_heating") is not False):
+                    continue
+                # A room whose dampers are hard-capped at 0% cannot receive
+                # air, so making it a beneficiary only costs the donors their
+                # circulation: Main Bathroom's Flair damper is dead and
+                # clamped to 0, yet fan-assist kept naming it every idle cycle
+                # and closing 4-5 other rooms to push air at a shut door
+                # (found 2026-12-15).
+                if sensors.get("max_vent_pct") == 0:
                     continue
                 margin = self._room_margin(key, heating, base_margin=FAN_ASSIST_OVER)
                 if off < margin:
@@ -5996,19 +6038,51 @@ class SmartVentController(hass.Hass):
 
     # ── Heating bias: which room is behind, and may we spend closure on it ───
 
-    def _update_room_t60(self):
+    def _heat_bias_ensure_state(self):
+        """Fill in any missing heat-bias attribute with its safe default.
+
+        Tests and harnesses drive the control loop on subclasses that never ran
+        initialize(), and an AttributeError mid-cycle would take the whole vent
+        controller down over an optional feature. The bias fails toward disarmed.
+        """
+        defaults = {
+            "_t60_buf": {},
+            "_t60_started_at": None,
+            "_heat_bias_bad_calls": 0,
+            "_heat_bias_good_calls": 0,
+            "_heat_bias_armed": False,
+            "_heat_bias_armed_at": None,
+            "_heat_bias_prev_action": None,
+            "_heat_bias_recipient_key": None,
+            "_heat_bias_call_started_at": None,
+            "_heat_bias_call_peak_rise": None,
+            "_heat_bias_last_call_peak_rise": None,
+            "_heat_bias_call_revoked": False,
+            "_heat_bias_last_heating_at": None,
+            "_heat_bias_tick_at": None,
+            "_heat_bias": {},
+            "_heat_bias_persist_disable": True,
+            "_heat_bias_last_persist_at": None,
+            "_heat_bias_last_persist_snap": None,
+        }
+        for k, v in defaults.items():
+            if not hasattr(self, k):
+                setattr(self, k, v)
+
+    def _update_room_t60(self, now=None):
         """Append each room's temperature to its trailing window (HEAT_BIAS_T60_SEC).
 
-        A flat mean over the window, not an EMA: the arming rule is specified
+        A flat mean over the window, not an EMA: the arming rule was specified
         against how the room behaved across a whole call cycle, and the room
-        sawtooths about 1F per hourly call, so an instantaneous reading either
-        flips state every cycle or never moves at all.
+        sawtooths about 1F per hourly call. `_t60_started_at` records when the
+        first sample landed so the warm-up gate can refuse to judge a window
+        that is only a few cycles old (e.g. right after a reload).
         """
-        now = self.datetime()
+        self._heat_bias_ensure_state()
+        if now is None:
+            now = self.datetime()
         cutoff = now - timedelta(seconds=HEAT_BIAS_T60_SEC)
-        buf_all = getattr(self, "_t60_buf", None)
-        if buf_all is None:
-            buf_all = self._t60_buf = {}
+        buf_all = self._t60_buf
         for zone_name, zone in ZONES.items():
             for room_name, sensors in zone["rooms"].items():
                 temp = self._read_temp(sensors["temp"])
@@ -6018,39 +6092,159 @@ class SmartVentController(hass.Hass):
                 buf.append((now, float(temp)))
                 while buf and buf[0][0] < cutoff:
                     buf.pop(0)
+        if self._t60_started_at is None:
+            self._t60_started_at = now
 
     def _t60_mean(self, key):
         """Mean temperature for `key` over the trailing window, or None."""
-        buf = (getattr(self, "_t60_buf", None) or {}).get(key) or []
+        buf = self._t60_buf.get(key) or []
         if not buf:
             return None
         return sum(t for _, t in buf) / len(buf)
 
-    def _heat_bias_recipient(self):
-        """The coldest room that can actually receive heat, and its T60.
+    def _t60_ready(self, now):
+        """True once the window holds HEAT_BIAS_T60_WARMUP_SEC of real samples."""
+        if self._t60_started_at is None:
+            return False
+        return (now - self._t60_started_at).total_seconds() >= HEAT_BIAS_T60_WARMUP_SEC
 
-        Excluded: rooms hard-capped at 0% (_main_bathroom_ f586 is dead, so the
-        clamp would silently eat every position we gave it) and heating
-        donor_only rooms (the cats are not a comfort target and their sensor
-        reads warm anyway).
+    def _house_mean_t60(self):
+        vals = [self._t60_mean(k) for k in self._t60_buf]
+        vals = [v for v in vals if v is not None]
+        return sum(vals) / len(vals) if vals else None
+
+    def _heat_bias_room_occupied(self, room):
+        occ = room.get("occupancy")
+        if not occ:
+            return True  # no sensor = assume occupied, as the rest of the app does
+        return self.get_state(occ) == "on"
+
+    def _heat_bias_scores(self, now):
+        """Candidates ranked worst-first: [(score, key, gap, t60)].
+
+        gap is relative to the house MEAN, not the setpoint (a whole-house sag
+        is the thermostat's problem, and would otherwise arm the bias during
+        recovery, when cutting airflow is exactly wrong). score subtracts a
+        handicap for unoccupied non-priority rooms so an empty guest room
+        cannot outrank the owner's bedroom, and the hallway never competes.
         """
-        best_key, best_t60 = None, None
+        if not self._t60_ready(now):
+            return []
+        mean_t60 = self._house_mean_t60()
+        if mean_t60 is None:
+            return []
+        out = []
         for zone_name, zone in ZONES.items():
             for room_name, room in zone["rooms"].items():
-                if room.get("max_vent_pct") == 0:
+                key = (zone_name, room_name)
+                if key in HEAT_BIAS_INELIGIBLE_ROOMS:
                     continue
+                if room.get("max_vent_pct") == 0:
+                    continue  # cannot receive air at all (dead damper, capped)
                 if (room.get("donor_only")
                         and room.get("donor_only_heating") is not False):
                     continue
                 if not room.get("vents"):
                     continue
-                key = (zone_name, room_name)
                 t60 = self._t60_mean(key)
                 if t60 is None:
                     continue
-                if best_t60 is None or t60 < best_t60:
-                    best_key, best_t60 = key, t60
-        return best_key, best_t60
+                gap = mean_t60 - t60
+                handicap = 0.0
+                if (key not in HEAT_BIAS_PRIORITY_ROOMS
+                        and not self._heat_bias_room_occupied(room)):
+                    handicap = HEAT_BIAS_GUEST_HANDICAP_F
+                out.append((gap - handicap, key, gap, t60))
+        out.sort(key=lambda r: (-r[0], r[1]))
+        return out
+
+    def _pick_heat_bias_recipient(self, scores, allow_repick):
+        """Latched recipient: re-picked only at call ends, and only on a margin."""
+        if not scores:
+            return None
+        cur = self._heat_bias_recipient_key
+        if cur is None:
+            return scores[0][1]
+        if not allow_repick:
+            return cur
+        best = scores[0]
+        cur_score = next((s[0] for s in scores if s[1] == cur), None)
+        if cur_score is None:
+            return best[1]
+        if best[0] >= cur_score + HEAT_BIAS_REPICK_MARGIN_F:
+            return best[1]
+        return cur
+
+    def _heat_bias_state_path(self):
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            HEAT_BIAS_STATE_FILENAME)
+
+    def _persist_heat_bias_state(self):
+        """Survive an AppDaemon reload (file change, watchdog restart).
+
+        A reload resets T60 and the arming counters, and a reload mid-call
+        loses that call-end entirely. All I/O is defensive: a failed write is
+        a degraded-but-safe condition (the bias fails toward disarmed).
+        """
+        if getattr(self, "_heat_bias_persist_disable", False):
+            return
+        try:
+            rec = {
+                "armed": bool(self._heat_bias_armed),
+                "armed_at": self._heat_bias_armed_at.isoformat() if self._heat_bias_armed_at else None,
+                "bad_calls": int(self._heat_bias_bad_calls),
+                "good_calls": int(self._heat_bias_good_calls),
+                "recipient": list(self._heat_bias_recipient_key) if self._heat_bias_recipient_key else None,
+                "last_call_peak_rise": self._heat_bias_last_call_peak_rise,
+                "last_heating_at": self._heat_bias_last_heating_at.isoformat() if self._heat_bias_last_heating_at else None,
+                "t60_started_at": self._t60_started_at.isoformat() if self._t60_started_at else None,
+                "t60": {f"{k[0]}|{k[1]}": [[t.isoformat(), v] for t, v in buf]
+                        for k, buf in self._t60_buf.items()},
+            }
+            path = self._heat_bias_state_path()
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(rec, f)
+            os.replace(tmp, path)
+        except Exception as exc:  # noqa: BLE001 - persistence must never crash the loop
+            self.log(f"  HEAT-BIAS: state persist failed: {exc}")
+
+    def _restore_heat_bias_state(self):
+        """Re-adopt the persisted record, if any. Discard on any parse error."""
+        try:
+            path = self._heat_bias_state_path()
+            if not os.path.exists(path):
+                return
+            with open(path) as f:
+                rec = json.load(f)
+            self._heat_bias_armed = bool(rec.get("armed", False))
+            aa = rec.get("armed_at")
+            self._heat_bias_armed_at = datetime.fromisoformat(aa) if aa else None
+            self._heat_bias_bad_calls = int(rec.get("bad_calls", 0) or 0)
+            self._heat_bias_good_calls = int(rec.get("good_calls", 0) or 0)
+            rc = rec.get("recipient")
+            self._heat_bias_recipient_key = tuple(rc) if rc else None
+            lpr = rec.get("last_call_peak_rise")
+            self._heat_bias_last_call_peak_rise = float(lpr) if lpr is not None else None
+            la = rec.get("last_heating_at")
+            self._heat_bias_last_heating_at = datetime.fromisoformat(la) if la else None
+            ts = rec.get("t60_started_at")
+            self._t60_started_at = datetime.fromisoformat(ts) if ts else None
+            t60 = rec.get("t60") or {}
+            for k, buf in t60.items():
+                z, r = k.split("|", 1)
+                self._t60_buf[(z, r)] = [(datetime.fromisoformat(t), float(v))
+                                         for t, v in buf]
+            self.log(f"  HEAT-BIAS: restored state armed={self._heat_bias_armed} "
+                     f"bad={self._heat_bias_bad_calls} good={self._heat_bias_good_calls} "
+                     f"recipient={self._heat_bias_recipient_key} "
+                     f"peak_rise={self._heat_bias_last_call_peak_rise}")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"  HEAT-BIAS: state restore failed, discarding: {exc}")
+            self._t60_buf = {}
+            self._t60_started_at = None
+            self._heat_bias_armed = False
+            self._heat_bias_recipient_key = None
 
     def _evaluate_heat_bias(self, hvac_action, target_heat):
         """Decide how much EXTRA damper closure the behind-room bias may spend.
@@ -6060,92 +6254,192 @@ class SmartVentController(hass.Hass):
         shadow run is judged. `allow` is what the passes may use; `would_allow`
         is what they would have used with HEAT_BIAS_ENABLED on.
 
-        Arming is counted on COMPLETED calls: a room has to end two consecutive
-        heat calls at least HEAT_BIAS_MIN_GAP_F behind before we touch anything,
-        and it disarms once the room is back within HEAT_BIAS_RECOVER_F. That
-        hysteresis is what stops a 1F sawtooth from toggling the bias.
+        v2: gap is measured against the house MEAN; arming counts completed
+        calls (>= HEAT_BIAS_MIN_CALL_SEC) with gap >= HEAT_BIAS_MIN_GAP_F and
+        disarms after HEAT_BIAS_DISARM_CALLS comfortable calls, with a minimum
+        armed dwell; the rise gate is decided from the PREVIOUS call's peak
+        rise (enter < 42F, hold < 44F, mid-call revoke only) instead of
+        re-testing an instantaneous rise the grant itself is raising.
         """
-        prev_action = getattr(self, "_heat_bias_prev_action", None)
+        self._heat_bias_ensure_state()
+        now = self.datetime()
+        prev = self._heat_bias_prev_action
         self._heat_bias_prev_action = hvac_action
+        heating = (hvac_action == "heating")
+        state, params, _si = self._state_params(hvac_action)
+        warn = (params or {}).get("rise_warn") or HEAT_RISE_WARN_F
 
         info = {
-            "armed": bool(getattr(self, "_heat_bias_armed", False)),
+            "armed": False,
             "allow": 0,
             "would_allow": 0,
             "recipient": None,
             "gap": None,
             "t60": None,
-            "state": None,
+            "mean_t60": None,
+            "state": state,
             "rise": None,
+            "peak_rise": None,
+            "prev_peak_rise": self._heat_bias_last_call_peak_rise,
             "gate_ok": False,
             "reason": "",
         }
 
-        key, t60 = self._heat_bias_recipient()
-        if key is None or t60 is None or target_heat is None:
-            info["reason"] = "no eligible room / no heat setpoint"
+        # ── call bookkeeping (peak rise per call, call duration) ─────────────
+        if heating:
+            self._heat_bias_last_heating_at = now
+            _supply, rise_now = self._heating_rise()
+            info["rise"] = None if rise_now is None else round(float(rise_now), 1)
+            if prev != "heating":
+                self._heat_bias_call_started_at = now
+                self._heat_bias_tick_at = now
+                self._heat_bias_call_peak_rise = None if rise_now is None else float(rise_now)
+                self._heat_bias_call_revoked = False
+            elif rise_now is not None:
+                if (self._heat_bias_call_peak_rise is None
+                        or rise_now > self._heat_bias_call_peak_rise):
+                    self._heat_bias_call_peak_rise = rise_now
+            info["peak_rise"] = (None if self._heat_bias_call_peak_rise is None
+                                 else round(float(self._heat_bias_call_peak_rise), 1))
+
+        call_end = (prev == "heating"
+                    and hvac_action not in ("heating", None, "unavailable", "unknown"))
+        call_secs = 0.0
+        if call_end and self._heat_bias_call_started_at is not None:
+            call_secs = (now - self._heat_bias_call_started_at).total_seconds()
+            if (call_secs >= HEAT_BIAS_MIN_CALL_SEC
+                    and self._heat_bias_call_peak_rise is not None):
+                self._heat_bias_last_call_peak_rise = self._heat_bias_call_peak_rise
+        long_tick = (heating and self._heat_bias_tick_at is not None
+                     and (now - self._heat_bias_tick_at).total_seconds()
+                     >= HEAT_BIAS_LONG_CALL_TICK_SEC)
+        if long_tick:
+            self._heat_bias_tick_at = now
+
+        # ── expiry: armed with no heating for HEAT_BIAS_EXPIRE_SEC ───────────
+        if (self._heat_bias_armed and self._heat_bias_last_heating_at is not None
+                and (now - self._heat_bias_last_heating_at).total_seconds()
+                > HEAT_BIAS_EXPIRE_SEC):
+            self._log_heat_bias(f"disarmed: no heating for "
+                                f"{HEAT_BIAS_EXPIRE_SEC // 3600}h")
+            self._heat_bias_armed = False
+            self._heat_bias_armed_at = None
+            self._heat_bias_bad_calls = 0
+            self._heat_bias_good_calls = 0
+
+        # ── recipient and gap ────────────────────────────────────────────────
+        scores = self._heat_bias_scores(now)
+        if not scores:
+            info["reason"] = ("no eligible room / T60 warming up"
+                              if not self._t60_ready(now) else "no eligible room")
             self._heat_bias = info
             return info
-
-        gap = float(target_heat) - float(t60)
+        key = self._pick_heat_bias_recipient(scores, allow_repick=(call_end or long_tick))
+        row = next((s for s in scores if s[1] == key), None)
+        if row is None:
+            row = scores[0]
+            key = row[1]
+        _score, _key, gap, t60 = row
+        mean_t60 = self._house_mean_t60()
         info["recipient"] = f"{key[0]}/{key[1]}"
-        info["gap"] = round(gap, 2)
+        info["gap"] = round(float(gap), 2)
         info["t60"] = round(float(t60), 2)
+        info["mean_t60"] = None if mean_t60 is None else round(float(mean_t60), 2)
 
-        # Arm / disarm on call boundaries only.
-        if prev_action == "heating" and hvac_action != "heating":
+        if key != self._heat_bias_recipient_key and self._heat_bias_armed:
+            self._log_heat_bias(f"recipient -> {key[0]}/{key[1]} (gap {gap:+.2f}F)")
+        self._heat_bias_recipient_key = key
+
+        # ── arm / disarm on call boundaries (and the long-call tick) ─────────
+        # A call shorter than HEAT_BIAS_MIN_CALL_SEC is cycle noise, not
+        # evidence (and a transition with no measured duration is not either).
+        valid_call = call_end and call_secs >= HEAT_BIAS_MIN_CALL_SEC
+        if valid_call or long_tick:
             if gap >= HEAT_BIAS_MIN_GAP_F:
-                self._heat_bias_bad_calls = getattr(self, "_heat_bias_bad_calls", 0) + 1
+                self._heat_bias_bad_calls += 1
+                self._heat_bias_good_calls = 0
             elif gap <= HEAT_BIAS_RECOVER_F:
+                self._heat_bias_good_calls += 1
                 self._heat_bias_bad_calls = 0
-            self._heat_bias_armed = (getattr(self, "_heat_bias_bad_calls", 0)
-                                     >= HEAT_BIAS_ARM_CALLS)
-        info["armed"] = bool(getattr(self, "_heat_bias_armed", False))
+            else:
+                # The deadband between the two thresholds breaks the streak:
+                # both rules are specified on CONSECUTIVE calls.
+                self._heat_bias_bad_calls = 0
+                self._heat_bias_good_calls = 0
+            if (not self._heat_bias_armed
+                    and self._heat_bias_bad_calls >= HEAT_BIAS_ARM_CALLS):
+                self._heat_bias_armed = True
+                self._heat_bias_armed_at = now
+                self._log_heat_bias(f"ARMED: {key[0]}/{key[1]} gap {gap:+.2f}F "
+                                    f"after {self._heat_bias_bad_calls} calls")
+            elif (self._heat_bias_armed
+                    and self._heat_bias_good_calls >= HEAT_BIAS_DISARM_CALLS
+                    and self._heat_bias_armed_at is not None
+                    and (now - self._heat_bias_armed_at).total_seconds()
+                    >= HEAT_BIAS_MIN_ARMED_SEC):
+                self._log_heat_bias(f"disarmed: {key[0]}/{key[1]} back within "
+                                    f"{gap:+.2f}F of the mean")
+                self._heat_bias_armed = False
+                self._heat_bias_armed_at = None
+        info["armed"] = bool(self._heat_bias_armed)
 
-        state, params, _si = self._state_params(hvac_action)
-        info["state"] = state
+        # ── grant ────────────────────────────────────────────────────────────
         if not info["armed"]:
-            info["reason"] = "not armed (room has not ended enough calls behind)"
-            self._heat_bias = info
-            return info
+            info["reason"] = (f"not armed (bad={self._heat_bias_bad_calls}/"
+                              f"{HEAT_BIAS_ARM_CALLS})")
+        elif state not in ("gas_low",):
+            info["reason"] = f"armed, but {state} is not an eligible heat state"
+        elif self._heat_guard_level in ("warn", "emergency"):
+            info["reason"] = f"armed, but the heating rise guard is {self._heat_guard_level}"
+        else:
+            prev_peak = self._heat_bias_last_call_peak_rise
+            if prev_peak is None:
+                info["reason"] = "armed, but no previous-call rise sample yet"
+            elif prev_peak >= HEAT_BIAS_RISE_ENTER_F:
+                info["reason"] = (f"armed, but previous call peak {prev_peak:.1f}F >= "
+                                  f"{HEAT_BIAS_RISE_ENTER_F:.0f}F")
+            elif (heating and self._heat_bias_call_peak_rise is not None
+                  and self._heat_bias_call_peak_rise >= HEAT_BIAS_RISE_HOLD_F):
+                if not self._heat_bias_call_revoked:
+                    self._log_heat_bias(f"revoked for this call: peak rise "
+                                        f"{self._heat_bias_call_peak_rise:.1f}F >= "
+                                        f"{HEAT_BIAS_RISE_HOLD_F:.0f}F")
+                self._heat_bias_call_revoked = True
+                info["reason"] = (f"revoked this call (peak rise "
+                                  f"{self._heat_bias_call_peak_rise:.1f}F)")
+            elif self._heat_bias_call_revoked:
+                info["reason"] = "revoked earlier this call"
+            else:
+                extra = HEAT_BIAS_EXTRA_CLOSED_GAS
+                info["would_allow"] = int(extra)
+                info["gate_ok"] = True
+                info["allow"] = int(extra) if HEAT_BIAS_ENABLED else 0
+                info["reason"] = "armed: extra closure granted"
 
-        # Safety: the same supply-air RISE guard that bounds normal closures.
-        supply_max, rise = (self._heating_rise() if hvac_action == "heating"
-                            else (None, None))
-        info["rise"] = None if rise is None else round(float(rise), 1)
-
-        extra = 0
-        if state == "gas_low":
-            extra = HEAT_BIAS_EXTRA_CLOSED_GAS
-        elif state in ("hp_heat_low", "hp_heat_high"):
-            extra = HEAT_BIAS_EXTRA_CLOSED_HP
-
-        warn = (params or {}).get("rise_warn") or HEAT_RISE_WARN_F
-        if extra and rise is None:
-            info["reason"] = "guard invalid (no rise sample) - no extra closure"
-            extra = 0
-        elif extra and float(rise) >= warn - HEAT_BIAS_GUARD_HEADROOM_F:
-            info["reason"] = (f"no headroom (rise {float(rise):.1f}F vs warn "
-                              f"{warn:.0f}F)")
-            extra = 0
-        elif extra:
-            info["reason"] = "armed: extra closure granted"
-
-        info["would_allow"] = int(extra)
-        info["gate_ok"] = bool(extra)
-        info["allow"] = int(extra) if HEAT_BIAS_ENABLED else 0
         self._heat_bias = info
+        self._maybe_persist_heat_bias(now)
         return info
+
+    def _log_heat_bias(self, msg):
+        self.log(f"  HEAT-BIAS: {msg}")
+
+    def _maybe_persist_heat_bias(self, now):
+        """Persist on state change, or every 10 minutes to keep T60 warm."""
+        last = getattr(self, "_heat_bias_last_persist_at", None)
+        snap = (self._heat_bias_armed, self._heat_bias_bad_calls,
+                self._heat_bias_good_calls, self._heat_bias_recipient_key)
+        changed = snap != getattr(self, "_heat_bias_last_persist_snap", None)
+        due = last is None or (now - last).total_seconds() >= 600
+        if changed or due:
+            self._heat_bias_last_persist_snap = snap
+            self._heat_bias_last_persist_at = now
+            self._persist_heat_bias_state()
 
     def _publish_heat_bias(self):
         """Publish this cycle's heating-bias decision (shadow run visibility).
 
         The STATE is `would_allow` — the decision the bias would act on — not
-        `allow`, which is pinned at 0 whenever the feature ships dark. A state
-        that never changes is a state the recorder never stores, so publishing
-        `allow` here left the whole shadow run with a single history point and
-        nothing to judge it by (found 2026-12-15, first morning of the run).
-        `allow` stays as an attribute for the cycles where the two differ.
+        `allow`, which is pinned at 0 whenever the feature ships dark.
         """
         info = getattr(self, "_heat_bias", None) or {}
         self.set_state(
@@ -6161,8 +6455,11 @@ class SmartVentController(hass.Hass):
                 "recipient": info.get("recipient"),
                 "gap_f": info.get("gap"),
                 "recipient_t60_f": info.get("t60"),
+                "mean_t60_f": info.get("mean_t60"),
                 "equip_state": info.get("state"),
                 "rise_f": info.get("rise"),
+                "peak_rise_f": info.get("peak_rise"),
+                "prev_peak_rise_f": info.get("prev_peak_rise"),
                 "gate_ok": str(bool(info.get("gate_ok"))).lower(),
                 "reason": info.get("reason"),
             },
