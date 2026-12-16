@@ -91,6 +91,15 @@ studio_llm_rig_yield_on_console_login: true    # the rigs are LaunchAgents/GUI a
 # Grafana guard_stale alert fires at 300 s, so a human hears about it before the lane is cut.
 studio_llm_rig_guard_max_tick_age: 420
 
+# --- LAN route guard (both Studios) ---
+# macOS now and then loses en0's connected LAN route. Found 2026-12-16 on both Studios: `route -n get <LAN host>` showed the router as gateway, so
+# every Studio->LAN packet hairpinned through the Nest (RTT 20-60 ms, Studio->workstation rsync 3-5 MB/s, ssh/jaccl connections stalling 30+ s) and
+# the whole line crawled at ~8 MB/s. Bouncing the Ethernet service rebuilds the route and needs no root. The guard does that, at most once per
+# 30 minutes, and stays out of the way while a cluster window holds the Studio (hold-local-llm).
+studio_llm_route_guard: true
+studio_llm_route_guard_lan_prefix: "192.168.86"    # the LAN /24 whose connected route must exist (probe address is <prefix>.254)
+studio_llm_route_guard_service: "Ethernet"         # the networksetup service that owns en0
+
 # --- watchdog ---
 studio_llm_canary_idle_secs: 180
 

@@ -11,6 +11,18 @@ Two Mac Studios (M4 Max, 128 GB) each serve Qwen4-35B-A3B (oQ8e + MTP) from the 
 **Capacity rule (measured on Studio 2):** more than ~3 concurrent conversations per node collapses the prefix cache. 4 children gave a 23% cache
 hit, 280 s queue wait and 46 s prefill per request; 2 children gave 95%, 10 s and 1.7 s. A node is not a bigger lane, it is 3 more slots.
 
+## The LAN route guard (both Studios)
+
+macOS now and then loses en0's connected `192.168.86` route (found 2026-12-16; both Studios had lost it). Symptom: `route -n get <any LAN host>`
+prints `gateway: 192.168.86.1`, so every Studio->LAN packet hairpins through the Nest router. What that cost: RTT to LAN peers 20-60 ms (0.3 ms
+healthy), Studio->workstation rsync 3-5 MB/s (37+ healthy), ssh/jaccl connections stalling 30-54 s, and the workstation's own internet downloads
+crawling at ~8 MB/s instead of ~117 MB/s. `studio_llm_route_guard: true` (default) installs `~/bin/studio-route-guard.sh` plus a 5-minute cron on
+each Studio. It bounces the Ethernet service with `networksetup` (no root), at most once per 30 minutes, and does nothing while
+`~/.exo/hold-local-llm` exists (a cluster window). Log: `~/Library/Logs/studio-route-guard.log`. A bounce takes the link down for ~8 s; the Qwen4
+server keeps running. To test it, delete the route (`sudo -n /sbin/route delete -net 192.168.86.0/24`, allowed without a password) and run the
+script detached (`screen -dmS t /bin/bash ~/bin/studio-route-guard.sh`): it must report `repaired after ~8s`. `networksetup -setdhcp` alone does not
+restore the route, and `launchctl submit` over ssh silently does nothing.
+
 ## The rig-first guard (Studio 2)
 
 Game rigs always win. `studio_llm_rig_guard: true` installs, under `~/bin` on the Mac:

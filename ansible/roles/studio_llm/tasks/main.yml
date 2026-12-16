@@ -202,6 +202,20 @@
     dest: "{{ studio_llm_bin_dir }}/studio-llm-canary.sh"
     mode: "0755"
 
+- name: Route guard (rebuilds the connected LAN route macOS loses; see defaults)
+  ansible.builtin.template:
+    src: studio-route-guard.sh.j2
+    dest: "{{ studio_llm_bin_dir }}/studio-route-guard.sh"
+    mode: "0755"
+  when: studio_llm_route_guard | bool
+
+- name: Route guard cron (every 5 minutes)
+  ansible.builtin.cron:
+    name: studio route guard
+    minute: "*/5"
+    job: "{{ studio_llm_bin_dir }}/studio-route-guard.sh >/dev/null 2>&1"
+    state: "{{ 'present' if (studio_llm_route_guard | bool) else 'absent' }}"
+
 - name: Rig check (is a game rig active on this Mac?)
   ansible.builtin.template:
     src: studio-llm-rig-check.sh.j2

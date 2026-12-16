@@ -1,0 +1,36 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# studio-route-guard: macOS sometimes loses en0's connected {{ studio_llm_route_guard_lan_prefix }}.0/24 route (found on both Studios 2026-12-16). Every LAN packet
+# then detours through the router: 20-60 ms RTT, Studio->LAN transfers 3-5 MB/s, ssh/jaccl connections stalling 30+ s. Bouncing the Ethernet service
+# rebuilds the route; networksetup needs no root for this admin user. Rate-limited to one repair per 30 min, and it leaves the network alone while a
+# cluster window holds this Studio ({{ studio_llm_state_dir }}/hold-local-llm). Cron runs it every 5 min.
+# Check by hand:  route -n get {{ studio_llm_route_guard_lan_prefix }}.254 | grep gateway     (no output = healthy)
+# Test a repair:  sudo -n /sbin/route delete -net {{ studio_llm_route_guard_lan_prefix }}.0/24   then run this script DETACHED (screen -dmS x bash ...): the bounce
+# takes the interface down for a few seconds, which would kill a foreground ssh session and with it this script.
+export PATH=/usr/sbin:/usr/bin:/bin:/sbin
+LOG="{{ studio_llm_user_home }}/Library/Logs/studio-route-guard.log"
+STAMP="{{ studio_llm_user_home }}/.studio-route-guard.last"
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+
+IP=$(ifconfig en0 2>/dev/null | awk '/inet {{ studio_llm_route_guard_lan_prefix | replace('.', '\\.') }}\./{print $2; exit}')
+[ -z "$IP" ] && exit 0                                              # no LAN address on en0: nothing to repair here
+route -n get {{ studio_llm_route_guard_lan_prefix }}.254 2>/dev/null | grep -q '^ *gateway:' || exit 0   # on-link: healthy
+if [ -e "{{ studio_llm_state_dir }}/hold-local-llm" ]; then
+  log "route missing but a cluster window holds this Studio: not touching the network"; exit 0
+fi
+if [ -n "$(find "$STAMP" -mmin -30 2>/dev/null)" ]; then
+  log "route still missing, last repair under 30 min ago: waiting"; exit 0
+fi
+touch "$STAMP"
+log "connected route missing (en0 $IP): bouncing the Ethernet service"
+networksetup -setnetworkserviceenabled "{{ studio_llm_route_guard_service }}" off
+sleep 3
+networksetup -setnetworkserviceenabled "{{ studio_llm_route_guard_service }}" on
+i=0
+for i in $(seq 1 45); do ifconfig en0 2>/dev/null | grep -q 'inet {{ studio_llm_route_guard_lan_prefix | replace('.', '\\.') }}\.' && break; sleep 1; done
+sleep 3
+if route -n get {{ studio_llm_route_guard_lan_prefix }}.254 2>/dev/null | grep -q '^ *gateway:'; then
+  log "repair FAILED: still routed via the gateway after ${i}s"
+else
+  log "repaired after ${i}s"
+fi
