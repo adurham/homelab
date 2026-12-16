@@ -1,13 +1,14 @@
 # Network switch query scripts
 
-Read-only config dumps for the two managed switches on the home LAN.
-Both pull credentials from 1Password at call time via the `op` CLI —
+Read-only dumps for the three managed switches on the home LAN.
+All pull credentials from 1Password at call time via the `op` CLI —
 nothing is stored on disk or in this repo.
 
 | Script | Switch | IP | Notes |
 |---|---|---|---|
 | `query_netgear.py` | NETGEAR GS108Ev4 (8-port) | DHCP — reserved 192.168.86.16 (moved from .163 on 2026-11-04) | Upstream of pve01/02/03 (ports 3/4/5) and the two Mac Studios (7/8). It moves: the script now resolves it from the dnsmasq client table by MAC `28:94:01:77:1d:80`; `.14`/`.51`/`.62` in older notes are stale. |
 | `query_tplink.py`  | TP-Link TL-SG105E (5-port) | 192.168.86.14 (reservation) | first hop off the Nest router |
+| `query_es208g.py`  | TP-Link ES208G (8-port, Omada Easy Smart, FW 1.0.7) | 192.168.86.15 (reservation) | HTTPS-only UI, its own client (see "TP-Link ES208G" below); run where `op` is signed in |
 
 Unmanaged switches (basement, upstairs game room) have no management plane
 and are not queryable.
@@ -23,15 +24,20 @@ python3 query_netgear.py --backup out.bin  # binary config backup
 python3 query_tplink.py                  # all sections
 python3 query_tplink.py loop igmp        # only matching sections
 python3 query_tplink.py --raw qos        # raw inline JS for a section
+
+python3 query_es208g.py                  # port table: link / speed / duplex
+python3 query_es208g.py --info           # + model, firmware, MAC
+python3 query_es208g.py --selftest       # offline checks, no network
 ```
 
 ## 1Password items
 
-Both live in the personal vault (`sxghbs2czadjbz76hh4jkssvb4`):
+All three live in the personal vault (`sxghbs2czadjbz76hh4jkssvb4`):
 
 - **`Netgear GS108Ev4`** — PASSWORD-type item, password only (the switch
   login has no username field).
 - **`TP-Link TL-SG105E`** — LOGIN-type item, `username` = `admin`.
+- **`TP-Link ES208G`** — LOGIN-type item, `username` = `admin`.
 
 Change the `OP_ITEM` constant at the top of each script if the titles change.
 
@@ -112,6 +118,52 @@ var pPri     = new Array(1,1,1,1,1);                            // bare Array()
 
 The `pkts` array is flat, four entries per port:
 `[txGood, txBad, rxGood, rxBad]`.
+
+### TP-Link ES208G
+
+A different UI generation from the SG105E despite the same vendor and the
+same `/logon.cgi` form: HTTPS only (port 80 redirects), a single-page UI that
+loads HTML fragments, **no `*Rpm.htm` pages** (`/SystemInfoRpm.htm` is a 404).
+
+**Auth — the password must be form-encoded like a browser does it.** The
+form posts `username`, `password` and `logon=Login`; on https the page's
+`operatePwd()` is the identity function (the RSA code only loads on `http:`),
+so the password goes as typed. The catch is the encoding: a browser leaves
+`A-Za-z0-9 * - . _` literal, Python's `urlencode`/`quote` escape `*` as `%2A`.
+The switch rejects the `%2A` spelling as a wrong password (`errType="1"`,
+failure counter +1), so **a password containing `*` fails from every script
+that uses `urllib.parse`, while the same password works in a browser.** That
+cost three rejected logins (two plain POSTs with `%2A`, one RSA-encrypted —
+the RSA path is for http only) and a wrong theory that the 1Password item
+was stale.
+`query_es208g.py` has its own `form_encode()`. Success sets a `Cookies`
+cookie; a success resets the failure counter.
+
+**The failure counter is on the login page**: `var attempt = N`,
+`var waitTime = M` in the first inline script. Five failures lock the page.
+The script reads it first and refuses to try at 3 or more.
+
+**It is a tiny embedded box.** Every request needs a fresh connection (a
+reused keep-alive socket is closed without a reply), and after about five
+connections in a burst it refuses new ones (`ECONNREFUSED`) until its
+TIME_WAIT slots drain, about two minutes. Don't poll it.
+
+**Data endpoints** (all need the `Cookies` cookie):
+
+| Path | Content |
+|---|---|
+| `/portCur.xml` | live link table, `link,..&speed,..&duplex,..&flow,..&`, one entry per port; speed 0/1/2/3 = auto/10M/100M/1000M, duplex 0/1/2 = Half/Full/Auto; speed and duplex mean nothing while the link is down |
+| `/sys_portsetting.html` | admin config in inline JS (`all_info = {state, spd_cfg, mode_cfg, fc_cfg, ability, trunk_info}`) |
+| `/sys_SystemInfoRpm.html` | `data_info = {sysnameStr, macStr, ipStr, firmwareStr, hardwareStr, ...}` |
+| `/pages-drop.json`, `/Menu.html` | which menu pages exist; each menu entry loads `<name>.html` |
+
+**Logout** is what the page's `Logout()` does: `GET /logout.cgi?<cookie>; HttpOnly`
+(spaces as `%20`). Without it the session just times out.
+
+**Certificate** is self-signed with no IP SAN, so the script pins its SHA-256
+fingerprint (`ES_CERT_SHA256` overrides after a reset or firmware change).
+
+Port facts read 2026-12-16: 4 of 8 ports up (1, 3, 4, 8), all 1000M full.
 
 ## Reachability witness (`lab_witness.sh` / `lab-witness.service`)
 

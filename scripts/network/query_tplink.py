@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Query the TP-Link TL-SG105E (192.168.86.15) config over HTTP.
+"""Query the TP-Link TL-SG105E (192.168.86.14) config over HTTP.
 
 Auth: plaintext POST of username/password to /logon.cgi -> H_P_SSID cookie.
 Pages are server-rendered and embed their state in inline JS in three shapes:
@@ -23,9 +23,11 @@ import urllib.parse
 import urllib.request
 import http.cookiejar
 
-# Overridable so the same UI family (TL-SG105E, ES208G, ...) can be read
-# without editing the file: --host/--op-item, or TP_HOST/TP_OP_ITEM.
-HOST = os.environ.get("TP_HOST", "192.168.86.15")
+# Overridable with --host/--op-item or TP_HOST/TP_OP_ITEM. The default is the
+# SG105E at .14. .15 is the ES208G: this script cannot log in there (HTTPS
+# only, different pages) and every failed login counts toward its lockout --
+# use query_es208g.py for that one.
+HOST = os.environ.get("TP_HOST", "192.168.86.14")
 OP_ITEM = os.environ.get("TP_OP_ITEM", "TP-Link TL-SG105E")
 
 PAGES = [
