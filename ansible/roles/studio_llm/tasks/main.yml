@@ -60,18 +60,32 @@
     creates: "{{ studio_llm_log | dirname }}"
 
 # ---------- release (never mutate the live venv) ----------
-- name: Does this release already exist?
+- name: Does this release already exist (a venv WITH the fork installed)?
   tags: [build]
-  ansible.builtin.stat:
-    path: "{{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python"
-  register: studio_llm_release_stat
+  ansible.builtin.shell: |
+    set -u
+    R={{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}
+    if [ "$(readlink {{ studio_llm_dir }}/current 2>/dev/null)" = "$R" ]; then echo complete
+    elif [ -x "$R/bin/python" ] && "$R/bin/python" -c 'import importlib.metadata as m; m.distribution("mlx-vlm")' >/dev/null 2>&1; then echo complete
+    elif [ -e "$R" ]; then echo half-built
+    else echo absent; fi
+  register: studio_llm_release_state
+  changed_when: false
+  check_mode: false
+
+- name: Remove a half-built release (an install that failed part-way leaves a venv without the fork; "the directory exists" would then skip the install for good)
+  tags: [build]
+  ansible.builtin.file:
+    path: "{{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}"
+    state: absent
+  when: studio_llm_release_state.stdout == 'half-built'
 
 - name: Build the release venv
   tags: [build]
   ansible.builtin.command:
     cmd: "{{ studio_llm_uv }} venv {{ studio_llm_dir }}/releases/{{ studio_llm_release_id }} --python {{ studio_llm_python }}"
     creates: "{{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python"
-  when: not studio_llm_release_stat.stat.exists
+  when: studio_llm_release_state.stdout != 'complete'
 
 - name: Ship the constraints file (exact versions of every dependency, taken from the venv the numbers were measured on)
   tags: [build]
@@ -87,7 +101,7 @@
       {{ studio_llm_uv }} pip install --python {{ studio_llm_dir }}/releases/{{ studio_llm_release_id }}/bin/python
       --constraint {{ studio_llm_dir }}/releases/constraints-{{ studio_llm_release_id }}.txt
       "mlx-vlm @ git+{{ studio_llm_fork_repo }}@{{ studio_llm_fork_tag }}" {{ studio_llm_extra_pip | map('quote') | join(' ') }}
-  when: not studio_llm_release_stat.stat.exists
+  when: studio_llm_release_state.stdout != 'complete'
   register: studio_llm_pip
 
 - name: The installed build must be exactly the pinned commit and version
