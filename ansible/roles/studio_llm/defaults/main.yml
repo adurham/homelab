@@ -103,6 +103,19 @@ studio_llm_route_guard_service: "Ethernet"         # the networksetup service th
 # --- watchdog ---
 studio_llm_canary_idle_secs: 180
 
+# --- how cron starts the lane ---
+# A lane started from cron (the watchdog, @reboot) inherits thread QoS "utility" and decodes ~45% slower than one started from an ssh session
+# (measured 2026-12-17: 30 vs 55 tok/s, identical answers; `taskpolicy` cannot undo it). The cron lines therefore call studio-llm-start.sh, which starts the
+# lane through `ssh localhost` with the host's own automation key (already authorised on itself on both Studios) and falls back to a direct start when that
+# fails, so a lane is never left down because of it. false = the old direct start from cron.
+studio_llm_start_via_selfssh: true
+studio_llm_selfssh_key: "{{ studio_llm_user_home }}/.ssh/id_ed25519_exo_automation"
+studio_llm_selfssh_tries: 12      # x 5 s: at boot sshd can take a minute to come up
+studio_llm_start_cmd: >-
+  {{ (studio_llm_bin_dir ~ '/studio-llm-start.sh >> ' ~ studio_llm_user_home ~ '/Library/Logs/studio-llm.cron.log 2>&1 &')
+     if (studio_llm_start_via_selfssh | bool) else
+     ('nohup /bin/bash ' ~ studio_llm_bin_dir ~ '/studio-llm.sh >> ' ~ studio_llm_user_home ~ '/Library/Logs/studio-llm.cron.log 2>&1 &') }}
+
 # --- log rotation (user-level, no root: macOS has no logrotate and newsyslog needs sudo) ---
 # The canary copy-truncates the server log when it passes this size. The server and launcher append (>>), so truncating is safe.
 studio_llm_log_max_mb: 50

@@ -1,0 +1,43 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Start the Studio lane the way a person would: through an ssh session.
+#
+# Why. A process started from cron (the watchdog, @reboot) inherits thread QoS "utility", and a lane started that way decodes ~45% slower than one started from an
+# ssh session: measured 2026-12-17 on this lane, 30 vs 55 tok/s on the same prompt with identical answers; single-thread CPU work 2.8x slower, MLX per-op latency
+# 1.4x, GPU-bound work unchanged. `taskpolicy` cannot undo it (-a, -t/-l and -B all leave QoS "utility"). An ssh child gets "default". Ansible's own start
+# (tasks/restart.yml) already runs inside an ssh session, so only the two cron starters need this.
+#
+# How. This host's automation key is already authorised on itself, so the lane is started through `ssh localhost`.
+# Never leaves the lane down because of this: when the self-ssh does not work (sshd not up yet at boot, key missing) it starts the lane directly after a few
+# tries: slower, but serving.
+#
+# Test overrides (never set in production): STUDIO_LLM_START_CMD, STUDIO_LLM_START_LOG, STUDIO_LLM_SELFSSH_KEY, STUDIO_LLM_SELFSSH_TRIES.
+set -u
+export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+LOG="${STUDIO_LLM_START_LOG:-{{ studio_llm_user_home }}/Library/Logs/studio-llm.cron.log}"
+KEY="${STUDIO_LLM_SELFSSH_KEY:-{{ studio_llm_selfssh_key }}}"
+START="${STUDIO_LLM_START_CMD:-/bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh}"
+TRIES="${STUDIO_LLM_SELFSSH_TRIES:-{{ studio_llm_selfssh_tries }}}"
+log() { echo "$(date '+%F %T') studio-llm-start: $*" >>"$LOG"; }
+
+if [ -n "${SSH_CONNECTION:-}" ]; then
+  # already inside an ssh session (an operator, Ansible): the QoS is right, start directly
+  nohup $START >>"$LOG" 2>&1 </dev/null &
+  exit 0
+fi
+if [ -r "$KEY" ]; then
+  i=0
+  while [ "$i" -lt "$TRIES" ]; do
+    i=$((i + 1))
+    if ssh -o BatchMode=yes -o ConnectTimeout=8 -o IdentitiesOnly=yes -i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null localhost "nohup $START >>'$LOG' 2>&1 </dev/null &" 2>/dev/null; then
+      log "started through ssh localhost (attempt $i)"
+      exit 0
+    fi
+    sleep 5
+  done
+  log "self-ssh failed $TRIES times - starting directly (the lane will decode ~45% slower until it is restarted from an ssh session)"
+else
+  log "no key at $KEY - starting directly (the lane will decode ~45% slower until it is restarted from an ssh session)"
+fi
+nohup $START >>"$LOG" 2>&1 </dev/null &
+exit 0

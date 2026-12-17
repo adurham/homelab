@@ -196,6 +196,12 @@
     mode: "0755"
   register: studio_llm_launcher
 
+- name: Start wrapper (cron starts the lane through ssh localhost so its QoS is default, not utility; see defaults)
+  ansible.builtin.template:
+    src: studio-llm-start.sh.j2
+    dest: "{{ studio_llm_bin_dir }}/studio-llm-start.sh"
+    mode: "0755"
+
 - name: Canary
   ansible.builtin.template:
     src: studio-llm-canary.sh.j2
@@ -272,14 +278,14 @@
   ansible.builtin.cron:
     name: studio-llm start at boot
     special_time: reboot
-    job: "nohup /bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh >> {{ studio_llm_user_home }}/Library/Logs/studio-llm.cron.log 2>&1 &"
+    job: "{{ studio_llm_start_cmd }}"
     state: "{{ 'present' if (studio_llm_enabled | bool) else 'absent' }}"
 
 - name: Watchdog every 5 minutes
   ansible.builtin.cron:
     name: studio-llm watchdog
     minute: "*/5"
-    job: "{{ studio_llm_bin_dir }}/studio-llm-canary.sh || nohup /bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh >> {{ studio_llm_user_home }}/Library/Logs/studio-llm.cron.log 2>&1 &"
+    job: "{{ studio_llm_bin_dir }}/studio-llm-canary.sh || {{ studio_llm_start_cmd }}"
     state: "{{ 'present' if (studio_llm_enabled | bool) else 'absent' }}"
 
 - name: Does the running server match the desired state? (stamp vs desired)
