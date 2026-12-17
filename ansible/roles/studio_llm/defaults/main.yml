@@ -15,9 +15,9 @@ studio_llm_port: 52600
 
 # --- the serving code: an immutable tag of the fork, installed into a release dir keyed by the lock inputs ---
 studio_llm_fork_repo: "https://github.com/adurham/mlx-vlm.git"
-studio_llm_fork_tag: "v0.8.3+adurham.8"
-studio_llm_fork_commit: "0204daf30c66d8a990f522399f1d2dd4b6ae7061"        # the commit the tag must resolve to
-studio_llm_fork_version: "0.8.3+adurham.8"
+studio_llm_fork_tag: "v0.8.3+adurham.9"
+studio_llm_fork_commit: "26efdcd6fbb2dc4b68487e78da85779f17d13412"        # the commit the tag must resolve to
+studio_llm_fork_version: "0.8.3+adurham.9"                                 # .9 = .8 + patch 14 (pread gather for the n-gram table; inert unless the offload view is served)
 # The MTP drafter is split out of the weights by mlx_vlm/speculative code. Key it to the commit where that code last changed,
 # NOT to every fork release, or each scheduler-only release would trigger a pointless rebuild. Bump this only when a diff touches
 # mlx_vlm/speculative/ or mlx_vlm/models/ (git diff <old> <new> -- mlx_vlm/speculative mlx_vlm/models).
@@ -36,6 +36,19 @@ studio_llm_model_path: "{{ studio_llm_models_dir }}/{{ studio_llm_model_dirname 
 studio_llm_model_bytes: 62100000000        # expected size; verify-only floor, not an exact match
 studio_llm_model_min_free_gb: 80           # refuse to download unless this much is free (a stray fetch fills the disk)
 studio_llm_drafter_path: "{{ studio_llm_models_dir }}/qwen4-35b-a3b-oQ8e-mtp-drafter"
+
+# --- n-gram table on SSD (fork patch 14) ---
+# false (default) = the stock model directory is served and everything renders exactly as before.
+# true = the lane serves a hard-linked VIEW of the model: the n-gram embedding table (21.5 of the 57.8 GiB of oQ8e) stays on SSD and is read row by row (threaded pread). Measured on
+# Studio 2 in a live-configuration lane: 14 of 14 answers byte-identical to the stock lane, decode 0.98-1.01x, prefill 0-9% slower (4% at 33K and 120K tokens), 37.0 vs 58.3 GiB at ready.
+# The view costs no disk (hard links). The server is started with `--model <studio_llm_model_path>` and clients name the model by that very string, so the path is kept: with the
+# offload on it is a symlink to the view (the original directory is kept next to it as <path>.REAL); the swap happens in the restart step only, never under a running server.
+# Turning it off again (false + the restart step) puts the original directory back.
+studio_llm_ple_offload: false
+studio_llm_ple_read_threads: 32            # rows are read with this many preadv threads (cold 2,048-token chunk: 1.7 s serial -> 0.1-0.3 s)
+studio_llm_ple_cache_rows: 0               # in-process row cache; 0 = off (the page cache does the job)
+studio_llm_ple_view_path: "{{ studio_llm_model_path }}-ple-view"
+studio_llm_ple_env: "{{ {'PLE_READ_THREADS': (studio_llm_ple_read_threads | string)} if (studio_llm_ple_offload | bool) else {} }}"
 
 # --- server flags ---
 studio_llm_max_seqs: 3                     # measured: 3 sessions generating ~33 tok/s each; 4 slots drop to ~26
@@ -71,7 +84,7 @@ studio_llm_env:
 # queueing behind full slots (4 children behind 3 slots: 280 s queue, 46 s prefill, 23% cache hits; 2 children: 10 s, 1.7 s, 95%).
 # 0 (default) = off and the launcher renders exactly as before. Interactive and unlabelled requests are never refused.
 studio_llm_admission_max_inflight: 0
-studio_llm_env_all: "{{ studio_llm_env | combine({'MLX_VLM_ADMISSION_MAX_INFLIGHT': (studio_llm_admission_max_inflight | string)} if (studio_llm_admission_max_inflight | int) > 0 else {}) }}"
+studio_llm_env_all: "{{ studio_llm_env | combine({'MLX_VLM_ADMISSION_MAX_INFLIGHT': (studio_llm_admission_max_inflight | string)} if (studio_llm_admission_max_inflight | int) > 0 else {}) | combine(studio_llm_ple_env) }}"
 
 # --- the other (multi-node) lane: it owns the GPU while it listens on these ---
 studio_llm_other_lane_ports: [52415, 52416]

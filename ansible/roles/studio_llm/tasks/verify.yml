@@ -19,6 +19,20 @@
           - studio_llm_health.json.loaded_model == studio_llm_model_path
         fail_msg: "loaded={{ studio_llm_health.json.loaded_model | default('none') }} ready={{ studio_llm_health.json.model_ready | default(false) }}"
 
+    - name: The model path is in the wanted state (a link to the finished offload view, or the original directory)
+      ansible.builtin.shell: |
+        set -eu
+        P={{ studio_llm_model_path }}
+        {% if studio_llm_ple_offload | bool %}
+        [ -L "$P" ] && [ -f "{{ studio_llm_ple_view_path }}/.view-ok" ] && [ "$(/usr/bin/python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$P")" = "$(/usr/bin/python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "{{ studio_llm_ple_view_path }}")" ] || { echo "DRIFT: offload wanted but the model path is not a link to a finished view"; exit 1; }
+        echo "model path is the offload view"
+        {% else %}
+        [ ! -L "$P" ] || { echo "DRIFT: offload not wanted but the model path is a link"; exit 1; }
+        echo "model path is the original directory"
+        {% endif %}
+      changed_when: false
+      check_mode: false
+
     - name: The server process carries the desired env, slots and drafter
       ansible.builtin.shell: |
         set -eu

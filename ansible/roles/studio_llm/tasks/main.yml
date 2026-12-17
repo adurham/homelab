@@ -146,7 +146,7 @@
   when: not studio_llm_model_stat.stat.exists
 
 - name: Weights must be the expected size (cheap integrity floor)
-  ansible.builtin.shell: "set -o pipefail; du -sk {{ studio_llm_model_path }} | awk '{print $1*1024}'"
+  ansible.builtin.shell: "set -o pipefail; du -skH {{ studio_llm_model_path }} | awk '{print $1*1024}'"
   args:
     executable: /bin/bash
   register: studio_llm_model_size
@@ -187,6 +187,28 @@
   when: >-
     studio_llm_drafter_built_for.content is defined and
     (studio_llm_drafter_built_for.content | b64decode) != (studio_llm_model_revision ~ '+' ~ studio_llm_drafter_code_commit)
+
+# ---------- n-gram offload view (fork patch 14): built beside the running lane (hard links, no new disk); the swap itself is in restart.yml ----------
+- name: Ship the offload-view helper
+  ansible.builtin.copy:
+    src: studio-llm-ple-view.py
+    dest: "{{ studio_llm_bin_dir }}/studio-llm-ple-view.py"
+    mode: "0755"
+
+- name: Is the model path already a link to a view?
+  ansible.builtin.stat:
+    path: "{{ studio_llm_model_path }}"
+  register: studio_llm_model_link
+
+- name: Build the n-gram offload view (idempotent; `.view-ok` is written last)
+  ansible.builtin.command:
+    cmd: >-
+      {{ studio_llm_dir }}/current/bin/python {{ studio_llm_bin_dir }}/studio-llm-ple-view.py build
+      --src {{ studio_llm_model_path }} --view {{ studio_llm_ple_view_path }} --cache-rows {{ studio_llm_ple_cache_rows }}
+    creates: "{{ studio_llm_ple_view_path }}/.view-ok"
+  when:
+    - studio_llm_ple_offload | bool
+    - not (studio_llm_model_link.stat.islnk | default(false))
 
 # ---------- launcher, canary, schedule ----------
 - name: Launcher
