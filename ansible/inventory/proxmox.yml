@@ -100,7 +100,12 @@ all:
           # /etc/network/interfaces 2026-11-17, same as pve01 (disable-k1 deliberately NOT stacked).
           proxmox_network_tso_gso_off: true
           proxmox_network_nic_msglvl: "0x2087"
-          pve_backup_quota_gib: 130  # vzdump-backups ceiling; see roles/proxmox_storage
+          # 180 GiB (was 130): keep-last=1 needs room for the new archive plus
+          # the old one it replaces. vm-01's (106) dump is ~53-60 GiB and its
+          # previous copy stayed in the pool while the 2026-12-19 02:30 run
+          # wrote the replacement: zstd "Disk quota exceeded" at VM 106, the
+          # first guest of the job. Steady state is ~65 GiB, write peak ~135.
+          pve_backup_quota_gib: 180
           pve_sync_vlan_ip: "172.20.0.12"
           pve_migrate_vlan_ip: "172.21.0.12"
           zfs_scrub_day_of_month: 8
