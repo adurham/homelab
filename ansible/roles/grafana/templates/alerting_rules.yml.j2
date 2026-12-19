@@ -3359,7 +3359,7 @@ groups:
     isPaused: false
   - uid: guest_backup_stale
     title: Nightly PVE backup job errored or produced no archive
-    condition: C
+    condition: E
     data:
     - refId: A
       relativeTimeRange:
@@ -3370,8 +3370,9 @@ groups:
         datasource:
           type: loki
           uid: loki
-        expr: sum by (host) (count_over_time({job="systemd-journal", host=~"pve0.+",
-          unit="pvescheduler.service"} |~ "Backup job finished with errors" [26h]))
+        expr: max by (host) (last_over_time({job="systemd-journal", host=~"pve0.+",
+          unit=~"pvescheduler.service|pvedaemon.service"} |~ "Backup job finished with errors"
+          | label_format t="{{ '{{' }} __timestamp__ | unixEpoch }}" | unwrap t [26h]))
         instant: false
         intervalMs: 1000
         maxDataPoints: 43200
@@ -3391,31 +3392,66 @@ groups:
         maxDataPoints: 43200
         refId: B
     - refId: C
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: loki
+      model:
+        datasource:
+          type: loki
+          uid: loki
+        expr: max by (host) (last_over_time({job="systemd-journal", host=~"pve0.+",
+          unit=~"pvescheduler.service|pvedaemon.service"} |~ "Backup job finished successfully"
+          | label_format t="{{ '{{' }} __timestamp__ | unixEpoch }}" | unwrap t [26h])) or
+          (max by (host) (last_over_time({job="systemd-journal", host=~"pve0.+", unit=~"pvescheduler.service|pvedaemon.service"}
+          |~ "Backup job finished with errors" | label_format t="{{ '{{' }} __timestamp__ | unixEpoch }}"
+          | unwrap t [26h])) * 0)
+        instant: false
+        intervalMs: 1000
+        maxDataPoints: 43200
+        range: true
+        refId: C
+    - refId: D
       datasourceUid: __expr__
       model:
         datasource:
           name: Expression
           type: __expr__
           uid: __expr__
-        expression: $B > 0
+        expression: C
+        reducer: last
+        type: reduce
+        intervalMs: 1000
+        maxDataPoints: 43200
+        refId: D
+    - refId: E
+      datasourceUid: __expr__
+      model:
+        datasource:
+          name: Expression
+          type: __expr__
+          uid: __expr__
+        expression: $B > $D
         type: math
         intervalMs: 1000
         maxDataPoints: 43200
-        refId: C
+        refId: E
     noDataState: OK
     execErrState: Error
     for: 0m
     annotations:
-      summary: Nightly backup job on {{ '{{' }} $labels.host }} finished WITH ERRORS in the
-        last 26h
-      description: 'At least one nightly vzdump run on {{ '{{' }} $labels.host }} logged ''Backup
-        job finished with errors'' in the last 26 hours. One bad vmid in a job''s
-        list is enough to error the run while the rest still back up (verified 2026-10-03:
-        a nonexistent vmid fails only its own entry -- the other guests in the same
-        run complete normally). Check the newest task log: `pvesh get /nodes/{{ '{{' }} $labels.host
-        }}/tasks --typefilter vzdump` then read its log for the failing vmid and message
-        (storage full, guest locked, vmid typo). Note: this covers EXECUTION failures;
-        job-coverage drift is the separate guest_backup_missing rule.'
+      summary: Backup job on {{ '{{' }} $labels.host }} finished WITH ERRORS -- the newest vzdump
+        run failed
+      description: 'The newest vzdump run on {{ '{{' }} $labels.host }} (nightly job or manual
+        run) logged ''Backup job finished with errors'' and no later run has succeeded.
+        One bad vmid in a job''s list is enough to error the run while the rest still
+        back up (verified 2026-10-03: a nonexistent vmid fails only its own entry --
+        the other guests in the same run complete normally). Check the newest task
+        log: `pvesh get /nodes/{{ '{{' }} $labels.host }}/tasks --typefilter vzdump` then
+        read its log for the failing vmid and message (storage full, guest locked,
+        vmid typo). A later clean run (nightly or manual) clears this automatically.
+        Note: this covers EXECUTION failures; job-coverage drift is the separate guest_backup_missing
+        rule.'
     labels:
       severity: warning
     isPaused: false
