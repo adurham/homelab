@@ -118,17 +118,22 @@
     "already registered" not in loadbalancer_service_acme_reg.stdout and
     "Account already exists" not in loadbalancer_service_acme_reg.stderr
 
-# acme.sh saves the DNS-plugin env var into account.conf on every run.
-# Past runs corrupted SAVED_DEDYN_TOKEN to a literal placeholder string
-# ("SAVED_...Qr7'"), which then masked $DEDYN_TOKEN at issue time and made
-# deSEC return "invalid domain". Strip any saved token before issuing — the
-# real one is exported below from vault every time anyway.
-- name: Remove any stale SAVED_DEDYN_TOKEN from acme.sh account.conf
+# acme.sh reads the DNS-plugin token for the unattended cron renewal from
+# SAVED_DEDYN_TOKEN in account.conf. Past runs corrupted that value to a
+# literal placeholder, so this task used to delete the line before issuing.
+# That left the token saved only on a run that actually issued a new cert:
+# once the cert was valid, --issue answered "Domains not changed, Skipping",
+# dns_desec never ran, the cron had no token and every renewal died with
+# "You did not specify DEDYN_TOKEN yet" until the cert was <30 days (2026-12-17).
+# Write the real value here instead of deleting it.
+- name: Persist the deSEC token into acme.sh account.conf for unattended renewal
   ansible.builtin.lineinfile:
     path: /root/.acme.sh/account.conf
     regexp: '^SAVED_DEDYN_TOKEN='
-    state: absent
-  failed_when: false  # account.conf may not exist on first run
+    line: "SAVED_DEDYN_TOKEN='{{ acme_dedyn_token_proxmox }}'"
+    create: true
+    mode: '0600'
+  no_log: true
 
 # --dnssleep 60 gives deSEC time to commit both TXT records on
 # _acme-challenge.chi.lab.amd-e.com before LE polls. Without it the second

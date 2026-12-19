@@ -136,7 +136,13 @@ all:
           # Hung 2026-11-17 01:02 UTC with TSO/GSO on (see pve02 above). Applied live + in /etc/network/interfaces.
           proxmox_network_tso_gso_off: true
           proxmox_network_nic_msglvl: "0x2087"
-          pve_backup_quota_gib: 360  # vzdump-backups ceiling; see roles/proxmox_storage
+          # 400 GiB (was 360): keep-last=1 is not free — a node needs room for the
+          # archive it is about to write plus the one it has not deleted yet. The
+          # 500G TanOS vm-201 archive is ~130 GiB and the other two + the CTs are
+          # ~105 GiB, so the write peak is ~363 GiB > 360 and the nightly job died
+          # with zstd "Disk quota exceeded" at 69% (2026-12-17/18). 400 leaves
+          # headroom; steady state stays ~240 GiB.
+          pve_backup_quota_gib: 400
           pve_sync_vlan_ip: "172.20.0.13"
           pve_migrate_vlan_ip: "172.21.0.13"
           zfs_scrub_day_of_month: 15

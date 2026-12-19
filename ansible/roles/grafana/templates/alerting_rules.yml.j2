@@ -3372,37 +3372,36 @@ groups:
           uid: loki
         expr: sum by (host) (count_over_time({job="systemd-journal", host=~"pve0.+",
           unit="pvescheduler.service"} |~ "Backup job finished with errors" [26h]))
-        instant: true
+        instant: false
         intervalMs: 1000
         maxDataPoints: 43200
-        range: false
+        range: true
         refId: A
-    - refId: C
+    - refId: B
       datasourceUid: __expr__
       model:
-        conditions:
-        - evaluator:
-            params:
-            - 0
-            type: gt
-          operator:
-            type: and
-          query:
-            params:
-            - A
-          reducer:
-            type: last
-            params: []
-          type: query
         datasource:
           name: Expression
           type: __expr__
           uid: __expr__
         expression: A
+        reducer: last
+        type: reduce
+        intervalMs: 1000
+        maxDataPoints: 43200
+        refId: B
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        datasource:
+          name: Expression
+          type: __expr__
+          uid: __expr__
+        expression: $B > 0
+        type: math
         intervalMs: 1000
         maxDataPoints: 43200
         refId: C
-        type: threshold
     noDataState: OK
     execErrState: Error
     for: 0m
