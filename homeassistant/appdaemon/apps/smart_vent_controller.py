@@ -502,11 +502,12 @@ COIL_RATIO_BANDS = [
 DEADBAND = 1.0
 
 # Whole-house balance target, set by the owner 2026-12-18: warmest minus coldest
-# across the rooms whose vents actually work should sit at 2.5-3.0F. Two rooms
-# are excluded from the yardstick because no damper can move them: the basement
-# (below grade, sits over the furnace) and any room clamped to 0% open (Main
-# Bathroom's dead damper). The full-range spread including them is still
-# published as spread_f.
+# across the rooms whose vents actually work should sit at 2.5-3.0F. The
+# basement (below grade, sits over the furnace) is excluded from the yardstick.
+# A room whose damper cannot move (Main Bathroom, clamped at 0%) counts at HALF
+# weight: its temp is blended halfway to the mean of the working rooms before
+# the range is taken. The full-range spread including both is still published
+# as spread_f.
 SPREAD_TARGET_F = 3.0
 
 # Ignore occupancy when a room is this far over setpoint (°F). ecobee remote
@@ -5877,26 +5878,36 @@ class SmartVentController(hass.Hass):
         occ_err_f = (sum(occ_err) / len(occ_err)) if occ_err else None
         rooms_behind = sum(1 for e in occ_err if e > DEADBAND)
         spread = (max(temps) - min(temps)) if len(temps) >= 2 else None
-        # The design yardstick: rooms a damper can actually move (no basement,
-        # nothing clamped shut). SPREAD_TARGET_F is what "balanced" means.
-        core = []
+        # The design yardstick: rooms a damper can actually move (no basement),
+        # with a room whose damper cannot move at all counted at HALF weight —
+        # its temp is blended halfway to the mean of the working rooms before
+        # the range is taken (owner's call 2026-12-18: "it can count for half").
+        # SPREAD_TARGET_F is what "balanced" means.
+        core, clamped = [], []
         for zn, zone in ZONES.items():
             if zn == "basement":
                 continue
             for rn, sensors in zone["rooms"].items():
-                if sensors.get("max_vent_pct") == 0:
-                    continue
                 t = self._read_temp(sensors.get("temp"))
-                if t is not None:
+                if t is None:
+                    continue
+                if sensors.get("max_vent_pct") == 0:
+                    clamped.append(t)
+                else:
                     core.append(t)
         spread_core = (max(core) - min(core)) if len(core) >= 2 else None
+        spread_half = None
+        if len(core) >= 2:
+            core_mean = sum(core) / len(core)
+            blended = list(core) + [core_mean + 0.5 * (t - core_mean) for t in clamped]
+            spread_half = max(blended) - min(blended)
         worst_vacant = max(vac_err) if vac_err else None
 
         if occ_err_f is not None and occ_err_f > 0:
             card["occ_degf_h"] += occ_err_f * (CYCLE_INTERVAL / 3600.0)
         if getattr(self, "_bp_clamped", False):
             card["cap_min"] += CYCLE_INTERVAL / 60.0
-        if spread_core is not None and spread_core > SPREAD_TARGET_F:
+        if spread_half is not None and spread_half > SPREAD_TARGET_F:
             card["spread_over_min"] = card.get("spread_over_min", 0.0) + CYCLE_INTERVAL / 60.0
 
         self.set_state(
@@ -5914,8 +5925,9 @@ class SmartVentController(hass.Hass):
                 "rooms_behind": str(rooms_behind),
                 "spread_f": None if spread is None else round(spread, 1),
                 "spread_core_f": None if spread_core is None else round(spread_core, 1),
+                "spread_half_f": None if spread_half is None else round(spread_half, 1),
                 "spread_target_f": SPREAD_TARGET_F,
-                "spread_ok": str(spread_core is not None and spread_core <= SPREAD_TARGET_F).lower(),
+                "spread_ok": str(spread_half is not None and spread_half <= SPREAD_TARGET_F).lower(),
                 "spread_over_min_today": f"{card.get('spread_over_min', 0.0):.1f}",
                 "worst_vacant_drift_f": (None if worst_vacant is None
                                          else round(worst_vacant, 1)),
