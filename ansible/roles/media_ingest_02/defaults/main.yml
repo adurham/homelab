@@ -106,11 +106,12 @@ media_ingest_02_likes_per_model_timeout: 900  # 15 min in seconds
 # priority allowlist. Marks a chat read only when every unread message is
 # text-only broadcast bait or locked PPV. Read state is changed only through
 # the explicit mark-as-read endpoint — never by fetching /messages.
-media_ingest_02_msgclean_enabled: "true"
+media_ingest_02_msgclean_enabled: "false"   # paused 2026-12-19 — too aggressive, owner asked to stop
 media_ingest_02_msgclean_dry_run: "false"    # "true" = log decisions, change nothing
 media_ingest_02_msgclean_max_actions: 40     # per sweep, on top of the daily count
 media_ingest_02_msgclean_min_interval: "0.7" # seconds between mark-as-read calls
-media_ingest_02_msgclean_read_locked_ppv: "true"  # locked PPV with no viewable media counts as spam
+media_ingest_02_msgclean_min_unread: 2       # one bait message is never enough
+media_ingest_02_msgclean_read_locked_ppv: "false"  # locked PPV with no viewable media is NOT spam
 
 # DRM audit. Widevine-protected videos are recorded as "downloaded" by the
 # upstream scraper even though no file was written; without the audit a sweep
