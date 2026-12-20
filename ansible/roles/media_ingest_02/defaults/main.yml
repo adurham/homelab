@@ -10,12 +10,13 @@ media_ingest_02_dir: /opt/media-ingest-02          # code + venv
 media_ingest_02_state: /var/lib/media-ingest-02    # auth.json, staging, metadata db (RW)
 media_ingest_02_log_dir: /var/log/media-ingest-02
 
-# Pin the scraper; bump deliberately. PyPI package name is the functional floor
-# (same convention as the telethon pin in the primary collector).
-# 3.18.0 is the floor for Widevine DASH: 3.14.7's protected-media path saved the
-# .mpd itself as the media file, so ffmpeg failed on every DRM video even with a
-# working CDM and licence reply.
-media_ingest_02_scraper_version: "3.18.0"
+# Scraper install source: the private media-ingest fork, pinned at a commit on
+# its media-ingest branch (base: upstream 3.19.0). The fork carries the lane's
+# two local patches (media-only messages scrape; DRM terminal-failure mark), so
+# upstream upgrades no longer need in-place venv patches. Bump the ref
+# deliberately after the fork is rebased onto a new upstream release tag.
+media_ingest_02_scraper_repo: "git+ssh://git@github.com/adurham/of-scraper.git"
+media_ingest_02_scraper_ref: "5206dcca8cf209ffa7b6b908840e3820357714c1"
 
 # Gallery platform the collector pushes captured media to (via authenticated API).
 # Same target as the primary collector — both feed the same gallery.

@@ -14,6 +14,7 @@
       - build-essential
       - ca-certificates
       - curl
+      - git  # pip clones the private scraper fork over ssh
       - ffmpeg
     state: present
     update_cache: true
@@ -104,13 +105,65 @@
   become: true
   become_user: "{{ media_ingest_02_user }}"
 
-- name: Install scraper (pinned) + requests
+# The scraper is installed from the private media-ingest fork pinned at a
+# commit on its media-ingest branch (the fork carries the lane's two patches:
+# media-only messages scrape, DRM terminal-failure mark). A read-only GitHub
+# deploy key must be placed at ~/.ssh/of_scraper_deploy for the service user
+# (key material is not kept in this repo); the ssh config + host keys below let
+# pip's git clone use it.
+- name: Ensure scraper user's .ssh directory
+  ansible.builtin.file:
+    path: "/home/{{ media_ingest_02_user }}/.ssh"
+    state: directory
+    owner: "{{ media_ingest_02_user }}"
+    group: "{{ media_ingest_02_user }}"
+    mode: '0700'
+
+- name: Check scraper user's private-fork deploy key
+  ansible.builtin.stat:
+    path: "/home/{{ media_ingest_02_user }}/.ssh/of_scraper_deploy"
+  register: m02_deploy_key
+
+- name: Fail if the private-fork deploy key is missing
+  ansible.builtin.fail:
+    msg: >-
+      Missing read-only deploy key for the private scraper fork at
+      /home/{{ media_ingest_02_user }}/.ssh/of_scraper_deploy — add a deploy
+      key to the fork repo and place its private half there before running
+      this role (key material is not kept in the repo).
+  when: not m02_deploy_key.stat.exists
+
+- name: Configure ssh for the scraper user's GitHub deploy key
+  ansible.builtin.copy:
+    dest: "/home/{{ media_ingest_02_user }}/.ssh/config"
+    content: |
+      Host github.com
+          IdentityFile ~/.ssh/of_scraper_deploy
+          IdentitiesOnly yes
+    owner: "{{ media_ingest_02_user }}"
+    group: "{{ media_ingest_02_user }}"
+    mode: '0600'
+
+- name: Record GitHub host keys for the scraper user
+  ansible.builtin.copy:
+    dest: "/home/{{ media_ingest_02_user }}/.ssh/known_hosts"
+    content: |
+      github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+      github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+      github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+    owner: "{{ media_ingest_02_user }}"
+    group: "{{ media_ingest_02_user }}"
+    mode: '0644'
+
+- name: Install scraper (private fork, pinned commit) + requests
   ansible.builtin.pip:
     name:
-      - "{{ vault_media_ingest_02_scraper_pkg }}=={{ media_ingest_02_scraper_version }}"
+      - "{{ media_ingest_02_scraper_repo }}@{{ media_ingest_02_scraper_ref }}"
       - requests
       - requests-toolbelt  # streaming multipart upload — see store_client.py push_media()
     virtualenv: "{{ media_ingest_02_dir }}/venv"
+  environment:
+    HOME: "/home/{{ media_ingest_02_user }}"
   become: true
   become_user: "{{ media_ingest_02_user }}"
   no_log: true
@@ -133,174 +186,6 @@
     group: "{{ media_ingest_02_user }}"
     mode: '0750'
   notify: Restart Media Ingest 02 Timer
-
-# ─── Patch: use media-only chat endpoint instead of messages endpoint ──────
-# The messages endpoint marks messages read server-side on any GET. The
-# media-only endpoint returns the same posts with media arrays but does NOT
-# trigger read marking (verified: unread count unchanged across 13 models
-# with unread messages). This patch replaces get_messages to use the
-# media endpoint with offset-based pagination. The URL is constructed from
-# the existing messagesEP constant (path-suffix swap) so no platform URL
-# is hardcoded in this repo. Package identity comes from the vault (no_log).
-- name: Find installed messages module
-  ansible.builtin.find:
-    paths: "{{ media_ingest_02_dir }}/venv/lib"
-    # find matches the BASENAME only — a slash-containing pattern silently
-    # returns 0 files (and the `when` guard below then made this whole patch a
-    # silent no-op on a fresh venv). Recurse + match the module basename; the
-    # verify task below fails loudly if the file was not found. (Found
-    # 2026-10-02 while auditing the newer protected-download patch.)
-    patterns: "messages.py"
-    file_type: file
-    recurse: true
-  register: m02_messages_py
-  changed_when: false
-  no_log: true
-
-- name: Fail if messages module not located (layout changed or venv missing)
-  ansible.builtin.fail:
-    msg: >-
-      messages.py not found under {{ media_ingest_02_dir }}/venv/lib — the
-      messages-endpoint patch cannot be applied (silent no-op would let the
-      scraper mark messages read again). Check that the venv is installed.
-  when: m02_messages_py.files | length == 0
-  no_log: true
-
-- name: Patch messages module to use /media endpoint (no read marking)
-  ansible.builtin.replace:
-    path: "{{ m02_messages_py.files[0].path }}"
-    regexp: >-
-      (?s)async def get_messages\(model_id, username, c=None, post_id=None\):.*?update_check\(data, model_id, after, API\)\n[ \t]*return data
-    replace: |-
-      async def get_messages(model_id, username, c=None, post_id=None):
-          # PATCHED: use the media-only chat endpoint instead of the messages
-          # endpoint. The messages endpoint marks messages read server-side on
-          # any GET. The media endpoint returns the same posts with media arrays
-          # but does NOT trigger read marking. Construct the media URL from the
-          # existing messagesEP constant by swapping the path suffix.
-          _base_ep = of_env.getattr("messagesEP").replace("/messages?", "/media?")
-          offset = 0
-          responseArray = []
-          seen = set()
-          while True:
-              url = _base_ep.format(model_id) + "&offset={}".format(offset)
-              async with c.requests_async(url=url) as r:
-                  if not (200 <= r.status < 300):
-                      break
-                  data = await r.json_()
-                  if not isinstance(data, dict):
-                      break
-                  batch = data.get("list", [])
-                  if not batch:
-                      break
-                  for post in batch:
-                      if post.get("id") not in seen:
-                          seen.add(post.get("id"))
-                          responseArray.append(post)
-                  if not data.get("hasMore"):
-                      break
-                  offset += len(batch)
-          update_check(responseArray, model_id, 0, API)
-          return responseArray
-  when: m02_messages_py.files[0].path is defined and m02_messages_py.files | length > 0
-  notify: Restart Media Ingest 02 Timer
-  no_log: true
-
-- name: Verify messages-read patch applied (upgrade must not silently revert it)
-  ansible.builtin.command:
-    argv:
-      - grep
-      - -q
-      - -F
-      - "PATCHED: use the media-only"
-      - "{{ m02_messages_py.files[0].path }}"
-  when: m02_messages_py.files | length > 0
-  changed_when: false
-  no_log: true
-
-# ─── Patch: stop chronic re-download of protected media (key-less DRM) ───
-# Root cause (found live 2026-10-02): the protected/DASH download path NEVER
-# persists a downloaded mark when the media cannot be fetched or decrypted, so
-# the dupe-check never skips it and the SAME items are re-downloaded (and
-# re-pushed) on every 2h sweep, indefinitely — 8+ models, the worst item every
-# day for 32 straight days. Two independent terminal failures, both in the
-# protected-download manager, both occurring BEFORE the success-marking step:
-#   (1) the CDN returns the media response without a content-length header
-#       (gzip/chunked transfer), so the size read raises TypeError before any
-#       byte is written; and
-#   (2) the item cannot be decrypted without a configured key (no CDM device),
-#       so the run ends in a terminal failure.
-# This patch (a) asks the CDN for identity encoding so it reports a real
-# content-length (removes failure (1); verified live: 54/54 responses gained a
-# real length), and (b) persists the downloaded mark on ANY terminal failure of
-# the protected path, reusing the upstream's OWN terminal-mark helper (the same
-# one its size-skip path calls) so the dupe-check skips the item next sweep.
-# Both edits are idempotent (marker strings; a re-run does not rematch) and a
-# verify task fails loudly if either did not apply — a silent no-op would
-# leave the churn running. Package identity comes from the vault (no_log).
-- name: Find installed protected-download manager
-  ansible.builtin.find:
-    paths: "{{ media_ingest_02_dir }}/venv/lib"
-    # find matches the BASENAME, not a path glob, so a slash-containing
-    # pattern silently returns 0 files. Recurse and match the module
-    # basename instead (also keeps the package identity out of the repo).
-    patterns: "alt_download.py"
-    file_type: file
-    recurse: true
-  register: m02_altdl_py
-  changed_when: false
-  no_log: true
-
-- name: Fail if protected-download manager not found (upstream layout changed)
-  ansible.builtin.fail:
-    msg: >-
-      Protected-download manager not found under the venv: the scraper package
-      layout changed or the install is incomplete, so the protected-media churn
-      patches could not be applied. Re-check the pinned version's module layout.
-  when: m02_altdl_py.files | length == 0
-  no_log: true
-
-- name: Patch protected-download manager to request identity encoding
-  ansible.builtin.replace:
-    path: "{{ m02_altdl_py.files[0].path }}"
-    regexp: "(?s)headers = \\{\"Cookie\": f\"\\{ele\\.hls_header\\}\\{auth_requests\\.get_cookies_str\\(\\)\\}\"\\}\n"
-    replace: "headers = {\"Cookie\": f\"{ele.hls_header}{auth_requests.get_cookies_str()}\", \"Accept-Encoding\": \"identity\"}\n"
-  when: m02_altdl_py.files[0].path is defined and m02_altdl_py.files | length > 0
-  notify: Restart Media Ingest 02 Timer
-  no_log: true
-
-- name: Patch protected-download manager to persist a mark on terminal failure
-  ansible.builtin.replace:
-    path: "{{ m02_altdl_py.files[0].path }}"
-    regexp: "(?s)            return await self\\._handle_result_alt\\(\\n                sharedPlaceholderObj, ele, audio, video, username, model_id\\n            \\)\\n        finally:\\n            common_globals\\.sem\\.release\\(\\)\\n"
-    replace: "            return await self._handle_result_alt(\n                sharedPlaceholderObj, ele, audio, video, username, model_id\n            )\n        except Exception as _protected_err:\n            # PROTECTED-FAIL-MARK: this protected media could not be fetched\n            # or decrypted, which is terminal for this run (no key configured).\n            # Persist the downloaded mark via the upstream's own terminal-mark\n            # helper so the dupe-check skips it next sweep instead of\n            # re-downloading the same asset on every tick, indefinitely.\n            try:\n                if ele.id:\n                    await mark_media_as_downloaded(\n                        ele,\n                        model_id=model_id,\n                        username=username,\n                        downloaded=True,\n                    )\n            except Exception:\n                pass\n            raise _protected_err\n        finally:\n            common_globals.sem.release()\n"
-  when: m02_altdl_py.files[0].path is defined and m02_altdl_py.files | length > 0
-  notify: Restart Media Ingest 02 Timer
-  no_log: true
-
-- name: Verify protected-download encoding patch applied
-  ansible.builtin.command:
-    argv:
-      - grep
-      - -q
-      - -F
-      - '"Accept-Encoding": "identity"'
-      - "{{ m02_altdl_py.files[0].path }}"
-  when: m02_altdl_py.files | length > 0
-  changed_when: false
-  no_log: true
-
-- name: Verify protected-download failure-mark patch applied
-  ansible.builtin.command:
-    argv:
-      - grep
-      - -q
-      - -F
-      - "PROTECTED-FAIL-MARK"
-      - "{{ m02_altdl_py.files[0].path }}"
-  when: m02_altdl_py.files | length > 0
-  changed_when: false
-  no_log: true
 
 # ─── Config + env (secrets from vault) ─────────────────────────────────────
 - name: Render Scraper Config
