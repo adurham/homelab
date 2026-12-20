@@ -206,6 +206,18 @@
   notify: Restart Media Ingest 02 Timer
   no_log: true
 
+- name: Verify messages-read patch applied (upgrade must not silently revert it)
+  ansible.builtin.command:
+    argv:
+      - grep
+      - -q
+      - -F
+      - "PATCHED: use the media-only"
+      - "{{ m02_messages_py.files[0].path }}"
+  when: m02_messages_py.files | length > 0
+  changed_when: false
+  no_log: true
+
 # ─── Patch: stop chronic re-download of protected media (key-less DRM) ───
 # Root cause (found live 2026-10-02): the protected/DASH download path NEVER
 # persists a downloaded mark when the media cannot be fetched or decrypted, so
