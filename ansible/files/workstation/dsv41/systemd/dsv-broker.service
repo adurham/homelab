@@ -7,7 +7,7 @@ Type=simple
 ExecStart=/usr/bin/python3 %h/.hermes/scripts/dsv41/broker/dsv_broker.py
 Environment=DSV_BROKER_HOST=0.0.0.0
 Environment=DSV_BROKER_PORT=52420
-Environment=DSV_BROKER_AUTO_OPEN=0
+Environment=DSV_BROKER_AUTO_OPEN=1
 Environment=DSV_BROKER_IDLE_MIN=60
 Environment=DSV_BROKER_MAX_HOURS=8
 Restart=on-failure
