@@ -10,6 +10,10 @@ Environment=DSV_BROKER_PORT=52420
 Environment=DSV_BROKER_AUTO_OPEN=1
 Environment=DSV_BROKER_IDLE_MIN=60
 Environment=DSV_BROKER_MAX_HOURS=8
+Environment=DSV_BROKER_MIN_DWELL_S=300
+Environment=DSV_BROKER_DRAIN_TIMEOUT_S=600
+Environment=DSV_BROKER_SWAP_TIMEOUT=2400
+Environment=DSV_BROKER_TOKEN_FILE=%h/.hermes/dsv-mode/broker.token
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:%h/.hermes/dsv-mode/broker.log

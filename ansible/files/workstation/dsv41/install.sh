@@ -60,6 +60,14 @@ if [ "$CHECK" = 1 ]; then
 fi
 
 ln -sfn "$SCRIPTS/dsv_mode.sh" "$BIN/dsv-mode"
+# v2 broker needs a bearer credential file; never overwrite an existing one (clients hold it)
+AUTHFILE="$HOME/.hermes/dsv-mode/broker.token"
+if [ ! -s "$AUTHFILE" ]; then
+  umask 077
+  openssl rand -hex 24 > "$AUTHFILE"
+  chmod 600 "$AUTHFILE"
+  echo "generated broker auth file: $AUTHFILE (0600)"
+fi
 systemctl --user daemon-reload
 systemctl --user enable --now dsv-mode-keep.timer >/dev/null
 systemctl --user start dsv-mode-keep.service
