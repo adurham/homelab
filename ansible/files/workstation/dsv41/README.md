@@ -42,6 +42,23 @@ SSD (cluster-coordinated, build-fingerprint gated) and prefills only the new row
 the last idle checkpoint is the fallback). The store is on by default (`EXO_DSV41_PARK=0` disables); defaults
 12 GB / 4096 min tokens / 64 entries; newest two generations per conversation.
 
+## Residency broker (home = Qwen4; DeepSeek on demand)
+
+`broker/dsv_broker.py` (user service `dsv-broker.service`, `0.0.0.0:52420`) is the M0 residency broker:
+Qwen4 stays resident on both Studios; a DeepSeek window is leased and closed again, and the broker keeps
+the Hermes aux pin in step (`aux_pin.py` hosted while a window is open/swapping, `--revert` when Qwen4 is
+home).
+
+    GET  http://192.168.86.19:52420/status          # state, deepseek up?, qwen up?, window
+    curl -s -X POST http://192.168.86.19:52420/window/open -d '{"idle_min":60,"max_hours":8}'   # lease a window (blocks 4-15 min)
+    curl -s -X POST http://192.168.86.19:52420/window/release                                    # close now -> Qwen4 home
+    # chat client: POST http://192.168.86.19:52420/v1/chat/completions while a window is open;
+    # 503 {"error":"deepseek_window_closed"} when Qwen4 is home (DSV_BROKER_AUTO_OPEN=1 would open on request)
+
+The window closes by itself through the idle watcher (`idle_min` without a request) or the cap
+(`max_hours`); the broker's reconciler notices and reverts the aux pin. Swap cost is the dsv-mode
+stop/start (5-15 min each way until exo's in-process unload/reload M1-M2 lands).
+
 ## What the lane is
 
 One request at a time, ~491K tokens of context, ~35 tok/s decode at 491K, ~324 tok/s prefill of a new

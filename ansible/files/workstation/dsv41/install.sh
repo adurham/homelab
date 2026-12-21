@@ -36,7 +36,7 @@ else
   rsync_opts=(-a --delete --exclude=__pycache__ --itemize-changes)
 fi
 mkdir -p "$SCRIPTS" "$BIN" "$UNITS"
-for d in m0 depth ops; do
+for d in m0 depth ops broker; do
   out=$(rsync "${rsync_opts[@]}" "$HERE/$d/" "$SCRIPTS/$d/")
   if [ "$CHECK" = 1 ]; then out=$(printf '%s\n' "$out" | grep -vE '^\.d' || true); fi   # a bare dir-mtime line (.d..t) is not drift
   if [ -n "$out" ]; then
@@ -49,7 +49,7 @@ for f in dsv_mode.sh dsv_mode_idle.sh extend_deadman.sh aux_pin.py; do
   if [ "$CHECK" = 1 ]; then chk "$SCRIPTS/$f" "$HERE/$f" "$SCRIPTS/$f"; else install -m 0755 "$HERE/$f" "$SCRIPTS/$f"; fi
 done
 if [ "$CHECK" = 1 ]; then chk "$BIN/s1" "$HERE/bin/s1" "$BIN/s1"; else install -m 0755 "$HERE/bin/s1" "$BIN/s1"; fi
-for f in dsv-mode-keep.service dsv-mode-keep.timer; do
+for f in dsv-mode-keep.service dsv-mode-keep.timer dsv-broker.service; do
   if [ "$CHECK" = 1 ]; then chk "$UNITS/$f" "$HERE/systemd/$f" "$UNITS/$f"; else install -m 0644 "$HERE/systemd/$f" "$UNITS/$f"; fi
 done
 
@@ -63,4 +63,6 @@ ln -sfn "$SCRIPTS/dsv_mode.sh" "$BIN/dsv-mode"
 systemctl --user daemon-reload
 systemctl --user enable --now dsv-mode-keep.timer >/dev/null
 systemctl --user start dsv-mode-keep.service
-echo "installed; dsv-mode-keep.timer $(systemctl --user is-active dsv-mode-keep.timer); after renew: $(systemctl --user is-active dsv-mode-idle.service dsv-mode-rig.service dsv-mode-deadman.timer | tr '\n' ' ')"
+systemctl --user enable dsv-broker.service >/dev/null
+systemctl --user restart dsv-broker.service
+echo "installed; dsv-mode-keep.timer $(systemctl --user is-active dsv-mode-keep.timer); watchers: $(systemctl --user is-active dsv-mode-idle.service dsv-mode-rig.service dsv-mode-deadman.timer | tr '\n' ' '); dsv-broker: $(systemctl --user is-active dsv-broker.service)"
