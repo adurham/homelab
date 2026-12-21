@@ -36,14 +36,14 @@ else
   rsync_opts=(-a --delete --exclude=__pycache__ --itemize-changes)
 fi
 mkdir -p "$SCRIPTS" "$BIN" "$UNITS"
-out=""
 for d in m0 depth ops; do
-  out+=$(rsync "${rsync_opts[@]}" "$HERE/$d/" "$SCRIPTS/$d/")
+  out=$(rsync "${rsync_opts[@]}" "$HERE/$d/" "$SCRIPTS/$d/")
+  if [ "$CHECK" = 1 ]; then out=$(printf '%s\n' "$out" | grep -vE '^\.d' || true); fi   # a bare dir-mtime line (.d..t) is not drift
+  if [ -n "$out" ]; then
+    echo "$out"
+    if [ "$CHECK" = 1 ]; then drift=1; fi
+  fi
 done
-if [ -n "$out" ]; then
-  echo "$out"
-  [ "$CHECK" = 1 ] && drift=1
-fi
 
 for f in dsv_mode.sh dsv_mode_idle.sh extend_deadman.sh aux_pin.py; do
   if [ "$CHECK" = 1 ]; then chk "$SCRIPTS/$f" "$HERE/$f" "$SCRIPTS/$f"; else install -m 0755 "$HERE/$f" "$SCRIPTS/$f"; fi
