@@ -28,7 +28,12 @@ launch_once() {   # $1 = channel (ts|tb) ; returns 0 ok, 8 ok-without-instrument
   # EXO_UV_FROZEN=1: the dependency set is unchanged since the last deploy; without it `uv sync` re-resolves the lockfile and
   # downloads GB of Linux CUDA wheels from GitHub (measured 2026-12-15: >10 min per node at ~1.3 MB/s, past the old 25 min timeout).
   envs=("EXO_TARGET_BRANCH=$BRANCH" "QWEN36_ENABLED=0" "EXO_UV_FROZEN=1" "EXO_ROUTER_TRACE=1" "EXO_ROUTER_TRACE_DIR=$TRACE_DIR"
-        "EXO_UNCENSOR_HOOK=$TRACE_DIR/abliteration-edit.npz" "DSV4_MODEL_ID=$MODEL")
+        "EXO_UNCENSOR_HOOK=$TRACE_DIR/abliteration-edit.npz" "DSV4_MODEL_ID=$MODEL"
+        # Session persistence (numerics-neutral; the soak lane ran with these and 174/174 probes stayed bit-identical):
+        # park the full conversation state to ~/.exo/dsv41_park on each Studio (idle checkpoint 20 s after a turn,
+        # and a forced checkpoint on the graceful SIGTERM of `dsv-mode off`) so the reload restores it from SSD and
+        # prefills only new rows instead of a ~22 min cold prefill at 480K. A later VAR=VAL in EXTRA overrides.
+        "EXO_DSV41_CKPT=1" "EXO_DSV41_CKPT_IDLE_S=20" "EXO_DSV41_SHUTDOWN_PARK=1")
   if [ "$ch" = tb ]; then hold=1; envs+=("EXO_JACCL_COORD_IP_PREFIX=192.168.201." "EXO_JACCL_COORD_FROM_IFACES=1" "EXO_LAUNCH_HOLD_SESSION=1")
   else envs+=("EXO_JACCL_COORD_IP_PREFIX=100."); fi
   envs+=("${EXTRA[@]}")

@@ -30,6 +30,18 @@ watchers — they are long-running bash processes that read their script increme
 
     systemctl --user stop dsv-mode-idle.service dsv-mode-rig.service && systemctl --user start dsv-mode-keep.service
 
+## Session persistence across unload/reload (park/restore)
+
+`r1_launch.sh` starts every lane with `EXO_DSV41_CKPT=1 EXO_DSV41_CKPT_IDLE_S=20 EXO_DSV41_SHUTDOWN_PARK=1`:
+the engine writes the full conversation state (window ring, compressed KV, index keys, compressor carry,
+engram-id history, DSpark draft windows, rewind checkpoints, anchor logits + token ids) to
+`~/.exo/dsv41_park/` on each Studio 20 s after a turn (min delta 2048 rows) and on the graceful SIGTERM of
+`dsv-mode off`. A relaunched lane whose request extends a parked token history restores that generation from
+SSD (cluster-coordinated, build-fingerprint gated) and prefills only the new rows — no cold re-prefill.
+`dsv-mode off` must therefore keep using the graceful helper (escalation to SIGKILL skips the shutdown park;
+the last idle checkpoint is the fallback). The store is on by default (`EXO_DSV41_PARK=0` disables); defaults
+12 GB / 4096 min tokens / 64 entries; newest two generations per conversation.
+
 ## What the lane is
 
 One request at a time, ~491K tokens of context, ~35 tok/s decode at 491K, ~324 tok/s prefill of a new
