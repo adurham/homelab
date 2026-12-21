@@ -7,7 +7,9 @@
 #   dsv-mode status                                   what runs now, since when, how long it has been idle
 #   dsv-mode on  [--idle MIN=30] [--max-hours H=8] [--step N] [--probe] [--dry-run]
 #                pause both Qwen4 lanes (drained, guarded), start the resident lane, enable the hook, arm the watchers
-#   dsv-mode off                                      stop the lane, restore both Qwen4 lanes and prove they generate (idempotent)
+#   dsv-mode off                                      unload the lane (DELETE /instance -> park), restore both Qwen4 lanes and prove they generate
+#                                                     (idempotent). Since 2026-12-21 the exo cluster process is left ALIVE and idle (no instance) so the
+#                                                     next `on` is a warm POST /instance/swap (~2 min weight load, no cluster launch); cold path unchanged.
 #   dsv-mode keep [off]                               make the lane that is up the DEFAULT: the hand-back date is renewed to stay KEEP_AHEAD_H (96) hours ahead, daily at 04:30 and at boot
 #                                                     (persistent user timer dsv-mode-keep.timer -> `dsv-mode renew`), so it only ends on `dsv-mode off`, a game rig on Studio 2, a dead lane,
 #                                                     or when the workstation has been gone for ~4 days (the Studio-local cron guards then hand back). `on` and `off` reset it.

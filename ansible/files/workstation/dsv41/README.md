@@ -59,6 +59,17 @@ The window closes by itself through the idle watcher (`idle_min` without a reque
 (`max_hours`); the broker's reconciler notices and reverts the aux pin. Swap cost is the dsv-mode
 stop/start (5-15 min each way until exo's in-process unload/reload M1-M2 lands).
 
+**Warm path (2026-12-21, M2):** the exo cluster process now stays alive (idle, zero instances) while
+Qwen4 is home. `dsv-mode status` shows `now: exo-idle`; `dsv-mode on` then places DeepSeek on the running
+cluster with `POST /instance/swap` (no cluster launch), and `dsv-mode off` unloads via `DELETE /instance`
+(park-on-delete), waits for instances=0 and min `nodeMemory.ramAvailable` >= 60 GiB, then runs
+`r1_restore.sh --keep-exo` (Qwen4 back, exo untouched). `r1_restore --keep-exo` leaves `start_cluster.sh`
+alive on purpose: with `EXO_LAUNCH_HOLD_SESSION=1` it holds the ssh sessions the jaccl Thunderbolt channel
+needs (killing it left exo alive but unable to connect). `studio-llm.sh` refuses to start Qwen4 only when
+an instance is resident (or the API state is unreadable), not merely because the idle API listens on 52415.
+Measured: warm close 17 s; warm open = drain wait (Qwen4 idle 90 s) + swap place 124-334 s (weight page
+cache warm vs cold) + hook check.
+
 ## What the lane is
 
 One request at a time, ~491K tokens of context, ~35 tok/s decode at 491K, ~324 tok/s prefill of a new
