@@ -38,7 +38,10 @@ launch_once() {   # $1 = channel (ts|tb) ; returns 0 ok, 8 ok-without-instrument
         "EXO_DSV41_CKPT=1" "EXO_DSV41_CKPT_IDLE_S=20" "EXO_DSV41_SHUTDOWN_PARK=1" "EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS=60"
         # EXO_RUNNER_HANG_TIMEOUT_SECONDS=180: 45 s (default) is shorter than a cold-cache weight-load liveness gap
         # (70 s seen 2026-12-21) -> the supervisor SIGKILLed a healthy loading runner and reloaded from scratch.
-        "EXO_RUNNER_HANG_TIMEOUT_SECONDS=180")
+        "EXO_RUNNER_HANG_TIMEOUT_SECONDS=180"
+        # EXO_RUNNER_CONNECT_TIMEOUT_SECONDS=1200: default 180 s kills a runner "stuck in bring-up" during a slow
+        # cold-cache load (liveness fences pause after the last fence ~440 s; 185 s silence -> SIGKILL, seen twice 2026-12-21).
+        "EXO_RUNNER_CONNECT_TIMEOUT_SECONDS=1200")
   if [ "$ch" = tb ]; then hold=1; envs+=("EXO_JACCL_COORD_IP_PREFIX=192.168.201." "EXO_JACCL_COORD_FROM_IFACES=1" "EXO_LAUNCH_HOLD_SESSION=1")
   else envs+=("EXO_JACCL_COORD_IP_PREFIX=100."); fi
   envs+=("${EXTRA[@]}")
