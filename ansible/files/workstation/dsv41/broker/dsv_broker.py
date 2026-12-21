@@ -72,6 +72,7 @@ MIN_DWELL_S = int(os.environ.get("DSV_BROKER_MIN_DWELL_S", "300"))
 COND = threading.Condition()
 STATE = "home"                    # home | opening | open | releasing
 STATE_SINCE = time.time()
+HEALING = False                   # a reconcile `dsv-mode off` is running: an open must wait for it
 INFLIGHT = 0                      # proxied requests in flight
 LAST_ACTIVITY = time.time()
 OPENED_AT = 0.0
@@ -142,6 +143,7 @@ def snapshot() -> dict:
         "qwen": {"studio1_up": probe(QWEN1_URL)},
         "window": win or None,
         "inflight": inflight,
+        "healing": HEALING,
         "auto_open": AUTO_OPEN,
     }
 
@@ -219,6 +221,8 @@ def open_window(idle_min: int, max_hours: int, reason: str, how: str) -> dict:
     """Single-flight open: a concurrent caller joins the open in progress."""
     global STATE, STATE_SINCE, OPENED_AT, LAST_ACTIVITY, WINDOW
     with COND:
+        while HEALING:
+            COND.wait(2.0)
         if STATE == "opening":
             _wait_state_not("opening", SWAP_TIMEOUT + 60)
         if STATE == "releasing":
@@ -315,7 +319,7 @@ def release_window(reason: str = "explicit") -> dict:
 
 def reconcile_once(first: bool = False) -> None:
     """Drive STATE from reality, keep aux pin in step, and enforce idle / cap when open."""
-    global STATE, STATE_SINCE, OPENED_AT, WINDOW
+    global STATE, STATE_SINCE, OPENED_AT, WINDOW, HEALING
     res = deepseek_resident()
     mj = mode_json().get("mode")
     with COND:
@@ -333,11 +337,18 @@ def reconcile_once(first: bool = False) -> None:
         busy = st in ("opening", "releasing")
     if not busy and not res and mj in ("deepseek", "switching"):
         # stale mode.json from a crashed/interrupted transition: heal it, but never while our own open/release runs
+        with COND:
+            HEALING = True
+            COND.notify_all()
         log("reconcile: mode.json=%s without a resident instance -> restoring Qwen4" % mj)
         try:
             run([DSV_MODE, "off"], timeout=SWAP_TIMEOUT)
         except Exception as e:  # noqa: BLE001
             log("reconcile off raised: %r" % (e,))
+        finally:
+            with COND:
+                HEALING = False
+                COND.notify_all()
     want_hosted = bool(res or STATE in ("opening", "open") or mj in ("deepseek", "switching"))
     if aux_pinned_hosted() != want_hosted:
         pin_aux(want_hosted)

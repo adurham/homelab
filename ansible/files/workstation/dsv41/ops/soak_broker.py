@@ -123,8 +123,19 @@ def run_cycle(i: int, fault: str, out: str) -> bool:
         timer.start()
     elif fault == "kill-runner":
         def _kr() -> None:
-            time.sleep(60)
-            ssh_kill(S1, "exo.worker.runner")
+            # the runner only exists once the load starts (~2 min into the open, after the 90 s quiesce drain)
+            end = time.time() + 420
+            while time.time() < end:
+                time.sleep(5)
+                try:
+                    r = subprocess.run([S1, "pgrep -f exo.worker.runner | head -1"], capture_output=True, text=True,
+                                       timeout=20)
+                except Exception:  # noqa: BLE001
+                    continue
+                if r.returncode == 0 and r.stdout.strip():
+                    time.sleep(20)
+                    ssh_kill(S1, "exo.worker.runner")
+                    return
         timer = threading.Thread(target=_kr, daemon=True)
         timer.start()
     code, txt, raw = chat()
