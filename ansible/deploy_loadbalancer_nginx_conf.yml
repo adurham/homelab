@@ -15,7 +15,7 @@
     acme_dedyn_token_proxmox: "{{ vault_desec_token_proxmox }}"
     noip_username: "{{ vault_noip_username }}"
     noip_password: "{{ vault_noip_password }}"
-    noip_hostname: "chiamd-e.no-ip.biz"
+    noip_hostname: "amd-e.no-ip.biz"
   tasks:
     - name: Render the site config (validated with nginx before it replaces the live file)
       ansible.builtin.template:

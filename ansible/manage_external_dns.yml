@@ -6,7 +6,7 @@
   vars:
     # desec_token provided via Vault (vault_desec_token_proxmox)
     desec_domain: "amd-e.com"
-    target_cname: "chiamd-e.no-ip.biz." # Trailing dot for CNAME
+    target_cname: "amd-e.no-ip.biz." # Trailing dot for CNAME
     subdomains:
       - "auth.chi.lab"
       - "whoami.chi.lab"
