@@ -1,0 +1,11 @@
+[Unit]
+Description=dsv-mode keep: daily at 04:30 and 3 minutes after boot (the transient dsv-mode watchers do not survive a reboot of the workstation)
+
+[Timer]
+OnBootSec=3min
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+Unit=dsv-mode-keep.service
+
+[Install]
+WantedBy=timers.target

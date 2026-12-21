@@ -1,0 +1,3 @@
+#!/bin/bash
+# ssh to Studio 1 (LAN 192.168.86.77) with the fleet key; works from any shell, unlike a variable holding several options.  Usage: s1 'remote command'
+exec ssh -i "$HOME/.ssh/id_mac_fleet" -o IdentitiesOnly=yes -o HostKeyAlias=macstudio-m4-1 -o BatchMode=yes -o ConnectTimeout=10 192.168.86.77 "$@"

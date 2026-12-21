@@ -1,0 +1,45 @@
+# dsv41 — workstation ops layer for the DeepSeek-V4.1-Flash-1214 default lane (`dsv-mode`)
+
+The scripts on `amd-workstation` that time-share the two Mac Studios between the Qwen4 lanes and the
+resident DeepSeek-V4.1-Flash-1214 cluster lane (TP=2 over RDMA, uncensor hook ON), and keep it up as
+the default lane (`keep`). Live copies live under `~/.hermes/scripts/dsv41/` and `~/.hermes/bin/`;
+this directory is canonical — edit here, commit, deploy with `install.sh`.
+
+## Layout (mirrors the live paths)
+
+| path | what |
+|---|---|
+| `dsv_mode.sh` | `dsv-mode on\|off\|status\|keep [off]\|rearm\|renew` (symlink `~/.hermes/bin/dsv-mode`) |
+| `dsv_mode_idle.sh` | idle/lane-died watcher (transient unit `dsv-mode-idle`) |
+| `extend_deadman.sh` | lengthen the cap in all three places (mode.json, workstation timer, both Studio cron guards) |
+| `aux_pin.py` | pin `background_review` / `memory_extraction` to hosted DeepSeek while Qwen4 is paused (`--revert` restores byte for byte) |
+| `m0/` | what `dsv_mode.sh` sources and pushes: `r1_env.sh`, `r1_quiesce.sh`, `r1_launch.sh`, `r1_restore.sh`, `r1_rigwatch.sh`, `r1_ping.py`, `r1_replay.py`, `stream_probe.py`, `stream_compare.py`, `piecrust_edit.npz` (uncensor hook), `remote/` (helpers scp'd to both Studios) |
+| `depth/dsv_deadline.py` | seconds left on the cap (`extend_deadman.sh` prints it) |
+| `ops/` | guarded per-task helpers: `mem_snapshot.sh`, `disk_inspect.sh`, `qwen_inventory.sh`, `rm_old_qwen.sh`, `rm_repack.sh`, `tap_archive.sh`, `drafter_to_vault.sh`, `nocache_cat.py` |
+| `bin/s1` | ssh wrapper for Studio 1 (`~/.hermes/bin/s1`; `extend_deadman.sh` runs it) |
+| `systemd/dsv-mode-keep.{service,timer}` | persistent user timer: daily 04:30 + 3 min after boot → `dsv_mode.sh renew` (re-arms missing watchers, keeps the hand-back date 96 h ahead while keep is on) |
+
+## Deploy
+
+    ./install.sh --check    # diffs the live copies against this dir, touches nothing (exit 1 on drift)
+    ./install.sh            # copies to the live paths, daemon-reload, enable --now the keep timer, runs renew
+
+`m0/`, `depth/` and `ops/` are rsynced with `--delete`: the live dirs hold exactly what ships here.
+After deploying a change to a watcher script (`dsv_mode_idle.sh`, `m0/r1_rigwatch.sh`) re-arm the
+watchers — they are long-running bash processes that read their script incrementally:
+
+    systemctl --user stop dsv-mode-idle.service dsv-mode-rig.service && systemctl --user start dsv-mode-keep.service
+
+## What the lane is
+
+One request at a time, ~491K tokens of context, ~35 tok/s decode at 491K, ~324 tok/s prefill of a new
+turn; the endpoint is `http://192.168.86.77:52415/v1/chat/completions`, model
+`LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw`. `keep` ends on `dsv-mode off`, `dsv-mode keep off`,
+a game rig or console/Screen Sharing on Studio 2, a dead lane (3 failed checks → idle watcher hands back
+to Qwen4), or ~4 days without a renewal (the Studio-local cron guards). Operating notes and the full
+setup record: `/mnt/vault/dsv41-1214-4bit/evidence/dsv-mode-default-20261220/` and the
+`mac-studio-llm-serving` skill.
+
+The experiment/probe scripts that lived beside these on the workstation (depth probes, r1 window
+tooling, m0 studies, lab, ple) were snapshotted to `adurham/exo` `bench/dsv41_scripts_20261221/`
+(branch `stream/engine-20261217`) on 2026-12-21.

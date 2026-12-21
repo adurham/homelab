@@ -1,0 +1,11 @@
+[Unit]
+Description=dsv-mode keep: put back any missing watcher and renew the hand-back date while DeepSeek is the default lane
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash %h/.hermes/scripts/dsv41/dsv_mode.sh renew
+StandardOutput=append:%h/.hermes/dsv-mode/keep.out
+StandardError=append:%h/.hermes/dsv-mode/keep.out
+WorkingDirectory=%h
+TimeoutStartSec=1200

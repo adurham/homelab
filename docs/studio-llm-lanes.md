@@ -120,3 +120,23 @@ Grafana does not delete a provisioned rule that merely left the file: removals g
 * Reading the Ansible vault password goes through the 1Password bridge, which rate-limits at 600 secret reads an hour. One Ansible command reads it
   many times; do not poll with Ansible. Query metrics directly: `curl --data-urlencode 'query=...' http://172.16.0.30:8481/select/0/prometheus/api/v1/query`
   works from the workstation.
+
+## DeepSeek-V4.1-Flash-1214 default lane on the same Studios (`dsv-mode`)
+
+Since 2026-12-20 the Studios run the resident DeepSeek-V4.1-Flash-1214 cluster lane (exo TP=2 over RDMA, ~35 tok/s
+decode at 491K, uncensor hook on) as the default: the Qwen4 lanes are paused and the Qwen4 Hermes roles run on
+their hosted fallbacks, while `dsv-mode keep` renews the hand-back date daily (persistent user timer
+`dsv-mode-keep.timer`, 04:30 and 3 min after boot). The workstation-side ops layer is canonical in
+`ansible/files/workstation/dsv41/` (README there); `~/.hermes/scripts/dsv41/` and `~/.hermes/bin/dsv-mode` are its
+deploy target:
+
+    ansible/files/workstation/dsv41/install.sh --check   # diffs against the live copies, touches nothing
+    ansible/files/workstation/dsv41/install.sh           # deploys, daemon-reload, keep timer enable --now, renews
+
+Runbook (`~/.hermes/bin/dsv-mode`): `status`; `on --idle 100000 --max-hours 168` then `keep` (bring it back after a
+hand-back, 5-15 min); `keep off` (stop renewing; the current cap stands); `off` (hands both Studios back to Qwen4
+and proves they generate) followed by `/usr/bin/python3 ~/.hermes/scripts/dsv41/aux_pin.py --revert` if the aux
+tasks should return to Qwen4. Watchers (transient user units, re-armed by the keep timer after a workstation
+reboot): `dsv-mode-idle` (idle or the lane died → Qwen4), `dsv-mode-rig` (game rig, console or Screen Sharing on
+Studio 2 → Qwen4), `dsv-mode-deadman` (cap), plus the Studio-local cron guard. The full setup record, measured
+numbers and operating notes: `/mnt/vault/dsv41-1214-4bit/evidence/dsv-mode-default-20261220/`.
