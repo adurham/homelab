@@ -200,7 +200,10 @@ cmd_on() {
   lm=$(live_mode)
   if [ "$lm" = deepseek ]; then echo "already on"; cmd_status; return 0; fi
   [ "$lm" = both ] && die "the cluster lane is up next to the Qwen4 lanes (a --beside window?): not touching it"
-  [ "$lm" = exo-idle ] && WARM=1
+  # Warm swap (POST /instance/swap onto the idle-warm cluster) is OFF by default: drilled 2026-12-21, the swap
+  # stalled at the end of the weight load (jaccl retransmit crawl after fence ~55-60) in 6 of 8 cold-cache tries,
+  # costing ~13 min before the watchdog kill; the cold r1_launch path was 7/7. Set DSV_WARM_SWAP=1 to try it.
+  [ "$lm" = exo-idle ] && [ "${DSV_WARM_SWAP:-0}" = 1 ] && WARM=1
   note "ON requested: idle ${IDLE_MIN} min, cap ${MAX_HOURS} h, prefill step ${STEP:-default}, branch $BRANCH (live: $lm; path: $([ $WARM = 1 ] && echo warm/swap || echo cold/launch))"
   preflight || die "preflight failed; nothing was paused or changed"
   if [ "$DRY" = 1 ]; then
@@ -254,11 +257,9 @@ cmd_off() {
   note "OFF requested (live before: $lm)"
   disarm_watchers
   case "$lm" in
-    deepseek|both)   # warm unload: DELETE the instance (park-on-delete), then Qwen4 back, exo left idle
+    deepseek|both)   # DELETE the instance first (park-on-delete via the API), then the full restore (stops exo, Qwen4 back)
       warm_unload || rc=1
-      bash "$R1/r1_restore.sh" --keep-exo; rc=$? ;;
-    exo-idle)        # already home with the cluster idle: just make sure Qwen4 answers
-      bash "$R1/r1_restore.sh" --keep-exo; rc=$? ;;
+      bash "$R1/r1_restore.sh"; rc=$? ;;
     *)
       bash "$R1/r1_restore.sh"; rc=$? ;;
   esac
