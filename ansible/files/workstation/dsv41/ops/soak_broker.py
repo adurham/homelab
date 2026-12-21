@@ -92,14 +92,28 @@ def ssh_kill(host: str, pattern: str) -> None:
         pass
 
 
+def wait_broker(timeout: float = 240.0) -> bool:
+    """Wait until the broker answers /status again (e.g. after a restart) and the rig is at home."""
+    end = time.time() + timeout
+    while time.time() < end:
+        st = status()
+        if st.get("state") is not None:
+            if st.get("state") == "home":
+                return True
+        time.sleep(3)
+    return False
+
+
 def run_cycle(i: int, fault: str, out: str) -> bool:
     t0 = time.time()
     rec: dict = {"cycle": i, "ts": time.strftime("%FT%T"), "fault": fault or "none", "ok": False}
+    wait_broker(120)
     st0 = status()
     rec["state0"] = st0.get("state")
     if st0.get("state") != "home":
         # not at home before the cycle: release first
         call("POST", "/window/release", {}, timeout=600)
+        wait_broker(120)
     timer = None
     if fault == "broker-restart":
         def _restart() -> None:
@@ -121,6 +135,7 @@ def run_cycle(i: int, fault: str, out: str) -> bool:
         # a fault cycle is allowed one retry (the broker must recover by itself)
         if fault in ("broker-restart", "kill-runner"):
             time.sleep(5)
+            wait_broker(300)          # broker back (after its own restart/reconcile) and the rig at home
             t1 = time.time()
             code2, txt2, raw2 = chat()
             rec["retry_code"], rec["retry_reply"], rec["retry_s"] = code2, txt2, round(time.time() - t1, 1)

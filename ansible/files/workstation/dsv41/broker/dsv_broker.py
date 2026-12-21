@@ -330,7 +330,9 @@ def reconcile_once(first: bool = False) -> None:
             STATE, STATE_SINCE, WINDOW = "home", time.time(), {}
             COND.notify_all()
             event("window_lost")
-    if not res and mj in ("deepseek", "switching"):
+        busy = st in ("opening", "releasing")
+    if not busy and not res and mj in ("deepseek", "switching"):
+        # stale mode.json from a crashed/interrupted transition: heal it, but never while our own open/release runs
         log("reconcile: mode.json=%s without a resident instance -> restoring Qwen4" % mj)
         try:
             run([DSV_MODE, "off"], timeout=SWAP_TIMEOUT)
@@ -515,11 +517,15 @@ def main() -> None:
     if not TOKEN:
         log("FATAL: no bearer token in %s -- refusing to start (run install.sh to generate it)" % TOKEN_FILE)
         sys.exit(2)
-    try:
-        reconcile_once(first=True)
-    except Exception as e:  # noqa: BLE001
-        log("startup reconcile: %r" % (e,))
-    threading.Thread(target=monitor, daemon=True).start()
+
+    def startup() -> None:
+        try:
+            reconcile_once(first=True)
+        except Exception as e:  # noqa: BLE001
+            log("startup reconcile: %r" % (e,))
+        monitor()
+
+    threading.Thread(target=startup, daemon=True).start()
     srv = ThreadingHTTPServer((BIND, PORT), Handler)
     log("listening on %s:%d (home=Qwen4; DS=%s; auto_open=%s; state=%s)" % (BIND, PORT, DS_URL, AUTO_OPEN, STATE))
     srv.serve_forever()
