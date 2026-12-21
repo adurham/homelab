@@ -260,7 +260,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- DeepSeek proxy ---------------------------------------------------
     def _proxy(self, method: str, body: bytes | None = None) -> None:
-        if not probe(DS_URL):
+        # "DeepSeek up" = a RESIDENT instance. The idle-warm exo API answers 200 on /v1/models with zero instances;
+        # probing /v1/models there made the broker proxy into exo's JIT loader (no admissible placement -> 503).
+        if not deepseek_resident():
             if method == "POST" and AUTO_OPEN and not LOCK.locked():
                 res = open_window(DEFAULT_IDLE_MIN, DEFAULT_MAX_HOURS, "auto-open", "auto")
                 if not res.get("ok"):
