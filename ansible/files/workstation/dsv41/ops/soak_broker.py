@@ -128,13 +128,15 @@ def run_cycle(i: int, fault: str, out: str) -> bool:
             while time.time() < end:
                 time.sleep(5)
                 try:
-                    r = subprocess.run([S1, "pgrep -f exo.worker.runner | head -1"], capture_output=True, text=True,
-                                       timeout=20)
+                    # the runner is a multiprocessing (spawn) child of `python -m exo -v`: its cmdline has
+                    # multiprocessing.spawn / spawn_main, NOT the module name (pgrep exo.worker.runner never matched)
+                    r = subprocess.run([S1, "pgrep -f multiprocessing.spawn | head -1"], capture_output=True,
+                                       text=True, timeout=20)
                 except Exception:  # noqa: BLE001
                     continue
                 if r.returncode == 0 and r.stdout.strip():
                     time.sleep(20)
-                    ssh_kill(S1, "exo.worker.runner")
+                    ssh_kill(S1, "multiprocessing.spawn")
                     return
         timer = threading.Thread(target=_kr, daemon=True)
         timer.start()
