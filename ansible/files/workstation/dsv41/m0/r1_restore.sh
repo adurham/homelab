@@ -10,7 +10,8 @@
 #   4. hold file removed, Qwen4 started; re-issued every minute until it answers
 set -u
 source "$(dirname "$0")/r1_env.sh"
-WAIT=1; [ "${1:-}" = "--no-wait" ] && WAIT=0
+WAIT=1; KEEP_EXO=0
+for a in "$@"; do case "$a" in --no-wait) WAIT=0;; --keep-exo) KEEP_EXO=1;; esac; done
 
 exec 9> /tmp/r1_restore.lock
 if ! flock -w 1500 9; then log "RESTORE: could not take the lock within 25 min"; exit 3; fi
@@ -19,6 +20,9 @@ log "RESTORE start (wait=$WAIT)"
 stop_helpers() { on "$1" 'for p in "[s]tart_cluster.sh" "[m]aturin develop" "[u]v sync" "[n]pm run build" "[b]urner.py" "[b]allast.py" "[m]emwatch.sh"; do pkill -TERM -f "$p" 2>/dev/null; done; rm -f ~/exo-r1-traces/ENABLE ~/exo-r1-traces/HOOK; sleep 1; true'; }
 for n in 1 2; do stop_helpers "$n" || log "WARN: could not stop helpers on Studio $n"; done
 
+if [ "$KEEP_EXO" = 1 ]; then
+  log "KEEP_EXO: leaving the cluster lane process running (idle: no instance; the next window uses POST /instance/swap)"
+else
 for n in 1 2; do
   if exo_running "$n"; then
     log "Studio $n: cluster lane is running; graceful shutdown (helper shipped over stdin, no pattern text in argv)"
@@ -35,6 +39,7 @@ for n in 1 2; do
     log "Studio $n: cluster lane not running (nothing to stop)"
   fi
 done
+fi
 
 for n in 1 2; do
   log "Studio $n: $(on "$n" 'sudo -n /usr/sbin/sysctl iogpu.disable_wired_collector=0 >/dev/null 2>&1; echo "iogpu.disable_wired_collector=$(sysctl -n iogpu.disable_wired_collector) wired_limit_mb=$(sysctl -n iogpu.wired_limit_mb)"')"

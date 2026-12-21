@@ -43,11 +43,16 @@ state_num() { jq -r ".$1 // empty" "$STATE/mode.json" 2>/dev/null; }          # 
 state_keep() { jq -r '.keep // false' "$STATE/mode.json" 2>/dev/null || echo false; }
 KEEP_AHEAD_H=${KEEP_AHEAD_H:-96}
 
-live_mode() {   # deepseek | qwen | both | down
-  local e q1 q2
+live_mode() {   # deepseek | qwen | both | exo-idle | down
+  local e q1 q2 inst
   e=$(s1 'lsof -nP -iTCP:52415 -sTCP:LISTEN >/dev/null 2>&1 && echo up || echo down' 2>/dev/null | tail -1)
   q1=$(q4_up 1); q2=$(q4_up 2)
-  if [ "$e" = up ]; then if [ "$q1" = 200 ] || [ "$q2" = 200 ]; then echo both; else echo deepseek; fi
+  if [ "$e" = up ]; then
+    inst=$(curl -s -m 5 "http://$S1_IP:52415/state" 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("instances",{})))' 2>/dev/null)
+    if [ "${inst:-0}" -ge 1 ] 2>/dev/null; then
+      if [ "$q1" = 200 ] || [ "$q2" = 200 ]; then echo both; else echo deepseek; fi
+    elif [ "$q1" = 200 ] && [ "$q2" = 200 ]; then echo exo-idle
+    else echo down; fi
   elif [ "$q1" = 200 ] && [ "$q2" = 200 ]; then echo qwen
   else echo down; fi
 }
@@ -131,6 +136,7 @@ cmd_status() {
   q1=$(q4_up 1); q2=$(q4_up 2)
   echo "now: $lm   (state file: $(state_field mode) since ${since:-?})"
   echo "Qwen4 lanes answering: Studio 1 = ${q1:-?}, Studio 2 = ${q2:-?}"
+  [ "$lm" = exo-idle ] && echo "exo: API answering on :52415 with NO resident instance (idle; the next window is POST /instance/swap ~2 min)"
   if [ "$lm" = deepseek ] || [ "$lm" = both ]; then
     idle=$(s1 'bash ~/exo-r1-traces/bin/api_idle.sh' 2>/dev/null | tail -1)
     echo "DeepSeek endpoint: $(state_field api)/v1/chat/completions   model: $MODEL"
@@ -140,6 +146,38 @@ cmd_status() {
       echo "hand-back: $(date -d "@$(( $(date -d "$since" +%s) + mx * 3600 ))" '+%a %F %T') (cap ${mx} h); keep: $(state_keep)$([ "$(state_keep)" = true ] && echo " -- renewed to stay ${KEEP_AHEAD_H} h ahead by dsv-mode-keep.timer ($(systemctl --user is-active dsv-mode-keep.timer 2>/dev/null))")"
     fi
   fi
+}
+
+# ---- M2 warm path (2026-12-21): the exo cluster API stays alive (idle, no instance) between DeepSeek windows; a window
+# opens with POST /instance/swap (place DeepSeek on the already-running cluster: ~2 min weight load, no cluster launch),
+# closes with DELETE /instance (park) + r1_restore.sh --keep-exo (Qwen4 back, exo left idle). -------------------------------------
+warm_place() {   # place the DeepSeek instance on the running idle cluster via POST /instance/swap
+  local api="http://$S1_IP:52415" payload out code
+  payload=$(jq -nc --arg m "$MODEL" '{to_model_id:$m, sharding:"Tensor", instance_meta:"MlxJaccl", min_nodes:2, settings:{maxKvTokens:1048576, maxPrefixSessions:4, kvCacheBits:0, maxPrefixBytes:12884901888, defaultRepetitionPenalty:1.0}, wait_unload_s:180, wait_reclaim_s:60, wait_ready_s:600}')
+  out="$STATE/swap_out.json"
+  code=$(curl -s -m 900 -X POST "$api/instance/swap" -H 'Content-Type: application/json' -d "$payload" -o "$out" -w '%{http_code}' 2>/dev/null)
+  note "warm place: HTTP ${code:-?} $(jq -c '{ok, seconds, placed: (.placed // {} | {instance_id, seconds}), unload: (.unload // {} | {seconds, reclaim_seconds})}' "$out" 2>/dev/null | head -c 400)"
+  [ "${code:-0}" = 200 ] && [ "$(jq -r '.ok // false' "$out" 2>/dev/null)" = true ]
+}
+
+warm_unload() {   # DELETE every resident instance via the API, wait until instances=0 and min ram_available >= 60 GiB
+  local api="http://$S1_IP:52415" st iid n ram
+  st=$(curl -s -m 10 "$api/state" 2>/dev/null) || return 1
+  for iid in $(echo "$st" | jq -r '.instances | keys[]' 2>/dev/null); do
+    note "unload instance $iid (DELETE /instance/$iid -> park-on-delete)"
+    curl -s -m 30 -X DELETE "$api/instance/$iid" -o /dev/null -w '%{http_code}' 2>/dev/null | while read -r c; do note "  DELETE HTTP $c"; done
+  done
+  local tries=0
+  while [ "$tries" -lt 120 ]; do
+    tries=$((tries + 1))
+    st=$(curl -s -m 5 "$api/state" 2>/dev/null)
+    n=$(echo "$st" | jq -r '[.instances | keys[]] | length' 2>/dev/null); n=${n:-1}
+    ram=$(echo "$st" | jq -r '[.nodeMemory[].ramAvailable.inBytes] | min // 0' 2>/dev/null | awk '{printf "%d", $1/1073741824}')
+    if [ "$n" = 0 ] && [ "${ram:-0}" -ge 60 ]; then note "unloaded: instances=0, min ram_available ${ram} GiB"; return 0; fi
+    sleep 1
+  done
+  note "WARNING: unload wait timed out (instances=${n:-?} ram=${ram:-?} GiB)"
+  return 1
 }
 
 cmd_on() {
@@ -156,11 +194,12 @@ cmd_on() {
   done
   case "$IDLE_MIN$MAX_HOURS" in *[!0-9]*|'') die "--idle and --max-hours take whole numbers";; esac
   take_lock
-  local lm rc m1 m2 maxage
+  local lm rc m1 m2 maxage WARM=0
   lm=$(live_mode)
   if [ "$lm" = deepseek ]; then echo "already on"; cmd_status; return 0; fi
   [ "$lm" = both ] && die "the cluster lane is up next to the Qwen4 lanes (a --beside window?): not touching it"
-  note "ON requested: idle ${IDLE_MIN} min, cap ${MAX_HOURS} h, prefill step ${STEP:-default}, branch $BRANCH (live: $lm)"
+  [ "$lm" = exo-idle ] && WARM=1
+  note "ON requested: idle ${IDLE_MIN} min, cap ${MAX_HOURS} h, prefill step ${STEP:-default}, branch $BRANCH (live: $lm; path: $([ $WARM = 1 ] && echo warm/swap || echo cold/launch))"
   preflight || die "preflight failed; nothing was paused or changed"
   if [ "$DRY" = 1 ]; then
     echo "dry run: preflight is clean. It would pause both Qwen4 lanes (drain up to 8 min), start the resident lane on $BRANCH, enable the hook, arm idle ${IDLE_MIN} min / cap ${MAX_HOURS} h."
@@ -175,11 +214,16 @@ cmd_on() {
   if [ "${m1:-0}" -lt "$NEEDED_GIB" ] || [ "${m2:-0}" -lt "$NEEDED_GIB" ]; then
     note "not enough memory came back: restoring"; bash "$R1/r1_restore.sh"; write_state qwen; die "memory did not come back after stopping Qwen4"
   fi
-  local envs=()
-  [ -n "$STEP" ] && envs+=("EXO_PREFILL_STEP_SIZE=$STEP")
-  bash "$R1/r1_launch.sh" BDSV "${envs[@]+"${envs[@]}"}"; rc=$?
-  if [ "$rc" != 0 ] && [ "$rc" != 8 ]; then note "the lane did not come up (rc=$rc): restoring"; bash "$R1/r1_restore.sh"; write_state qwen; die "launch failed"; fi
+  if [ "$WARM" = 1 ]; then
+    if ! warm_place; then note "the warm placement failed: restoring"; bash "$R1/r1_restore.sh" --keep-exo; write_state qwen; die "swap placement failed"; fi
+  else
+    local envs=()
+    [ -n "$STEP" ] && envs+=("EXO_PREFILL_STEP_SIZE=$STEP")
+    bash "$R1/r1_launch.sh" BDSV "${envs[@]+"${envs[@]}"}"; rc=$?
+    if [ "$rc" != 0 ] && [ "$rc" != 8 ]; then note "the lane did not come up (rc=$rc): restoring"; bash "$R1/r1_restore.sh"; write_state qwen; die "launch failed"; fi
+  fi
   API_URL=$(cat "$R1_VAULT/api_url" 2>/dev/null)
+  [ -n "$API_URL" ] || API_URL="http://$S1_IP:52415"
   if ! enable_hook; then note "the uncensor hook is not proven on both ranks: restoring"; bash "$R1/r1_restore.sh"; write_state qwen; die "hook not proven"; fi
   s1 'touch ~/exo-r1-traces/DSV_READY'
   arm_watchers
@@ -193,9 +237,19 @@ cmd_on() {
 
 cmd_off() {
   take_lock
-  note "OFF requested (live before: $(live_mode))"
+  local lm rc=0
+  lm=$(live_mode)
+  note "OFF requested (live before: $lm)"
   disarm_watchers
-  bash "$R1/r1_restore.sh"; local rc=$?
+  case "$lm" in
+    deepseek|both)   # warm unload: DELETE the instance (park-on-delete), then Qwen4 back, exo left idle
+      warm_unload || rc=1
+      bash "$R1/r1_restore.sh" --keep-exo; rc=$? ;;
+    exo-idle)        # already home with the cluster idle: just make sure Qwen4 answers
+      bash "$R1/r1_restore.sh" --keep-exo; rc=$? ;;
+    *)
+      bash "$R1/r1_restore.sh"; rc=$? ;;
+  esac
   s1 'rm -f ~/exo-r1-traces/DSV_READY ~/exo-r1-traces/HOOK' >/dev/null 2>&1
   write_state qwen
   note "OFF done (restore rc=$rc)"

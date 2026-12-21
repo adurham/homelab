@@ -71,10 +71,17 @@ if pgrep -f "mlx_vlm.server.*$PORT" >/dev/null 2>&1; then
   exit 0
 fi
 
-# the multi-node lane owns the GPU iff it is LISTENING on its ports (a pid file goes stale and pids get reused)
+# The multi-node lane owns the GPU iff it has a RESIDENT INSTANCE (its /state lists one) or listens on its
+# non-API ports. Its API process may stay warm between DeepSeek windows with ZERO instances (M2 2026-12-21:
+# the next window is a ~2 min POST /instance/swap, not a cluster restart); that holds no GPU memory.
 if /usr/sbin/lsof -nP -iTCP:{{ studio_llm_other_lane_ports | join(' -iTCP:') }} -sTCP:LISTEN >/dev/null 2>&1; then
-  echo "$(date '+%F %T') multi-node lane active - not starting local model" >>"$LOG"
-  exit 0
+  _resident=$(/usr/bin/curl -s -m 4 http://127.0.0.1:52415/state 2>/dev/null | /usr/bin/python3 -c 'import json,sys
+try: print(len(json.load(sys.stdin).get("instances",{})))
+except Exception: print("unknown")' 2>/dev/null)
+  if [ "${_resident:-unknown}" != "0" ]; then
+    echo "$(date '+%F %T') multi-node lane active - not starting local model" >>"$LOG"
+    exit 0
+  fi
 fi
 
 if [ "$(/usr/sbin/sysctl -n iogpu.wired_limit_mb)" != "{{ studio_llm_wired_limit_mb }}" ]; then

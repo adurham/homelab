@@ -72,6 +72,23 @@ def probe(url: str, timeout: float = 4.0) -> bool:
         return False
 
 
+def exo_state() -> dict | None:
+    """GET the exo cluster /state (None when the API is not answering)."""
+    try:
+        with urllib.request.urlopen(DS_URL.rstrip("/") + "/state", timeout=4) as r:  # noqa: S310
+            if r.status != 200:
+                return None
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
+def deepseek_resident() -> bool:
+    """True iff the exo cluster has a resident instance (the API alone may be idle-warm)."""
+    st = exo_state()
+    return bool(st and st.get("instances"))
+
+
 def mode_json() -> dict:
     try:
         with open(MODE_JSON) as f:
@@ -86,7 +103,7 @@ def snapshot() -> dict:
         "home": "qwen",
         "state": mj.get("mode", "unknown"),
         "since": mj.get("since"),
-        "deepseek": {"url": DS_URL, "up": probe(DS_URL)},
+        "deepseek": {"url": DS_URL, "up": deepseek_resident(), "exo_api": exo_state() is not None},
         "qwen": {"studio1_up": probe(QWEN1_URL)},
         "window": WINDOW or None,
         "auto_open": AUTO_OPEN,
@@ -131,7 +148,7 @@ def pin_aux(hosted: bool) -> None:
 
 def open_window(idle_min: int, max_hours: int, reason: str, how: str) -> dict:
     with LOCK:
-        if probe(DS_URL):
+        if deepseek_resident():
             return {"ok": True, "state": "deepseek", "already": True}
         pin_aux(True)                      # before Qwen4 is paused: a paused lane silently fails aux work
         t0 = time.time()
@@ -141,7 +158,7 @@ def open_window(idle_min: int, max_hours: int, reason: str, how: str) -> dict:
         except subprocess.TimeoutExpired:
             rc, r = 124, None
         took = round(time.time() - t0, 1)
-        up = probe(DS_URL)
+        up = deepseek_resident()
         if rc == 0 and up:
             WINDOW.clear()
             WINDOW.update({"opened_at": time.strftime("%F %T"), "idle_min": idle_min, "max_hours": max_hours,
@@ -162,7 +179,7 @@ def open_window(idle_min: int, max_hours: int, reason: str, how: str) -> dict:
 
 def release_window() -> dict:
     with LOCK:
-        if not probe(DS_URL) and mode_json().get("mode") != "deepseek":
+        if not deepseek_resident() and mode_json().get("mode") != "deepseek":
             pin_aux(False)
             return {"ok": True, "state": "qwen", "already": True}
         t0 = time.time()
@@ -172,7 +189,7 @@ def release_window() -> dict:
         except subprocess.TimeoutExpired:
             rc = 124
         took = round(time.time() - t0, 1)
-        if probe(QWEN1_URL) and not probe(DS_URL):
+        if probe(QWEN1_URL) and not deepseek_resident():
             WINDOW.clear()
             pin_aux(False)
             log("window released (%.0fs): Qwen4 home" % took)
@@ -186,7 +203,7 @@ def reconciler() -> None:
         time.sleep(15)
         try:
             st = snapshot()
-            want_hosted = bool(st["deepseek"]["up"] or st["state"] == "deepseek")
+            want_hosted = bool(st["deepseek"]["up"] or st["state"] in ("deepseek", "switching"))
             if aux_pinned_hosted() != want_hosted:
                 pin_aux(want_hosted)
         except Exception as e:  # noqa: BLE001
