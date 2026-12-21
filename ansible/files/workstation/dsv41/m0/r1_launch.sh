@@ -33,7 +33,9 @@ launch_once() {   # $1 = channel (ts|tb) ; returns 0 ok, 8 ok-without-instrument
         # park the full conversation state to ~/.exo/dsv41_park on each Studio (idle checkpoint 20 s after a turn,
         # and a forced checkpoint on the graceful SIGTERM of `dsv-mode off`) so the reload restores it from SSD and
         # prefills only new rows instead of a ~22 min cold prefill at 480K. A later VAR=VAL in EXTRA overrides.
-        "EXO_DSV41_CKPT=1" "EXO_DSV41_CKPT_IDLE_S=20" "EXO_DSV41_SHUTDOWN_PARK=1")
+        # EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS=60: the worker waits this long for the runner's Shutdown task when an
+        # instance is deleted (DELETE /instance -> park-on-delete, M1 2026-12-21), so the park gets a real budget.
+        "EXO_DSV41_CKPT=1" "EXO_DSV41_CKPT_IDLE_S=20" "EXO_DSV41_SHUTDOWN_PARK=1" "EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS=60")
   if [ "$ch" = tb ]; then hold=1; envs+=("EXO_JACCL_COORD_IP_PREFIX=192.168.201." "EXO_JACCL_COORD_FROM_IFACES=1" "EXO_LAUNCH_HOLD_SESSION=1")
   else envs+=("EXO_JACCL_COORD_IP_PREFIX=100."); fi
   envs+=("${EXTRA[@]}")
