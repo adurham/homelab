@@ -226,7 +226,8 @@ cmd_on() {
       # hang watchdog kills the runner): do not give up -- unload and take the cold r1_launch path instead.
       note "the warm placement failed: unloading the instance and falling back to a cold launch"
       warm_unload || true
-      bash "$R1/r1_restore.sh"
+      # do NOT run r1_restore here: it brings Qwen4 back and r1_launch refuses to start next to it (rc=3).
+      # r1_launch stops any existing launcher/exo itself; Qwen4 is still down from the quiesce above.
     fi
   fi
   if [ "$LAUNCHED" = 0 ]; then
