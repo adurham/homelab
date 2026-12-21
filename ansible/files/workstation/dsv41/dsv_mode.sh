@@ -155,9 +155,9 @@ cmd_status() {
 # closes with DELETE /instance (park) + r1_restore.sh --keep-exo (Qwen4 back, exo left idle). -------------------------------------
 warm_place() {   # place the DeepSeek instance on the running idle cluster via POST /instance/swap
   local api="http://$S1_IP:52415" payload out code
-  payload=$(jq -nc --arg m "$MODEL" '{to_model_id:$m, sharding:"Tensor", instance_meta:"MlxJaccl", min_nodes:2, settings:{maxKvTokens:1048576, maxPrefixSessions:4, kvCacheBits:0, maxPrefixBytes:12884901888, defaultRepetitionPenalty:1.0}, wait_unload_s:180, wait_reclaim_s:60, wait_ready_s:600}')
+  payload=$(jq -nc --arg m "$MODEL" '{to_model_id:$m, sharding:"Tensor", instance_meta:"MlxJaccl", min_nodes:2, settings:{maxKvTokens:1048576, maxPrefixSessions:4, kvCacheBits:0, maxPrefixBytes:12884901888, defaultRepetitionPenalty:1.0}, wait_unload_s:180, wait_reclaim_s:60, wait_ready_s:1800}')
   out="$STATE/swap_out.json"
-  code=$(curl -s -m 900 -X POST "$api/instance/swap" -H 'Content-Type: application/json' -d "$payload" -o "$out" -w '%{http_code}' 2>/dev/null)
+  code=$(curl -s -m 1900 -X POST "$api/instance/swap" -H 'Content-Type: application/json' -d "$payload" -o "$out" -w '%{http_code}' 2>/dev/null)
   note "warm place: HTTP ${code:-?} $(jq -c '{ok, seconds, placed: (.placed // {} | {instance_id, seconds}), unload: (.unload // {} | {seconds, reclaim_seconds})}' "$out" 2>/dev/null | head -c 400)"
   [ "${code:-0}" = 200 ] && [ "$(jq -r '.ok // false' "$out" 2>/dev/null)" = true ]
 }
@@ -217,7 +217,7 @@ cmd_on() {
     note "not enough memory came back: restoring"; bash "$R1/r1_restore.sh"; write_state qwen; die "memory did not come back after stopping Qwen4"
   fi
   if [ "$WARM" = 1 ]; then
-    if ! warm_place; then note "the warm placement failed: restoring"; bash "$R1/r1_restore.sh" --keep-exo; write_state qwen; die "swap placement failed"; fi
+    if ! warm_place; then note "the warm placement failed: unloading any instance, restoring"; warm_unload || true; bash "$R1/r1_restore.sh" --keep-exo; write_state qwen; die "swap placement failed"; fi
   else
     local envs=()
     [ -n "$STEP" ] && envs+=("EXO_PREFILL_STEP_SIZE=$STEP")
