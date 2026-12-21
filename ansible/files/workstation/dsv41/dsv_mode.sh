@@ -216,11 +216,20 @@ cmd_on() {
   if [ "${m1:-0}" -lt "$NEEDED_GIB" ] || [ "${m2:-0}" -lt "$NEEDED_GIB" ]; then
     note "not enough memory came back: restoring"; bash "$R1/r1_restore.sh"; write_state qwen; die "memory did not come back after stopping Qwen4"
   fi
+  local envs=() LAUNCHED=0
+  [ -n "$STEP" ] && envs+=("EXO_PREFILL_STEP_SIZE=$STEP")
   if [ "$WARM" = 1 ]; then
-    if ! warm_place; then note "the warm placement failed: unloading any instance, restoring"; warm_unload || true; bash "$R1/r1_restore.sh" --keep-exo; write_state qwen; die "swap placement failed"; fi
-  else
-    local envs=()
-    [ -n "$STEP" ] && envs+=("EXO_PREFILL_STEP_SIZE=$STEP")
+    if warm_place; then
+      LAUNCHED=1
+    else
+      # A warm swap sometimes stalls at the end of the weight load (jaccl retransmit crawl after fence ~60, then the
+      # hang watchdog kills the runner): do not give up -- unload and take the cold r1_launch path instead.
+      note "the warm placement failed: unloading the instance and falling back to a cold launch"
+      warm_unload || true
+      bash "$R1/r1_restore.sh"
+    fi
+  fi
+  if [ "$LAUNCHED" = 0 ]; then
     bash "$R1/r1_launch.sh" BDSV "${envs[@]+"${envs[@]}"}"; rc=$?
     if [ "$rc" != 0 ] && [ "$rc" != 8 ]; then note "the lane did not come up (rc=$rc): restoring"; bash "$R1/r1_restore.sh"; write_state qwen; die "launch failed"; fi
   fi
