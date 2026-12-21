@@ -17,7 +17,15 @@ exec 9> /tmp/r1_restore.lock
 if ! flock -w 1500 9; then log "RESTORE: could not take the lock within 25 min"; exit 3; fi
 log "RESTORE start (wait=$WAIT)"
 
-stop_helpers() { on "$1" 'for p in "[s]tart_cluster.sh" "[m]aturin develop" "[u]v sync" "[n]pm run build" "[b]urner.py" "[b]allast.py" "[m]emwatch.sh"; do pkill -TERM -f "$p" 2>/dev/null; done; rm -f ~/exo-r1-traces/ENABLE ~/exo-r1-traces/HOOK; sleep 1; true'; }
+# --keep-exo MUST leave start_cluster.sh alive: with EXO_LAUNCH_HOLD_SESSION=1 it holds the ssh sessions that the
+# cluster's Thunderbolt (192.168.201.x) channel needs -- killing it left exo alive but unable to jaccl-connect.
+stop_helpers() {
+  if [ "$KEEP_EXO" = 1 ]; then
+    on "$1" 'for p in "[m]aturin develop" "[u]v sync" "[n]pm run build" "[b]urner.py" "[b]allast.py" "[m]emwatch.sh"; do pkill -TERM -f "$p" 2>/dev/null; done; rm -f ~/exo-r1-traces/ENABLE ~/exo-r1-traces/HOOK; sleep 1; true'
+  else
+    on "$1" 'for p in "[s]tart_cluster.sh" "[m]aturin develop" "[u]v sync" "[n]pm run build" "[b]urner.py" "[b]allast.py" "[m]emwatch.sh"; do pkill -TERM -f "$p" 2>/dev/null; done; rm -f ~/exo-r1-traces/ENABLE ~/exo-r1-traces/HOOK; sleep 1; true'
+  fi
+}
 for n in 1 2; do stop_helpers "$n" || log "WARN: could not stop helpers on Studio $n"; done
 
 if [ "$KEEP_EXO" = 1 ]; then
