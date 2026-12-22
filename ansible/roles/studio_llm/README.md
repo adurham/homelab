@@ -48,9 +48,12 @@ and the broker keep working unchanged.
 
 ### Known gaps when on exo
 
-* Monitoring collectors (`ansible/files/workstation/studio-llm-probe.py`, `local_lane_report.py`) still call the
-  fork's `/health` endpoint and grep `Request completed`; they need an exo branch (`/state` + `runner ready`)
-  before the lane switch, or the `studio_llm_down`/report alerts will fire.
+* Monitoring collectors (`ansible/files/workstation/studio-llm-probe.py`, `local_lane_report.py`) and the alert rules
+  are dual-backend: fork `/health` + log lines; exo `/state` + `/v1/models` + `/metrics` + `warming up`/`deferring task`
+  log lines. Exo has no HTTP-404 counter, per-request queue wait / interactive-background split, TTFT histogram or
+  admission-refusal middleware, so `http_404*`, `interactive_*`, `background_requests_6h`, `prefill_big_seconds` are
+  omitted on exo and `admission_refused*` is 0; see `docs/studio-llm-lanes.md` for the full field mapping and the
+  snapshot-based 6 h windows. A live verification pass against a running exo home lane is still required after the flip.
 * `studio_llm_admission_max_inflight` (503 at_capacity admission cap) is fork-only; exo enforces
   `EXO_MAX_CONCURRENT_REQUESTS` with the priority queue instead of refusing labelled work at the cap.
 * exo's wire vocabulary for `reasoning_effort` is none/minimal/low/medium/high/xhigh; "off" is not valid.

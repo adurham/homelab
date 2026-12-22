@@ -1,0 +1,676 @@
+"""Offline tests for the dual-backend (fork + exo) Studio lane monitoring scripts.
+
+Loads ansible/files/workstation/studio-llm-probe.py and local_lane_report.py and drives them with mocked HTTP
+responses (/health for fork, /state + /v1/models + /metrics for exo), mocked ssh output and synthetic logs.
+"""
+import importlib.util
+import json
+import pathlib
+import sqlite3
+import time
+import types
+
+import pytest
+
+BASE = pathlib.Path(__file__).resolve().parents[1]
+PROBE_SCRIPT = BASE / "studio-llm-probe.py"
+REPORT_SCRIPT = BASE / "local_lane_report.py"
+MODEL_ID = "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL"
+
+EXO_METRICS = """# HELP exo_generation_requests_total Text-generation requests that reached a finish state.
+# TYPE exo_generation_requests_total counter
+exo_generation_requests_total{instance_id="i1",model_id="%(m)s",finish_reason="stop"} 7.0
+exo_generation_requests_total{instance_id="i1",model_id="%(m)s",finish_reason="tool_calls"} 3.0
+# TYPE exo_chunk_events_total counter
+exo_chunk_events_total{kind="TokenChunk"} 500.0
+exo_chunk_events_total{kind="ToolCallChunk"} 2.0
+exo_chunk_events_total{kind="ErrorChunk"} 2.0
+# TYPE exo_tool_call_parse_failures_total counter
+exo_tool_call_parse_failures_total{instance_id="i1",model_id="%(m)s",failure_kind="malformed"} 1.0
+# TYPE exo_prefix_cache_hits_total counter
+exo_prefix_cache_hits_total{instance_id="i1",model_id="%(m)s",hit_kind="none"} 2.0
+exo_prefix_cache_hits_total{instance_id="i1",model_id="%(m)s",hit_kind="partial"} 3.0
+exo_prefix_cache_hits_total{instance_id="i1",model_id="%(m)s",hit_kind="exact"} 5.0
+# TYPE exo_generation_tps histogram
+exo_generation_tps_bucket{instance_id="i1",model_id="%(m)s",le="5.0"} 0.0
+exo_generation_tps_bucket{instance_id="i1",model_id="%(m)s",le="10.0"} 1.0
+exo_generation_tps_bucket{instance_id="i1",model_id="%(m)s",le="20.0"} 2.0
+exo_generation_tps_bucket{instance_id="i1",model_id="%(m)s",le="40.0"} 6.0
+exo_generation_tps_bucket{instance_id="i1",model_id="%(m)s",le="60.0"} 8.0
+exo_generation_tps_bucket{instance_id="i1",model_id="%(m)s",le="80.0"} 9.0
+exo_generation_tps_bucket{instance_id="i1",model_id="%(m)s",le="120.0"} 10.0
+exo_generation_tps_bucket{instance_id="i1",model_id="%(m)s",le="200.0"} 10.0
+exo_generation_tps_bucket{instance_id="i1",model_id="%(m)s",le="+Inf"} 10.0
+exo_generation_tps_count{instance_id="i1",model_id="%(m)s"} 10.0
+exo_generation_tps_sum{instance_id="i1",model_id="%(m)s"} 300.0
+# TYPE exo_prompt_tps histogram
+exo_prompt_tps_bucket{instance_id="i1",model_id="%(m)s",le="200.0"} 1.0
+exo_prompt_tps_bucket{instance_id="i1",model_id="%(m)s",le="400.0"} 2.0
+exo_prompt_tps_bucket{instance_id="i1",model_id="%(m)s",le="800.0"} 5.0
+exo_prompt_tps_bucket{instance_id="i1",model_id="%(m)s",le="+Inf"} 5.0
+exo_prompt_tps_count{instance_id="i1",model_id="%(m)s"} 5.0
+exo_prompt_tps_sum{instance_id="i1",model_id="%(m)s"} 2600.0
+exo_runners{status="RunnerReady"} 1.0
+exo_instances{model_id="%(m)s"} 1.0
+""" % {"m": MODEL_ID}
+
+
+def exo_state(runner="RunnerReady", model_id=MODEL_ID, instances=True, tasks=None):
+    insts = {}
+    if instances:
+        insts["i1"] = {
+            "MlxRingInstance": {
+                "shardAssignments": {
+                    "modelId": model_id,
+                    "runnerToShard": {"r1": {}},
+                    "nodeToRunner": {"n1": "r1"},
+                }
+            }
+        }
+    state = {"instances": insts, "runners": {"r1": {runner: {}}}}
+    if tasks is not None:
+        state["tasks"] = tasks
+    return state
+
+
+def exo_lane(state=None, metrics=EXO_METRICS, models=(MODEL_ID,), ready=True, requests_total=10):
+    """A fake read_lane() result for probe tests."""
+    return {
+        "backend": "exo",
+        "http_ok": 1,
+        "up": 1 if ready else 0,
+        "model_listed": 1 if MODEL_ID in models else 0,
+        "exo_instances": 1,
+        "exo_runners_ready": 1 if ready else 0,
+        "exo_runners_total": 1,
+        "exo_runners_failed": 0,
+        "exo_in_flight": 2,
+        "exo_requests_total": requests_total,
+        "exo_error_chunks_total": 2,
+        "exo_tool_call_parse_failures_total": 1,
+    }
+
+
+def load_probe():
+    spec = importlib.util.spec_from_file_location("studio_llm_probe", PROBE_SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_report():
+    spec = importlib.util.spec_from_file_location("local_lane_report", REPORT_SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class FakeHTTP:
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+
+    def __call__(self, ip, port, path, timeout=10):
+        self.calls.append((ip, port, path))
+        route = self.routes.get(path, (404, "not found"))
+        if callable(route):
+            return route(ip, port, path)
+        return route
+
+
+# ---------------------------------------------------------------- probe: HTTP detection
+
+
+def test_probe_detects_exo_and_readiness(monkeypatch):
+    mod = load_probe()
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    fake = FakeHTTP(
+        {
+            "/health": (404, '{"detail":"Not Found"}'),
+            "/state": (200, json.dumps(exo_state(tasks={
+                "t1": {"TextGeneration": {"taskId": "t1", "taskStatus": "Running"}},
+                "t2": {"TextGeneration": {"taskStatus": "Pending"}},
+                "t3": {"LoadModel": {"taskStatus": "Running"}},
+                "t4": {"TextGeneration": {"taskStatus": "Complete"}},
+            })).encode()),
+            "/v1/models": (200, json.dumps({"data": [{"id": MODEL_ID}, {"id": "other"}]}).encode()),
+            "/metrics": (200, EXO_METRICS.encode()),
+        }
+    )
+    monkeypatch.setattr(mod, "http_get", fake)
+    lane = mod.read_lane("100.91.246.26")
+    assert lane["backend"] == "exo"
+    assert lane["http_ok"] == 1 and lane["up"] == 1
+    assert lane["model_listed"] == 1
+    assert lane["exo_instances"] == 1
+    assert lane["exo_runners_ready"] == 1 and lane["exo_runners_total"] == 1 and lane["exo_runners_failed"] == 0
+    assert lane["exo_in_flight"] == 2
+    assert lane["exo_requests_total"] == 10.0
+    assert lane["exo_error_chunks_total"] == 2.0
+    assert lane["exo_tool_call_parse_failures_total"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "runner,models,instances,expect_up,expect_listed",
+    [
+        ("RunnerRunning", (MODEL_ID,), True, 1, 1),
+        ("RunnerLoading", (MODEL_ID,), True, 0, 1),
+        ("RunnerFailed", (MODEL_ID,), True, 0, 1),
+        ("RunnerReady", ("some/other-model",), True, 0, 0),
+        ("RunnerReady", (MODEL_ID,), False, 0, 1),
+    ],
+)
+def test_probe_exo_up_requires_ready_runner_and_listed_model(monkeypatch, runner, models, instances, expect_up, expect_listed):
+    mod = load_probe()
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    fake = FakeHTTP(
+        {
+            "/health": (404, "{}"),
+            "/state": (200, json.dumps(exo_state(runner=runner, instances=instances)).encode()),
+            "/v1/models": (200, json.dumps({"data": [{"id": m} for m in models]}).encode()),
+            "/metrics": (200, EXO_METRICS.encode()),
+        }
+    )
+    monkeypatch.setattr(mod, "http_get", fake)
+    lane = mod.read_lane("100.91.246.26")
+    assert lane["backend"] == "exo"
+    assert lane["up"] == expect_up
+    assert lane["model_listed"] == expect_listed
+
+
+def test_probe_detects_fork(monkeypatch):
+    mod = load_probe()
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mod, "http_get", FakeHTTP({"/health": (200, b'{"model_ready": true, "loaded_model": "x"}')}))
+    lane = mod.read_lane("100.91.246.26")
+    assert lane == {"backend": "fork", "http_ok": 1, "up": 1}
+    monkeypatch.setattr(mod, "http_get", FakeHTTP({"/health": (200, b'{"model_ready": false}')}))
+    lane = mod.read_lane("100.91.246.26")
+    assert lane == {"backend": "fork", "http_ok": 1, "up": 0}
+
+
+def test_probe_down_lane_is_unknown_not_error(monkeypatch):
+    mod = load_probe()
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    fake = FakeHTTP({})
+    fake.routes = {"/health": (0, b""), "/state": (0, b"")}
+    monkeypatch.setattr(mod, "http_get", fake)
+    lane = mod.read_lane("100.91.246.26")
+    assert lane == {"backend": None, "http_ok": 0, "up": 0}
+    # /state is not queried after /health fails twice on a dead port
+    assert [c[2] for c in fake.calls] == ["/health", "/health"]
+
+
+def test_probe_read_lane_tries_state_after_fork_404(monkeypatch):
+    mod = load_probe()
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    fake = FakeHTTP(
+        {
+            "/health": (404, "no"),
+            "/state": (200, json.dumps(exo_state()).encode()),
+            "/v1/models": (200, json.dumps({"data": [{"id": MODEL_ID}]}).encode()),
+            "/metrics": (200, b"exo_generation_requests_total 1\n"),
+        }
+    )
+    monkeypatch.setattr(mod, "http_get", fake)
+    lane = mod.read_lane("100.91.246.26")
+    assert lane["backend"] == "exo"
+    assert [c[2] for c in fake.calls] == ["/health", "/state", "/v1/models", "/metrics"]
+
+
+# ---------------------------------------------------------------- probe: metrics + cache + quiesce
+
+
+def exo_remote_state(**over):
+    state = {
+        "hold_age": -1,
+        "tick_age": 10,
+        "hold_local": 0,
+        "lock": 0,
+        "fork_procs": 0,
+        "exo_procs": 1,
+        "procs": 1,
+        "fork_cap": 0,
+        "exo_cap": 6,
+        "proc_start": "Mon_Dec_21_22:00:00_2026",
+        "refused_seen": 0,
+        "refused_total": -1,
+        "in_flight": 0,
+        "last_completed_age": -1,
+    }
+    state.update(over)
+    return state
+
+
+def test_probe_rows_exo_and_last_completed_cache(monkeypatch):
+    mod = load_probe()
+    remote = exo_remote_state()
+    monkeypatch.setattr(mod, "read_state", lambda host: remote)
+    lane = exo_lane(requests_total=10)
+    monkeypatch.setattr(mod, "read_lane", lambda ip: lane)
+    clock = iter([1000.0, 1030.0, 1060.0])
+    monkeypatch.setattr(mod.time, "time", lambda: next(clock))
+
+    name, rows, cache = mod.probe(("studio-1", "macstudio-m4-4", "ip", 0), {})
+    r = dict(rows)
+    assert name == "studio-1"
+    assert r["backend"] == 2
+    assert r["up"] == 1 and r["http_ok"] == 1 and r["ssh_ok"] == 1
+    assert r["admission_cap"] == 6
+    assert r["admission_refused_total"] == 0
+    assert r["in_flight"] == 2
+    assert r["model_listed"] == 1
+    assert r["exo_instances"] == 1
+    assert r["exo_runners_ready"] == 1 and r["exo_runners_total"] == 1 and r["exo_runners_failed"] == 0
+    assert r["exo_requests_total"] == 10
+    assert r["exo_error_chunks_total"] == 2 and r["exo_tool_call_parse_failures_total"] == 1
+    assert r["last_completed_age_seconds"] == 0
+    assert cache["exo_requests_total"] == 10 and cache["exo_last_completed_at"] == 1000
+
+    # no new completion 30 s later -> age grows
+    _, rows, cache = mod.probe(("studio-1", "macstudio-m4-4", "ip", 0), {"studio-1": cache})
+    assert dict(rows)["last_completed_age_seconds"] == 30
+
+    # completion counter advanced -> age resets
+    lane["exo_requests_total"] = 11
+    _, rows, cache = mod.probe(("studio-1", "macstudio-m4-4", "ip", 0), {"studio-1": cache})
+    assert dict(rows)["last_completed_age_seconds"] == 0
+    assert cache["exo_requests_total"] == 11
+
+    text = mod.render([("studio-1", rows)])
+    assert 'hermes_lane_probe_backend{node="studio-1"} 2' in text
+    assert 'hermes_lane_probe_admission_cap{node="studio-1"} 6' in text
+    assert 'hermes_lane_probe_exo_requests_total{node="studio-1"} 11' in text
+    assert "hermes_lane_probe_last_completed_age_seconds" in text
+
+
+def test_probe_fork_cache_and_refusals(monkeypatch):
+    mod = load_probe()
+    lane = {"backend": "fork", "http_ok": 1, "up": 1}
+    monkeypatch.setattr(mod, "read_lane", lambda ip: lane)
+    clock = iter([500.0, 500.0])
+    monkeypatch.setattr(mod.time, "time", lambda: next(clock))
+    remote = exo_remote_state(
+        fork_procs=1, exo_procs=0, procs=1, fork_cap=3, exo_cap=0,
+        refused_seen=1, refused_total=7, in_flight=2, last_completed_age=45,
+    )
+    monkeypatch.setattr(mod, "read_state", lambda host: remote)
+    _, rows, cache = mod.probe(("studio-1", "h", "ip", 0), {})
+    r = dict(rows)
+    assert r["backend"] == 1
+    assert r["admission_cap"] == 3 and r["admission_refused_total"] == 7 and r["in_flight"] == 2
+    assert r["last_completed_age_seconds"] == 45
+    assert cache == {"proc_start": remote["proc_start"], "refused_total": 7}
+
+    # log rotated: no refused line seen, same server process -> carry the count forward
+    remote2 = exo_remote_state(
+        fork_procs=1, exo_procs=0, procs=1, fork_cap=3, exo_cap=0,
+        refused_seen=0, refused_total=-1, in_flight=0, last_completed_age=-1,
+    )
+    monkeypatch.setattr(mod, "read_state", lambda host: remote2)
+    _, rows, cache = mod.probe(("studio-1", "h", "ip", 0), {"studio-1": cache})
+    assert dict(rows)["admission_refused_total"] == 7
+    assert "last_completed_age_seconds" not in dict(rows)
+
+
+def test_probe_quiesced_lane(monkeypatch):
+    mod = load_probe()
+    monkeypatch.setattr(mod, "read_lane", lambda ip: {"backend": None, "http_ok": 0, "up": 0})
+    remote = exo_remote_state(
+        hold_local=1, hold_age=-1, procs=0, exo_procs=0, exo_cap=0, proc_start="none",
+        refused_seen=0, refused_total=-1, in_flight=0, last_completed_age=-1,
+    )
+    monkeypatch.setattr(mod, "read_state", lambda host: remote)
+    monkeypatch.setattr(mod.time, "time", lambda: 2000.0)
+    _, rows, cache = mod.probe(("studio-1", "h", "ip", 0), {})
+    r = dict(rows)
+    assert r["http_ok"] == 0 and r["up"] == 0 and r["backend"] == 0
+    assert r["hold_local"] == 1 and r["lane_held"] == 1
+    assert r["timestamp_seconds"] == 2000 and r["server_procs"] == 0
+    text = mod.render([("studio-1", rows)])
+    assert 'hermes_lane_probe_lane_held{node="studio-1"} 1' in text
+    assert 'hermes_lane_probe_up{node="studio-1"} 0' in text
+
+
+def test_probe_read_state_parses_new_remote_fields(monkeypatch):
+    mod = load_probe()
+    out = types.SimpleNamespace(
+        returncode=0,
+        stdout="\n".join(
+            [
+                "hold_age=-1",
+                "tick_age=4",
+                "hold_local=0",
+                "lock=0",
+                "fork_procs=0",
+                "exo_procs=1",
+                "procs=1",
+                "fork_cap=0",
+                "exo_cap=6",
+                "proc_start=Mon_Dec_21_22:00:00_2026",
+                "refused_seen=0",
+                "refused_total=-1",
+                "in_flight=0",
+                "last_completed_age=-1",
+            ]
+        ),
+    )
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: out)
+    state = mod.read_state("macstudio-m4-1")
+    assert state["exo_cap"] == 6 and state["fork_procs"] == 0 and state["procs"] == 1
+    assert state["proc_start"] == "Mon_Dec_21_22:00:00_2026"
+
+
+# ---------------------------------------------------------------- report: exo collect + windows
+
+
+def epoch(text):
+    return time.mktime(time.strptime(text, "%Y-%m-%d %H:%M:%S"))
+
+
+def fmt(ts_epoch):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts_epoch))
+
+
+def exo_log(now):
+    lines = [
+        f"{fmt(now - 8 * 3600)} studio-exo-llm: launched exo pid 4242 (api :52600 zenoh :52614 discovery :52613 namespace QWEN4_HOME_S1)",
+        f"[ {fmt(now - 8 * 3600)}.100 | INFO     | exo.main:main_inner:367 ] pid = 4242",
+        f"\x1b[36m[ {fmt(now - 5 * 3600)}.000 | INFO     | exo.worker.engines.mlx.generator.generate:warmup_inference:2190 ] "
+        f"warming up inference for instance: {MODEL_ID}\x1b[0m",
+        f"[ {fmt(now - 2 * 3600)}.000 | INFO     | exo.worker.runner.runner:handle_generation_tasks:1117 ] "
+        "deferring task abc -- at concurrency limit (6/6 active)",
+        f"[ {fmt(now - 1 * 3600)}.000 | ERROR    | exo.api.main:chat_completions:900 ] boom",
+        "Traceback (most recent call last):",
+        f"{fmt(now - 3 * 3600)} studio-exo-llm: ERROR: something failed",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def exo_metrics(requests_total=10.0, errors=2.0, tool_parse=1.0, cache=(2.0, 3.0, 5.0), gen_count=10.0):
+    return (
+        f'exo_generation_requests_total{{instance_id="i1",model_id="{MODEL_ID}",finish_reason="stop"}} {requests_total}\n'
+        f'exo_chunk_events_total{{kind="ErrorChunk"}} {errors}\n'
+        f'exo_tool_call_parse_failures_total{{instance_id="i1",model_id="{MODEL_ID}",failure_kind="malformed"}} {tool_parse}\n'
+        f'exo_prefix_cache_hits_total{{instance_id="i1",model_id="{MODEL_ID}",hit_kind="none"}} {cache[0]}\n'
+        f'exo_prefix_cache_hits_total{{instance_id="i1",model_id="{MODEL_ID}",hit_kind="partial"}} {cache[1]}\n'
+        f'exo_prefix_cache_hits_total{{instance_id="i1",model_id="{MODEL_ID}",hit_kind="exact"}} {cache[2]}\n'
+        f'exo_generation_tps_bucket{{instance_id="i1",model_id="{MODEL_ID}",le="10.0"}} 1.0\n'
+        f'exo_generation_tps_bucket{{instance_id="i1",model_id="{MODEL_ID}",le="20.0"}} 2.0\n'
+        f'exo_generation_tps_bucket{{instance_id="i1",model_id="{MODEL_ID}",le="40.0"}} 6.0\n'
+        f'exo_generation_tps_bucket{{instance_id="i1",model_id="{MODEL_ID}",le="60.0"}} 8.0\n'
+        f'exo_generation_tps_bucket{{instance_id="i1",model_id="{MODEL_ID}",le="+Inf"}} {gen_count}\n'
+        f'exo_generation_tps_count{{instance_id="i1",model_id="{MODEL_ID}"}} {gen_count}\n'
+        f'exo_generation_tps_sum{{instance_id="i1",model_id="{MODEL_ID}"}} 300.0\n'
+        f'exo_prompt_tps_bucket{{instance_id="i1",model_id="{MODEL_ID}",le="200.0"}} 1.0\n'
+        f'exo_prompt_tps_bucket{{instance_id="i1",model_id="{MODEL_ID}",le="400.0"}} 2.0\n'
+        f'exo_prompt_tps_bucket{{instance_id="i1",model_id="{MODEL_ID}",le="800.0"}} 5.0\n'
+        f'exo_prompt_tps_bucket{{instance_id="i1",model_id="{MODEL_ID}",le="+Inf"}} 5.0\n'
+        f'exo_prompt_tps_count{{instance_id="i1",model_id="{MODEL_ID}"}} 5.0\n'
+        f'exo_prompt_tps_sum{{instance_id="i1",model_id="{MODEL_ID}"}} 2600.0\n'
+    )
+
+
+def report_ssh(log_text, stamp=None):
+    stamp = stamp if stamp is not None else {"backend": "exo", "model_id": MODEL_ID, "exo_git": "abc1234", "started": "2026-12-21 22:00:00"}
+
+    def fake_ssh(host, cmd, timeout=60):
+        if "studio-llm.log" in cmd:
+            return log_text
+        if "stamp.json" in cmd:
+            return json.dumps(stamp)
+        if "sysctl" in cmd:
+            return "120000 512.5 85 1234"
+        return ""
+
+    return fake_ssh
+
+
+def report_http_exo(state=None, metrics=None):
+    state = state if state is not None else exo_state()
+    metrics = metrics if metrics is not None else exo_metrics()
+    return FakeHTTP(
+        {
+            "/health": (404, "{}"),
+            "/state": (200, json.dumps(state)),
+            "/v1/models": (200, json.dumps({"data": [{"id": MODEL_ID}]})),
+            "/metrics": (200, metrics),
+        }
+    )
+
+
+def test_report_collect_exo_from_state_and_metrics(monkeypatch):
+    mod = load_report()
+    now = epoch("2026-12-21 23:00:00")
+    monkeypatch.setattr(mod, "ssh", report_ssh(exo_log(now)))
+    monkeypatch.setattr(mod, "http_get", report_http_exo())
+    d, snap = mod.collect("macstudio-m4-1", "100.91.246.26", 24, now, [])
+    assert d["backend"] == "exo"
+    assert d["health"]["model_ready"] is True
+    assert d["health"]["loaded_model"] == MODEL_ID
+    assert d["loads"] == 1 and d["loadsr"] == 1
+    assert d["n500"] == 2  # cumulative: the exo process started 8 h ago, inside the 24 h report window
+    assert d["n500r"] is None  # no snapshot brackets the 6 h window and the process is older than 6 h: not fabricated
+    assert d["n404"] is None and d["n404r"] is None
+    assert d["n503"] == 0
+    assert d["req"] == 10
+    exo = d["exo"]
+    assert exo["available"] is True
+    assert exo["requests"] == 10 and exo["requests_6h"] is None
+    assert exo["error_chunks"] == 2 and exo["error_chunks_6h"] is None
+    assert exo["tool_parse"] == 1 and exo["tool_parse_6h"] is None
+    assert exo["cache_total"] == 10
+    assert exo["cache_hit_ratio"] == pytest.approx(0.8)
+    assert exo["cache_total_6h"] is None and exo["cache_hit_ratio_6h"] is None
+    assert exo["decode_n"] == 10
+    assert exo["decode_p50"] == pytest.approx(35.0)
+    assert exo["prefill_n"] == 5.0
+    assert exo["prefill_p50"] is not None and 200 < exo["prefill_p50"] < 800
+    assert exo["deferrals"] == 1 and exo["deferrals_6h"] == 1
+    assert d["errs"]["traceback"] == 1
+    assert d["errs"]["launcher_error"] == 1
+    assert snap is not None and snap["ts"] == now
+    assert snap["proc_started_ts"] == now - 8 * 3600
+
+
+def test_report_exo_window_deltas_from_snapshot(monkeypatch):
+    mod = load_report()
+    now = epoch("2026-12-21 23:00:00")
+    monkeypatch.setattr(mod, "ssh", report_ssh(exo_log(now)))
+    prev_metrics = exo_metrics(requests_total=4.0, errors=1.0, tool_parse=0.0, cache=(2.0, 1.0, 1.0), gen_count=4.0)
+    prev = mod.exo_make_snapshot(mod.parse_prom_text(prev_metrics), now - 6 * 3600, now - 8 * 3600)
+    monkeypatch.setattr(mod, "http_get", report_http_exo())
+    d, snap = mod.collect("macstudio-m4-1", "100.91.246.26", 24, now, [prev])
+    exo = d["exo"]
+    # 24 h window was not bracketed by a snapshot; the process started 8 h ago, so cumulative counters are within it
+    assert exo["requests"] == 10.0
+    # 6 h window uses the snapshot at ~now-6h
+    assert exo["requests_6h"] == 6.0
+    assert exo["error_chunks_6h"] == 1.0
+    assert exo["tool_parse_6h"] == 1.0
+    assert exo["cache_total_6h"] == 6.0
+    assert exo["cache_hit_ratio_6h"] == pytest.approx(6.0 / 6.0)  # delta cache: none=0 partial=2 exact=4 -> 6/6
+    # decode/prefill bars use the 24 h report window: no 24 h snapshot, process started 8 h ago -> cumulative
+    assert exo["decode_n"] == 10
+    assert snap["ts"] == now
+
+
+def test_report_exo_window_omitted_when_unknown(monkeypatch):
+    mod = load_report()
+    now = epoch("2026-12-21 23:00:00")
+    # no snapshot and no process-start marker (log rotated) -> windows cannot be computed honestly
+    log = "\n".join(
+        line
+        for line in exo_log(now).splitlines()
+        if "launched exo pid" not in line and "pid = 4242" not in line
+    )
+    monkeypatch.setattr(mod, "ssh", report_ssh(log))
+    monkeypatch.setattr(mod, "http_get", report_http_exo())
+    d, snap = mod.collect("macstudio-m4-1", "100.91.246.26", 24, now, [])
+    assert d["backend"] == "exo"
+    assert snap["proc_started_ts"] is None
+    assert d["exo"]["requests"] is None and d["exo"]["requests_6h"] is None
+    assert d["req"] is None
+    assert d["n500"] is None and d["n500r"] is None
+
+
+# ---------------------------------------------------------------- report: fork path unchanged + main output
+
+
+FORK_METRICS_UNUSED = ""
+
+
+def fork_log(now):
+    lines = [
+        f"{fmt(now - 5 * 3600)},000 - INFO - Loading model: /models/x",
+        f"{fmt(now - 4 * 3600)},000 - INFO - Prefill started: request=a class=interactive queue_wait=0.5s",
+        f"{fmt(now - 4 * 3600)},100 - INFO - Prefill completed: request=a prompt_tokens=8000 cached_tokens=50 elapsed=2.0s",
+        f"{fmt(now - 4 * 3600)},200 - INFO - Decode completed: request=a generated_tokens=200 elapsed=4.0s rate=50.0 tok/s",
+        f"{fmt(now - 4 * 3600)},300 - INFO - Request completed: endpoint=/chat/completions in_flight=0",
+        f"{fmt(now - 3 * 3600)},000 - INFO - Prefill started: request=b class=background queue_wait=1.5s",
+        f"{fmt(now - 3 * 3600)},100 - INFO - Prefill completed: request=b prompt_tokens=12000 cached_tokens=11000 elapsed=1.0s",
+        f"{fmt(now - 3 * 3600)},200 - INFO - Decode completed: request=b generated_tokens=300 elapsed=5.0s rate=60.0 tok/s",
+        f"{fmt(now - 3 * 3600)},300 - INFO - Request completed: endpoint=/chat/completions in_flight=0",
+        f"{fmt(now - 2 * 3600)},000 - INFO - Request started: endpoint=/chat/completions stream=True in_flight=1",
+        f'INFO:     10.0.0.5:1234 - "POST /v1/chat/completions HTTP/1.1" 404 Not Found',
+        f'INFO:     10.0.0.5:1234 - "POST /v1/chat/completions HTTP/1.1" 500 Internal Server Error',
+        f"{fmt(now - 1 * 3600)},000 - INFO - Admission refused: refused_total=3",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def report_http_fork():
+    return FakeHTTP({"/health": (200, json.dumps({"model_ready": True, "loaded_model": "/models/x--q4"}))})
+
+
+def make_state_db(path):
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE session_model_usage (task TEXT, billing_provider TEXT, billing_base_url TEXT, api_call_count INTEGER, last_seen REAL)"
+    )
+    now = time.time()
+    con.executemany(
+        "INSERT INTO session_model_usage VALUES (?,?,?,?,?)",
+        [
+            ("background_review", "studio-mlx", "http://100.91.246.26:52600/v1", 9, now),
+            ("background_review", "nous", "https://cloud", 1, now),
+            ("memory_extraction", "studio-mlx-2", "http://100.66.38.13:52600/v1", 4, now),
+        ],
+    )
+    con.commit()
+    con.close()
+
+
+def test_report_collect_fork_unchanged(monkeypatch):
+    mod = load_report()
+    now = epoch("2026-12-21 23:00:00")
+    monkeypatch.setattr(mod, "ssh", report_ssh(fork_log(now), stamp={"fork_version": "0.8.3+adurham.9", "started": "2026-12-21 18:00:00"}))
+    monkeypatch.setattr(mod, "http_get", report_http_fork())
+    d, snap = mod.collect("macstudio-m4-1", "100.91.246.26", 24, now, [])
+    assert d["backend"] == "fork" and snap is None
+    assert d["health"]["model_ready"] is True
+    assert d["req"] == 2
+    assert d["n404"] == 1 and d["n500"] == 1 and d["n503"] == 1
+    assert d["loads"] == 1 and d["loadsr"] == 1
+    assert d["iwait_6h"] == [0.5] and d["bwait_6h"] == [1.5]
+    assert d["decode_long"] == [50.0, 60.0]
+    assert len(d["prefill_cold"]) == 1 and d["prefill_cold"][0] == 4000.0
+    assert "exo" not in d or d.get("exo") is None
+
+
+def test_report_main_exo_outputs(monkeypatch, tmp_path):
+    mod = load_report()
+    now = float(int(time.time()))
+    monkeypatch.setattr(mod, "NODES", [("studio-1", "macstudio-m4-1", "100.91.246.26")])
+    monkeypatch.setattr(mod, "ssh", report_ssh(exo_log(now)))
+    monkeypatch.setattr(mod, "http_get", report_http_exo())
+    db = tmp_path / "state.db"
+    make_state_db(str(db))
+    prom = tmp_path / "lane.prom"
+    summary = tmp_path / "summary.txt"
+    cache = tmp_path / "snapshots.json"
+    # pre-seed the 6 h snapshot so the *_6h metrics are real deltas: current total 10 vs 4 six hours ago
+    prev_metrics = exo_metrics(requests_total=4.0, errors=1.0, tool_parse=0.0, cache=(2.0, 1.0, 1.0), gen_count=4.0)
+    prev = mod.exo_make_snapshot(mod.parse_prom_text(prev_metrics), now - 6 * 3600, now - 8 * 3600)
+    cache.write_text(json.dumps({"studio-1": [prev]}))
+    rc = mod.main(
+        [
+            "--hours", "24",
+            "--host", "macstudio-m4-1",
+            "--prom", str(prom),
+            "--summary", str(summary),
+            "--state-db", str(db),
+            "--cache", str(cache),
+        ]
+    )
+    assert rc == 0
+    text = prom.read_text()
+    assert 'hermes_local_lane_backend{node="studio-1"} 2' in text
+    assert 'hermes_local_lane_up{node="studio-1"} 1' in text
+    assert 'hermes_local_lane_requests_completed{node="studio-1",window_hours="24"} 10' in text
+    assert 'hermes_local_lane_http_500{node="studio-1"} 2' in text
+    assert 'hermes_local_lane_http_500_6h{node="studio-1"} 1' in text
+    assert "hermes_local_lane_http_404{" not in text
+    assert "hermes_local_lane_interactive_wait_seconds_6h" not in text
+    assert "hermes_local_lane_background_requests_6h" not in text
+    assert 'hermes_local_lane_cache_hit_ratio{node="studio-1"} 0.8' in text
+    assert 'hermes_local_lane_cache_continuations_6h{node="studio-1"} 6' in text
+    assert 'hermes_local_lane_cache_hit_ratio_6h{node="studio-1"} 1.0' in text
+    assert 'hermes_local_lane_decode_tok_s{node="studio-1",quantile="0.5"}' in text
+    assert 'hermes_local_lane_prefill_cold_tok_s{node="studio-1",quantile="0.5"}' in text
+    assert 'hermes_local_lane_tool_parse_failures{node="studio-1"} 1' in text
+    assert 'hermes_local_lane_tool_parse_failures_6h{node="studio-1"} 1' in text
+    assert 'hermes_local_lane_queue_deferrals{node="studio-1"} 1' in text
+    assert 'hermes_local_lane_admission_refused{node="studio-1"} 0' in text
+    assert 'hermes_local_lane_bars_failed{node="studio-1"}' in text
+    assert "backend=exo" in summary.read_text()
+    saved = json.loads(cache.read_text())
+    assert "studio-1" in saved and len(saved["studio-1"]) == 2
+    assert saved["studio-1"][-1]["ts"] >= now
+
+
+def test_report_main_fork_outputs(monkeypatch, tmp_path):
+    mod = load_report()
+    now = float(int(time.time()))
+    monkeypatch.setattr(mod, "NODES", [("studio-1", "macstudio-m4-1", "100.91.246.26")])
+    monkeypatch.setattr(mod, "ssh", report_ssh(fork_log(now), stamp={"fork_version": "0.8.3+adurham.9", "started": "2026-12-21 18:00:00"}))
+    monkeypatch.setattr(mod, "http_get", report_http_fork())
+    db = tmp_path / "state.db"
+    make_state_db(str(db))
+    prom = tmp_path / "lane.prom"
+    summary = tmp_path / "summary.txt"
+    cache = tmp_path / "snapshots.json"
+    rc = mod.main(
+        [
+            "--hours", "24",
+            "--host", "macstudio-m4-1",
+            "--prom", str(prom),
+            "--summary", str(summary),
+            "--state-db", str(db),
+            "--cache", str(cache),
+        ]
+    )
+    assert rc == 0
+    text = prom.read_text()
+    assert 'hermes_local_lane_backend{node="studio-1"} 1' in text
+    assert 'hermes_local_lane_up{node="studio-1"} 1' in text
+    assert 'hermes_local_lane_http_404{node="studio-1"} 1' in text
+    assert 'hermes_local_lane_http_500{node="studio-1"} 1' in text
+    assert 'hermes_local_lane_interactive_requests_6h{node="studio-1"} 1' in text
+    assert 'hermes_local_lane_background_requests_6h{node="studio-1"} 1' in text
+    assert 'hermes_local_lane_decode_tok_s{node="studio-1",quantile="0.5"} 60.0' in text
+    assert 'hermes_local_lane_prefill_big_seconds' in text
+    assert "backend=fork" in summary.read_text()
+    assert not cache.exists()
+
+
+def test_report_hist_quantile_and_prom_parser():
+    mod = load_report()
+    metrics = mod.parse_prom_text(EXO_METRICS)
+    hist = mod.prom_hist(metrics, "exo_generation_tps")
+    assert hist["count"] == 10.0
+    assert hist["buckets"][-1][0] == "+Inf"
+    assert mod.hist_quantile(hist, 0.5) == pytest.approx(35.0)
+    assert mod.hist_quantile({"buckets": [], "count": 0.0, "sum": 0.0}, 0.5) is None
+    assert mod.prom_sum(metrics, "exo_tool_call_parse_failures_total") == 1.0
+    assert mod.prom_sum(metrics, "exo_prefix_cache_hits_total", hit_kind="exact") == 5.0

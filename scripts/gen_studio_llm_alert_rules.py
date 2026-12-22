@@ -46,10 +46,12 @@ R = [
         "max by (node) (hermes_local_lane_http_500_6h) > bool 5",
         "0s",
         "warning",
-        "More than 5 HTTP 500s from the {{ $labels.node }} local lane in the last 6 h",
-        "A client is sending something the server rejects (historically reasoning_effort 'medium'/'max', which Qwen4 does not accept) or the "
-        "server is failing (Metal out of memory, APC admission). Check: grep -a 'Unexpected error' ~/Library/Logs/studio-llm.log on the Mac "
-        f"behind {{{{ $labels.node }}}} {MAC}.",
+        "More than 5 server errors from the {{ $labels.node }} local lane in the last 6 h",
+        "Fork: >5 HTTP 500s in the log (a client sending something the server rejects, historically reasoning_effort "
+        "'medium'/'max', or the server failing: Metal out of memory, APC admission). Exo: >5 ErrorChunk events from exo "
+        "/metrics (exo_generation_requests_total / exo_chunk_events_total{kind=ErrorChunk}); exo writes no HTTP access "
+        f"log. Check ~/Library/Logs/studio-llm.log on the Mac behind {{{{ $labels.node }}}} {MAC}"
+        ". Exo also writes its own debug log at ~/.exo/exo_log/exo.log.",
         "OK",
     ),
     (
@@ -59,9 +61,10 @@ R = [
         "0s",
         "warning",
         "HTTP 404 model_not_found from the pinned {{ $labels.node }} local lane",
-        "The server is pinned to one model (MLX_VLM_PIN_MODEL). A client is still configured with a different model name, so its calls fail "
-        "and fall back to cloud. Find it with: grep -a ' 404 ' ~/Library/Logs/studio-llm.log on the Mac behind {{ $labels.node }} "
-        f"{MAC} (client IP) and fix its model name.",
+        "Fork (MLX_VLM_PIN_MODEL) only: a client is still configured with a different model name, so its calls fail "
+        "and fall back to cloud. Find it with: grep -a ' 404 ' ~/Library/Logs/studio-llm.log on the Mac behind "
+        f"{{{{ $labels.node }}}} {MAC} (client IP) and fix its model name. Exo does not log HTTP access lines and has no "
+        "404 counter, so this rule has no data on the exo backend; verify clients against GET /v1/models.",
         "OK",
     ),
     (
@@ -71,8 +74,9 @@ R = [
         "0s",
         "warning",
         "More than two model loads in the last 6 h",
-        "Each load is ~20-70 s of downtime. A planned deploy adds one. Several mean crashes, a watchdog restart loop, or clients "
-        "requesting other models on an unpinned server. (Studio 1 only: every rig cycle on Studio 2 is a reload by design.)",
+        "Each load is ~20-70 s of downtime. A planned deploy adds one. Several mean crashes, a watchdog restart loop, or "
+        "clients requesting other models on an unpinned server. Fork counts 'Loading model' log lines; exo counts "
+        "'warming up inference for instance' log lines. (Studio 1 only: every rig cycle on Studio 2 is a reload by design.)",
         "OK",
         "studio-1",
     ),
@@ -84,9 +88,12 @@ R = [
         "6h",
         "warning",
         "Under 60% of tool-loop turns are served from the prefix cache",
-        "Each miss re-reads 15-60K tokens (13-50 s). Causes seen: snapshot slots evicted by tiny requests (APC_EXACT_MIN_TOKENS), too few "
-        "slots (APC_CHECKPOINT_ENTRIES), more than ~3 concurrent conversations on one node (measured on Studio 2: 4 children gave a 23% hit "
-        "rate, 2 gave 95%), or a prompt prefix that changes between turns. Check the volatile tier in agent/system_prompt.py. (Studio 1 only.)",
+        "Fork: each miss re-reads 15-60K tokens (13-50 s); causes seen: snapshot slots evicted by tiny requests "
+        "(APC_EXACT_MIN_TOKENS), too few slots (APC_CHECKPOINT_ENTRIES), more than ~3 concurrent conversations on one node "
+        "(measured on Studio 2: 4 children gave a 23% hit rate, 2 gave 95%), or a prompt prefix that changes between "
+        "turns. Check the volatile tier in agent/system_prompt.py. Exo: the ratio is (partial+exact)/all completed "
+        "requests from exo_prefix_cache_hits_total{hit_kind}, and the denominator is all classified requests (exo has no "
+        "continuation detector) - treat the threshold as provisional until live exo data exists. (Studio 1 only.)",
         "OK",
         "studio-1",
     ),
@@ -98,10 +105,12 @@ R = [
         "1h",
         "warning",
         "Streaming (user) requests are waiting more than 20 s for a slot (p90, last 6 h)",
-        "Every slot is held by something else. The server runs user sessions (stream=True) ahead of background jobs (stream=False) and keeps one "
-        "slot free for them (MLX_VLM_INTERACTIVE_RESERVE=1), so a long wait means several user sessions at once, or the lane is running a build "
-        "without the priority patch. Check class= and queue_wait= on the 'Prefill started' lines in ~/Library/Logs/studio-llm.log on "
-        "macstudio-m4-1. (Studio 1 only.)",
+        "Fork only: every slot is held by something else. The server runs user sessions (stream=True) ahead of background "
+        "jobs (stream=False) and keeps one slot free for them (MLX_VLM_INTERACTIVE_RESERVE=1), so a long wait means "
+        "several user sessions at once, or the lane is running a build without the priority patch. Check class= and "
+        "queue_wait= on the 'Prefill started' lines in ~/Library/Logs/studio-llm.log on macstudio-m4-1. Exo does not "
+        "expose per-request queue wait or class counts (no interactive_wait_seconds/interactive_requests series), so "
+        "this rule is silent on exo; use queue_deferrals in the lane report as a contention signal. (Studio 1 only.)",
         "OK",
         "studio-1",
     ),
@@ -112,8 +121,10 @@ R = [
         "6h",
         "warning",
         "Median decode on the local lane is under 30 tok/s",
-        "Measured healthy: ~75 tok/s on code with one session, ~33-41 tok/s with three decoding. Under 30 at the median means contention "
-        "(long prefills, more than 3 sessions) or MTP not drafting. Verify with the lane report and the drafter-loaded check. (Studio 1 only.)",
+        "Measured healthy on the fork: ~75 tok/s on code with one session, ~33-41 tok/s with three decoding. Under 30 at "
+        "the median means contention (long prefills, more than 3 sessions) or MTP not drafting. Fork stats come from "
+        "'Decode completed' log lines (>=150 tokens); exo stats are the exo_generation_tps histogram p50 over the report "
+        "window (all completions, coarse buckets) - see the lane report. Verify with the lane report. (Studio 1 only.)",
         "OK",
         "studio-1",
     ),
@@ -186,7 +197,9 @@ def lane_rules():
             f"(1 - max by (node) (max_over_time(hermes_lane_probe_up{sel}[5m]))) unless on(node) "
             f"(max by (node) (max_over_time(hermes_lane_probe_lane_held{sel}[5m])) >= 1)",
             "5m", sev, f"The {pretty} lane (:52600) has had no ready model for 10 minutes and nothing is holding it off",
-            (f"/health has reported no ready model on every probe for 5 minutes, and neither a rig hold nor hold-local-llm is set, so this is "
+            ("The probe has reported no ready model on every poll for 5 minutes (fork: /health model_ready=0; exo: "
+             "/v1/models does not list the pinned model or /state has no resident instance with Ready/Running runners), and "
+             "neither a rig hold nor hold-local-llm is set, so this is "
              f"not a game rig and not a manual stop. Hermes falls back to cloud, so nothing is broken for the user. See ~/Library/Logs/"
              f"studio-llm.log on {host}; the watchdog should have restarted it within 5 minutes."
              + (" A rig that starts takes the lane down on purpose (that is muted here): before restarting anything check `ls ~/.exo/rig-hold` on "
@@ -198,9 +211,12 @@ def lane_rules():
             f"studio_lane_cap_refusal_storm_{n}", f"{pretty} admission-cap refusal storm",
             f"sum_over_time((rate(hermes_lane_probe_admission_refused_total{sel}[2m]) * 60 >= bool 5)[5m:1m]) >= bool 3",
             "0s", "warning", f"{pretty} is refusing >= 5 requests/min for >= 3 of the last 5 minutes",
-            f"AdmissionMiddleware on {host} has refused >= 5 normal/background requests per minute in at least 3 of the last 5 minutes. "
-            "Healthy burst overflow finishes in ~10-15 s (1-2 minutes); sustained refusals mean broken fallback retries or heavy over-capacity "
-            f"fanout. Check: grep -a 'Admission refused:' ~/Library/Logs/studio-llm.log on {host} and ~/.hermes/logs/agent.log.",
+            f"Fork only: AdmissionMiddleware on {host} has refused >= 5 normal/background requests per minute in at least 3 of the last 5 "
+            "minutes. Healthy burst overflow finishes in ~10-15 s (1-2 minutes); sustained refusals mean broken fallback retries or heavy "
+            "over-capacity "
+            "fanout. Check: grep -a 'Admission refused:' ~/Library/Logs/studio-llm.log on " + host + " and ~/.hermes/logs/agent.log. "
+            "Exo has no admission-refusal middleware (it defers work at EXO_MAX_CONCURRENT_REQUESTS and the probe reports "
+            "admission_refused_total=0), so this rule never fires on exo; use hermes_local_lane_queue_deferrals_6h as the contention signal.",
             "OK", node))
         out.append((
             f"studio_lane_at_cap_wedged_{n}", f"{pretty} lane wedged at admission cap",
@@ -209,8 +225,11 @@ def lane_rules():
             f"(max by (node) (hermes_lane_probe_last_completed_age_seconds{sel}) >= bool 600) * "
             f"(max by (node) (hermes_lane_probe_up{sel}) > bool 0)",
             "2m", "warning", f"{pretty} has been at its admission cap with no completed request for 10+ minutes",
-            f"in_flight >= admission_cap on {host} and no Request completed line has appeared in ~/Library/Logs/studio-llm.log for >= 10 minutes "
-            f"while /health still says ready. Check ~/Library/Logs/studio-llm.log on {host}.",
+            f"in_flight >= admission_cap on {host} and no completed request has been seen for >= 10 minutes while the model says ready. "
+            "Fork: in_flight is the latest logged in_flight, admission_cap is MLX_VLM_ADMISSION_MAX_INFLIGHT, last_completed is the age of the "
+            "last 'Request completed' log line. Exo: in_flight is the count of Pending/Running generation tasks in /state, admission_cap is "
+            "EXO_MAX_CONCURRENT_REQUESTS, last_completed is the age of the last exo_generation_requests_total advance observed by the probe "
+            f"(resets when the exo process restarts). Check ~/Library/Logs/studio-llm.log on {host} (and ~/.exo/exo_log/exo.log on exo).",
             "OK", node))
         if not guard:
             continue
@@ -237,7 +256,7 @@ def lane_rules():
             "1m", "critical", f"The {pretty} LLM server has been serving for 4 minutes while a rig hold is set",
             "The guard stops the server within seconds of a rig signal and the launcher refuses to start while rig-hold exists, so a server that "
             f"is ready for 4 straight minutes during a hold means a game rig is sharing the GPU with it. Stop it now: ssh {host} "
-            "'pkill -f \"mlx_vlm.server.*52600\"' (never a rig process), then check the guard.",
+            "'pkill -f \"mlx_vlm.server.*52600\"; pkill -f \"[-]m exo .*--api-port 52600\"' (a lane server only, never a rig process), then check the guard.",
             "OK", node))
     out.append((
         "studio_lane_broken_fallback", "Hermes delegation fallback config has unusable routes",
@@ -258,7 +277,7 @@ def lane_rules():
 
 LANE = lane_rules()
 
-HEADER = """# Local inference lane alerts (Studio 1 and Studio 2, Qwen4 + the adurham/mlx-vlm fork).
+HEADER = """# Local inference lane alerts (Studio 1 and Studio 2, Qwen4 on :52600; fork or exo backend).
 # Generated by scripts/gen_studio_llm_alert_rules.py; edit the generator, not this file.
 # Group studio-llm (5m): the 6-hourly report, ~/.hermes/scripts/local_lane_report.py on amd-workstation -> node_exporter textfile -> VictoriaMetrics.
 # Group studio-llm-lane (1m): per-node liveness, studio-llm-probe.py on amd-workstation (user timer, every minute).

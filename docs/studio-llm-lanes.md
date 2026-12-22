@@ -62,8 +62,26 @@ Everything runs on `amd-workstation` (the only box that reaches the tailnet) and
 
 | collector | cadence | file | metrics |
 |---|---|---|---|
-| `ansible/files/workstation/studio-llm-probe.py` (user timer `studio-llm-probe.timer`) | 1 min | `hermes_lane_probe.prom` | `hermes_lane_probe_*{node}`: `up`, `http_ok`, `ssh_ok`, `rig_hold`, `hold_local`, `lane_held`, `rig_signal_age_seconds`, `guard_tick_age_seconds`, `server_procs`, `lock_present`, `admission_cap`, `admission_refused_total`, `in_flight`, `last_completed_age_seconds`, `timestamp_seconds`, plus Hermes-side `broken_fallback_warnings_15m`, `at_capacity_failures_15m` |
-| `ansible/files/workstation/local_lane_report.py` (Hermes cron `local-lane-report`) | 6 h | `hermes_local_lane.prom` | `hermes_local_lane_*{node}`: latency, cache, 4xx/5xx, `admission_refused*`, reloads, disk, swap, report timestamp; `task_calls` is Hermes-side and has no node |
+| `ansible/files/workstation/studio-llm-probe.py` (user timer `studio-llm-probe.timer`) | 1 min | `hermes_lane_probe.prom` | `hermes_lane_probe_*{node}`: `up`, `http_ok`, `ssh_ok`, `backend` (0 unknown, 1 fork, 2 exo), `rig_hold`, `hold_local`, `lane_held`, `rig_signal_age_seconds`, `guard_tick_age_seconds`, `server_procs`, `lock_present`, `admission_cap`, `admission_refused_total`, `in_flight`, `last_completed_age_seconds`, `timestamp_seconds`; exo-only `model_listed`, `exo_instances`, `exo_runners_ready`, `exo_runners_total`, `exo_runners_failed`, `exo_requests_total`, `exo_error_chunks_total`, `exo_tool_call_parse_failures_total`; Hermes-side `broken_fallback_warnings_15m`, `at_capacity_failures_15m` |
+| `ansible/files/workstation/local_lane_report.py` (Hermes cron `local-lane-report`) | 6 h | `hermes_local_lane.prom` | `hermes_local_lane_*{node}`: latency, cache, 4xx/5xx, `admission_refused*`, reloads, disk, swap, report timestamp, `backend`; exo-only `tool_parse_failures[_6h]`, `queue_deferrals[_6h]`; `task_calls` is Hermes-side and has no node |
+
+Both collectors detect the backend over HTTP on every poll: **fork** uses `GET /health` and the fork's structured log lines
+(`Request completed`, `Prefill started`, `Decode completed`, `Loading model`); **exo** uses `GET /state` + `GET /v1/models`
+(model listed and a resident instance whose runners are `RunnerReady`/`RunnerRunning`) plus exo's own Prometheus
+`GET /metrics` (`exo_generation_requests_total`, `exo_chunk_events_total{kind=ErrorChunk}`,
+`exo_tool_call_parse_failures_total`, `exo_prefix_cache_hits_total{hit_kind}`, `exo_generation_tps`/`exo_prompt_tps`
+histograms). Exo metrics that the fork derived from its log are mapped to the closest real exo counter and documented in
+each metric's HELP: `http_500` = ErrorChunk events (exo writes no HTTP access log), `cache_hit_ratio` =
+(partial+exact)/completed requests, decode/prefill = histogram quantiles (all completions/prompts), reloads = `warming up
+inference for instance:` log lines. Exo has no HTTP-404 counter, no per-request queue wait / interactive vs background
+split, no TTFT histogram and no admission-refusal middleware: `http_404*`, `interactive_wait_seconds_6h`,
+`interactive_requests_6h`, `background_requests_6h`, `prefill_big_seconds` are omitted on exo (bars NO-DATA; those alerts
+are fork-only) and `admission_refused*` is 0. Exo's `/metrics` counters are cumulative since the exo process started; the
+report stores one snapshot per run (`~/.hermes/cache/local_lane_report_exo.json`) and computes the 24 h / 6 h windows as
+real deltas, falling back to cumulative only when the exo process started inside the window and otherwise omitting the
+windowed value. `last_completed_age_seconds` on exo is the age of the last `exo_generation_requests_total` advance
+observed by the probe (seeded at first sight of a process). The probe's exo path reads `EXO_MAX_CONCURRENT_REQUESTS`
+from the launcher env for `admission_cap` and counts Pending/Running generation tasks in `/state` for `in_flight`.
 
 Install (both are repo copies; the live copies must match):
 
@@ -104,7 +122,7 @@ Grafana does not delete a provisioned rule that merely left the file: removals g
 * **`down` (Studio 1)** same log; `ansible-playbook ansible/deploy_studio_llm.yml --limit studio-1 -e studio_llm_do_restart=true`.
 * **`guard_stale`** `ssh macstudio-m4-2 'crontab -l | grep guard; ls -l ~/.exo/rig-guard-tick ~/.exo/rig-guard.lock; tail -5 ~/Library/Logs/studio-llm.log'`.
   A `rig-guard.lock` directory older than 3 min is a dead run's; the next run takes it over. Converge restores the cron.
-* **`up_during_hold`** stop the server now (`pkill -f 'mlx_vlm.server.*52600'`, never a rig process), then find out why the guard did not.
+* **`up_during_hold`** stop the server now (`pkill -f 'mlx_vlm.server.*52600'; pkill -f '[-]m exo .*--api-port 52600'`, never a rig process), then find out why the guard did not.
 
 ## Verified live (2026-12-10, Studio 2, real guard, real server; stand-in "rigs", no real rig touched)
 
@@ -177,9 +195,13 @@ same lock/hold/log conventions so `dsv-mode` quiesce/restore, the broker and the
   `exo_graceful_shutdown.sh`, `r1_local_guard.sh`, broker probe); quiesce stops the home exo lane on `:52600` only,
   r1_launch starts the DeepSeek cluster on `:52415`, restore starts `~/bin/studio-llm.sh` and probes the model id
   from `/state`. The DeepSeek window path is unchanged.
-* Gaps: the workstation monitoring collectors (`studio-llm-probe.py`, `local_lane_report.py`) and the Grafana alert
-  rules still assume the fork's `/health` endpoint and `Request completed` log line; they need an exo branch
-  (`/state` + `runner ready`) before the lane switch or `studio_llm_down`/report alerts will fire. The fork's
-  503 admission cap (`studio_llm_admission_max_inflight`) is not present in exo (it uses `EXO_MAX_CONCURRENT_REQUESTS`
-  + priority queue); exo rejects `reasoning_effort: off` (use `none`; Hermes configs use none/low/high/xhigh and exo
-  clamps `max` to `xhigh`).
+* Monitoring: both collectors (`studio-llm-probe.py`, `local_lane_report.py`) and the alert rules are dual-backend (fork
+  `/health` + log lines; exo `/state` + `/v1/models` + `/metrics` + `warming up`/`deferring task` log lines). Remaining
+  exo gaps are deliberate and documented in the monitoring section above: no HTTP-404 counter, no per-request queue wait
+  or interactive/background split, no TTFT histogram, no admission cap refusals (exo defers at
+  `EXO_MAX_CONCURRENT_REQUESTS`). The fork's 503 admission cap (`studio_llm_admission_max_inflight`) is not present in
+  exo (it uses `EXO_MAX_CONCURRENT_REQUESTS` + priority queue); exo rejects `reasoning_effort: off` (use `none`;
+  Hermes configs use none/low/high/xhigh and exo clamps `max` to `xhigh`). Live verification still needed after the
+  backend flip: run both collectors against an exo lane on `:52600` to confirm `/state` + `/metrics` shapes, the
+  snapshot-based `_6h` windows after two report runs, and that no `studio_llm_down`/report alert fires; `studio_llm_server_errors`
+  maps to ErrorChunk events and `studio_llm_cache_misses` uses the all-requests prefix-cache ratio (threshold provisional).
