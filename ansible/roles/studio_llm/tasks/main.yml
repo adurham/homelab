@@ -39,7 +39,7 @@
 - name: Capture what is running NOW, before this play changes anything (the rollback target)
   ansible.builtin.shell: |
     set -u
-    if [ -f {{ studio_llm_bin_dir }}/studio-llm.sh ]; then cp -p {{ studio_llm_bin_dir }}/studio-llm.sh {{ studio_llm_bin_dir }}/studio-llm.sh.prev; fi
+    if [ -f {{ studio_llm_bin_dir }}/studio-llm.sh ] && ! grep -q 'studio-exo-llm.sh' {{ studio_llm_bin_dir }}/studio-llm.sh; then cp -p {{ studio_llm_bin_dir }}/studio-llm.sh {{ studio_llm_bin_dir }}/studio-llm.sh.prev; fi
     if [ -f {{ studio_llm_bin_dir }}/studio-llm-canary.sh ]; then cp -p {{ studio_llm_bin_dir }}/studio-llm-canary.sh {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev; fi
     readlink {{ studio_llm_dir }}/current 2>/dev/null || true
   register: studio_llm_prev_release

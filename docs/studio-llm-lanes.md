@@ -205,3 +205,19 @@ same lock/hold/log conventions so `dsv-mode` quiesce/restore, the broker and the
   backend flip: run both collectors against an exo lane on `:52600` to confirm `/state` + `/metrics` shapes, the
   snapshot-based `_6h` windows after two report runs, and that no `studio_llm_down`/report alert fires; `studio_llm_server_errors`
   maps to ErrorChunk events and `studio_llm_cache_misses` uses the all-requests prefix-cache ratio (threshold provisional).
+
+## Cutover field notes (2026-12-21, first live flip fork -> exo)
+
+* The exo launcher's `--stop` and `restart-exo.yml` also stop a leftover fork `mlx_vlm.server` on `:52600` (the first
+  cutover found the fork server still holding the port); `main.yml` refreshes `studio-llm.sh.prev` only when the current
+  `studio-llm.sh` is not the exo shim, so repeated converges keep the fork launcher as the rollback target.
+* `verify-exo.yml` compares the health text with the `in` operator; a `.startswith()` method call in an assert `that:`
+  raises "Conditional expressions must be strings" on ansible-core 2.21.
+* A fresh Studio clone of the exo checkout needs `mlx-lm/mlx_lm/_version.py` (generated, untracked):
+  `__version__ = '20261017.dev115+g9a8f28632'`; without it the launcher preflight fails `ModuleNotFoundError`.
+* Re-scp `dsv41/m0/remote/*` to each Studio `~/exo-r1-traces/bin` after updating dsv41 (`dsv_mode.sh` does this on a
+  mode switch). Stale `stop_qwen4.sh` only matches `mlx_vlm.server`, so `r1_quiesce` aborts "Qwen4 server is still there".
+* Live state after the flip (23:05-23:22): both Studios on `qwen4-full` 201a182 (mlx-lm 9a8f286), `~/bin/studio-exo-llm.sh`
+  + `studio-llm.sh` shim, Hermes config wired to `mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL`
+  (`config.yaml.bak-20261221-231938`), probe/report dual-backend live (`backend=2`, `up=1`), quiesce stops both in 4 s,
+  restore brings both back in 23 s (`generates=1`).

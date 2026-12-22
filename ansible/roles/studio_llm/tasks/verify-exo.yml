@@ -14,7 +14,7 @@
     - name: The pinned model is the one loaded and ready
       ansible.builtin.assert:
         that:
-          - studio_llm_health.stdout.startswith('ready: model=' ~ studio_llm_exo_model_id ~ ' ')
+          - "'ready: model=' ~ studio_llm_exo_model_id ~ ' ' in studio_llm_health.stdout"
         fail_msg: "{{ studio_llm_health.stdout }}"
 
     - name: The exo server process carries the desired env, model, ports and namespace

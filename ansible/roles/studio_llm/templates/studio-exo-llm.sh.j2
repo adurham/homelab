@@ -179,6 +179,21 @@ except Exception: print("x")' 2>/dev/null || echo x)
       sleep 1
     done
   fi
+  # Also stop a leftover previous-backend (fork mlx_vlm.server) lane on this port: a cutover
+  # must be able to free the port even when only the fork server is running.
+  local fpid
+  fpid=$(pgrep -f "mlx_vlm.server.*--port $PORT" 2>/dev/null || true)
+  if [ -n "$fpid" ]; then
+    say "stopping previous fork lane on :$PORT (pid $(echo $fpid | tr '\n' ' '))"
+    kill -TERM $fpid 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 30 ]; do
+      i=$((i + 1))
+      pgrep -f "mlx_vlm.server.*--port $PORT" >/dev/null 2>&1 || break
+      sleep 1
+    done
+    pgrep -f "mlx_vlm.server.*--port $PORT" >/dev/null 2>&1 && { kill -KILL $(pgrep -f "mlx_vlm.server.*--port $PORT") 2>/dev/null || true; sleep 2; }
+  fi
   pids=$(pgrep -f "[-]m exo .*--api-port $PORT" 2>/dev/null || true)
   if [ -z "$pids" ]; then
     rm -f "$PIDFILE" 2>/dev/null || true
