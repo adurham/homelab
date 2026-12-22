@@ -53,7 +53,7 @@ NODES = [
     ("studio-2", "macstudio-m4-2", "100.66.38.13"),
 ]
 PORT = 52600
-EXO_MODEL_ID = os.environ.get("LOCAL_LANE_EXO_MODEL_ID", "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL")
+EXO_MODEL_ID = os.environ.get("LOCAL_LANE_EXO_MODEL_ID", "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL")
 EXO_MIN_INSTANCES = int(os.environ.get("LOCAL_LANE_EXO_MIN_INSTANCES", "2"))
 EXO_MIN_NODES = int(os.environ.get("LOCAL_LANE_EXO_MIN_NODES", "2"))
 BACKEND_CODE = {None: 0, "unknown": 0, "fork": 1, "exo": 2}

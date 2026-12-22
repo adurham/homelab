@@ -3,7 +3,7 @@
 
 What it does (textually, preserving comments and ordering everywhere else):
   1. Rewrites every `model: /Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` to
-     `model: mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL` (the auxiliary tasks, session_search and the delegation
+     `model: mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL` (the auxiliary tasks, session_search and the delegation
      roles that ride on studio-mlx / studio-mlx-2).
   2. Ensures the studio-mlx and studio-mlx-2 provider entries carry `request_class_header: X-MLX-Class`.
      Hermes already supports this per-provider header (agent/request_class.py + hermes_cli/config_providers.py):
@@ -38,7 +38,7 @@ import time
 import yaml
 
 OLD_QWEN = "/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp"
-NEW_QWEN = "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL"
+NEW_QWEN = "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL"
 HEADER = "X-MLX-Class"
 PROVIDERS = ("studio-mlx", "studio-mlx-2")
 DEFAULT_CONFIG = os.path.expanduser("~/.hermes/config.yaml")

@@ -12,7 +12,7 @@ def load():
     return mod
 
 
-def exo_state(runner_status="RunnerReady", instances=2, model_id="mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL",
+def exo_state(runner_status="RunnerReady", instances=2, model_id="mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL",
               nodes=("n1", "n2")):
     insts = {}
     runners = {}

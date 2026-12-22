@@ -57,7 +57,7 @@ NODES = [
 ]
 MISSING = 999999
 # The pinned model id from roles/studio_llm/defaults (studio_llm_exo_model_id); the launcher's --health requires the same id.
-EXO_MODEL_ID = os.environ.get("LANE_PROBE_EXO_MODEL_ID", "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL")
+EXO_MODEL_ID = os.environ.get("LANE_PROBE_EXO_MODEL_ID", "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL")
 # Cluster readiness: the 2-node home cluster has one ready instance per Studio on distinct nodes.
 EXO_MIN_INSTANCES = int(os.environ.get("LANE_PROBE_EXO_MIN_INSTANCES", "2"))
 EXO_MIN_NODES = int(os.environ.get("LANE_PROBE_EXO_MIN_NODES", "2"))
@@ -608,7 +608,7 @@ HELP = {
     ),
     "model_listed": (
         "gauge",
-        "Exo only: 1 when /v1/models lists the pinned exo model id (mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL).",
+        "Exo only: 1 when /v1/models lists the pinned exo model id (mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL).",
     ),
     "exo_instances": ("gauge", "Exo only, cluster-wide from the master /state: resident instances (2 on the 2-node home cluster)."),
     "exo_runners_ready": ("gauge", "Exo only, cluster-wide: runners of the pinned model's instance(s) in RunnerReady or RunnerRunning."),

@@ -8,7 +8,7 @@ import yaml
 
 BASE = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = BASE / "aux_pin.py"
-NEW = "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL"
+NEW = "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL"
 OLD = "/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp"
 MASTER_BASE = "http://192.168.86.77:52600/v1"
 

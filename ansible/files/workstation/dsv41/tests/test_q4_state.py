@@ -7,7 +7,7 @@ import sys
 
 BASE = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = BASE / "m0" / "q4_state.py"
-MODEL = "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL"
+MODEL = "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL"
 
 
 def load():

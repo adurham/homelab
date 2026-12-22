@@ -22,7 +22,7 @@ import sys
 import yaml
 
 P = os.path.expanduser("~/.hermes/config.yaml")
-QWEN = os.environ.get("AUX_PIN_QWEN_MODEL", "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL")
+QWEN = os.environ.get("AUX_PIN_QWEN_MODEL", "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL")
 QWEN_MASTER_BASE = os.environ.get("AUX_PIN_QWEN_BASE_URL", "http://192.168.86.77:52600/v1")
 LOCAL = ("studio-mlx", QWEN_MASTER_BASE)
 OLLAMA = "https://ollama.com/v1"

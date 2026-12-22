@@ -7,7 +7,7 @@ import yaml
 BASE = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = BASE / "ops" / "wire_exo_home.py"
 OLD = "/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp"
-NEW = "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL"
+NEW = "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL"
 
 SAMPLE = f"""\
 # top comment survives

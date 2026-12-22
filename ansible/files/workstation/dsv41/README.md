@@ -83,7 +83,7 @@ single-node exo lanes); the ansible role `studio_llm` selects it with `studio_ll
 kept in argv so pgrep/stop patterns match); namespace `QWEN4_HOME`; discovery peers are the Tailscale IPs. The
 wire protocol is unchanged for dsv41: same `~/bin/studio-llm.sh` entry point (a shim to
 `~/bin/studio-exo-llm.sh`), same `~/.exo/hold-local-llm` hold file and `studio-llm.lock`, same port `:52600`
-on the master only. Only the model id changes: `mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL` (the fork path
+on the master only. Only the model id changes: `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL` (the fork path
 `/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` is retired).
 `q4_state.py verdict` requires 2 ready instances on 2 distinct nodes; `q4_state`/`q4_up`/`q4_model_id` in
 `m0/r1_env.sh` read only the master API (`http://192.168.86.77:52600`, fork fallback to `/v1/models`).
@@ -96,7 +96,7 @@ Before aux calls ride the exo cluster, run `/usr/bin/python3 ~/.hermes/scripts/d
 (see `--check` first): it collapses `studio-mlx` + `studio-mlx-2` to ONE `studio-mlx` provider at
 `http://192.168.86.77:52600/v1` with `request_class_header: X-MLX-Class`, rewrites every `studio-mlx-2`
 reference (aux tasks, session_search, model_map options), rewrites Studio `:52600` base URLs and the model id
-to `mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL`, dedupes identical model_map options, and backs up +
+to `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`, dedupes identical model_map options, and backs up +
 parse-checks `~/.hermes/config.yaml`. `ops/wire_exo_home.py` is kept for the intermediate single-node exo step;
 `wire_exo_cluster.py` supersedes it. Do not apply before the Studios serve the exo cluster.
 

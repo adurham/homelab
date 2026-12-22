@@ -15,7 +15,7 @@ import pytest
 BASE = pathlib.Path(__file__).resolve().parents[1]
 PROBE_SCRIPT = BASE / "studio-llm-probe.py"
 REPORT_SCRIPT = BASE / "local_lane_report.py"
-MODEL_ID = "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL"
+MODEL_ID = "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL"
 
 EXO_METRICS = """# HELP exo_generation_requests_total Text-generation requests that reached a finish state.
 # TYPE exo_generation_requests_total counter

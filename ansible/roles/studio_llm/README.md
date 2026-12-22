@@ -9,7 +9,7 @@ plus the watchdog canary, the rig-first guard (Studio 2), the LAN route guard an
 | value | server | model id | notes |
 |---|---|---|---|
 | `fork` (default) | `mlx_vlm.server` from the pinned `adurham/mlx-vlm` release (`v0.8.3+adurham.9`) + MTP drafter | `/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` | existing path; all fork templates render byte-for-byte as before |
-| `exo` | ONE 2-node exo **cluster** from `~/repos/exo-qwen4-mtp` (no MTP) using `~/repos/exo/.venv/bin/python` + `PYTHONPATH=<checkout>/src:<checkout>/mlx-lm` | `mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL` (weights dir `~/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp.REAL`) | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
+| `exo` | ONE 2-node exo **cluster** from `~/repos/exo-qwen4-mtp` (no MTP) using `~/repos/exo/.venv/bin/python` + `PYTHONPATH=<checkout>/src:<checkout>/mlx-lm` | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL` (weights dir `~/.exo/models/mlx-community--Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`) | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
 
 Common to both: `~/bin/studio-llm-start.sh` (cron self-ssh start), lock `~/.exo/studio-llm.lock`, hold
 `~/.exo/hold-local-llm`, log `~/Library/Logs/studio-llm.log`, other-lane guard on ports 52415/52416, wired limit,
@@ -49,7 +49,7 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
 
 1. Preflight on each Studio (the role checks these before templating): `~/repos/exo-qwen4-mtp` checkout with `src/exo`,
    `mlx-lm/mlx_lm` and the Qwen4 card; weights at
-   `~/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp.REAL`; `~/repos/exo/.venv/bin/python`;
+   `~/.exo/models/mlx-community--Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`; `~/repos/exo/.venv/bin/python`;
    `~/repos/exo/dashboard/build/index.html`.
 2. Converge (never restarts by itself): `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_backend=exo`
    (the read-only verify fails on drift while the old lane is live: that is the "restart needed" signal).

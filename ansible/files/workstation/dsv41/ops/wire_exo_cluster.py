@@ -10,7 +10,7 @@ What it does (textually, preserving comments and ordering everywhere else; backs
      roles/task/agent routing, descriptions, ...) to `studio-mlx`; dedupes model_map options that become identical.
   4. Rewrites every Studio :52600 base_url (100.91.246.26 or 100.66.38.13) to the master API, and the retired fork model
      path (/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp) to
-     `mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL` (folding in what wire_exo_home.py did).
+     `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL` (folding in what wire_exo_home.py did).
   5. The parsed result must equal "old document with only those changes"; --check prints the plan and touches nothing.
 
 This supersedes ops/wire_exo_home.py for the cluster cutover; wire_exo_home.py is kept for the intermediate single-node
@@ -45,7 +45,7 @@ OLD_STUDIO_BASES = (
     "http://100.66.38.13:52600/v1",
 )
 OLD_QWEN = "/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp"
-NEW_QWEN = "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL"
+NEW_QWEN = "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL"
 HEADER = "X-MLX-Class"
 DEFAULT_CONFIG = os.path.expanduser("~/.hermes/config.yaml")
 
