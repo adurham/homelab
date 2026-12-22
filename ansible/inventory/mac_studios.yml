@@ -14,6 +14,7 @@ all:
         studio-1:
           ansible_host: 100.91.246.26
           studio_llm_enabled: true
+          studio_llm_backend: exo                 # live since 2026-12-21: 2-node exo cluster. Without this a plain converge writes the fork launcher back
           studio_llm_ple_offload: true             # n-gram tables read from SSD (fork patch 14): footprint 67 -> 37 GiB, decode and answers unchanged (measured 2026-12-17); frees the room DSv4.1's expert pool needs
           studio_llm_admission_max_inflight: 3     # 3 slots: 4th labelled normal/background request overflows to cloud instead of queueing
           studio_llm_exo_role: master               # exo backend cluster: master runs the single API on :52600 and places both instances
@@ -22,6 +23,7 @@ all:
         studio-2:
           ansible_host: 100.66.38.13
           studio_llm_enabled: true
+          studio_llm_backend: exo                 # live since 2026-12-21: 2-node exo cluster. Without this a plain converge writes the fork launcher back
           studio_llm_ple_offload: true             # see studio-1: footprint 58 -> 37 GiB
           studio_llm_rig_guard: true
           studio_llm_admission_max_inflight: 2     # measured: 2 children = 95% cache hit, 10 s queue; 4 = 23%, 280 s. A 3rd labelled request is refused (503) and falls back to cloud
