@@ -17,3 +17,43 @@
     name: ddclient
     state: started
     enabled: true
+
+# Free No-IP hostnames need a confirmation (or a DDNS update) every 30 days.
+# ddclient in daemon mode only sends when the IP changes, so on an unchanged
+# address the hostname lapses after 30 days (chiamd-e.no-ip.biz expired
+# 2026-12-21 that way). A periodic forced update resets No-IP's clock.
+- name: Install ddclient forced-refresh service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ddclient-refresh.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Force a No-IP DDNS update (resets the free-hostname 30-day confirmation clock)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/sbin/ddclient -daemon=0 -force -pid=/run/ddclient-refresh.pid
+
+- name: Install ddclient forced-refresh timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ddclient-refresh.timer
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Periodic forced No-IP DDNS update (twice a month)
+
+      [Timer]
+      OnCalendar=*-*-01,15 05:30:00
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+- name: Enable ddclient forced-refresh timer
+  ansible.builtin.systemd:
+    name: ddclient-refresh.timer
+    enabled: true
+    state: started
+    daemon_reload: true
