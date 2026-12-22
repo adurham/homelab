@@ -23,3 +23,10 @@ The home lane runs `~/repos/exo/.venv/bin/python` with `PYTHONPATH` pointing at 
 ## Not in git
 Local-only stashes, uncommitted work-in-progress, untracked benchmark data, the built dashboard and backup launchers
 from both Studios are archived on the workstation at `/mnt/vault/studio-cluster-snapshot-20261222/`.
+
+## Later on 2026-12-22: abliterated model
+The home lane now serves `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`: weights of the Hugging Face
+repo at `9a20bd4c` plus the stock repo's tokenizer and config files (same vocabulary). exo `qwen4-full` `8fbe466c`
+adds its model card (tag `running/2026-12-22/abliterated`). The stock folder stays on both Studios; to go back,
+revert the two `studio_llm_exo_model_*` lines in `ansible/roles/studio_llm/defaults/main.yml` and redeploy with a restart.
+Measured after the switch: 0 refusals on the 72 probe prompts (stock: 26); tool calls and thinking on/off work.
