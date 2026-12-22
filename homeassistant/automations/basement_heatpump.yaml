@@ -16,6 +16,13 @@
     vent controller's downstairs heating bonus) or ecobee cool setpoint - 2F
     in cooling, plus input_number.basement_heatpump_offset.
 
+    The cool side only acts while the house itself is cooling: the ecobee is
+    set to cool, or its hvac_action is cooling. In heating season that cool
+    setpoint is only the ceiling of an auto band (72F), not a call to cool the
+    room. Without the gate a 66F-heated house let the basement drift past
+    70F on a mild day and the head was sent to cool at 61F
+    (2026-12-22 14:20, room 70.7F, outside 56F).
+
     The head is driven as a dumb on/off heater: while the room wants heat it
     is sent the RUN extreme (86F, the top of the unit's range) so its own
     thermostat can never decide the call is done, and everything hinges on the
@@ -91,9 +98,19 @@
         do_heat: >-
           {{ (heating_now and ref | float(0) < heat_target | float(0) + 0.3)
              or (not heating_now and ref | float(0) <= heat_target | float(0) - 0.7) }}
+        # Cooling only while the house itself is cooling. The cool target is
+        # the ecobee's COOL setpoint minus 2F, and in heating season that
+        # setpoint is just the ceiling of an auto band (72F), not a call to
+        # cool. 2026-12-22 14:20: the basement drifted to 70.7F against a
+        # 66F-heated house (56F outside) and the old check sent it to cool at
+        # 61F. Gate on the thermostat: set to cool, or actually calling for
+        # the compressor. In heat/auto-idle the basement warming past the
+        # cool target parks at 84F instead of starting the head.
         do_cool: >-
-          {{ (cooling_now and ref | float(0) > cool_target | float(0) - 0.3)
-             or (not cooling_now and ref | float(0) >= cool_target | float(0) + 0.7) }}
+          {{ (is_state('climate.ecobee_thermostat', 'cool')
+              or state_attr('climate.ecobee_thermostat', 'hvac_action') == 'cooling')
+             and ((cooling_now and ref | float(0) > cool_target | float(0) - 0.3)
+                  or (not cooling_now and ref | float(0) >= cool_target | float(0) + 0.7)) }}
 
     - choose:
         - conditions:
