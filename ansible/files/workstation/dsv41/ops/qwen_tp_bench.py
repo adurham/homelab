@@ -16,6 +16,7 @@ import time
 import urllib.request
 
 WORDS = ("the quick brown fox jumps over a lazy dog while the studio cluster serves models token by token " * 40).split()
+BODY_EXTRA = {}
 
 
 def filler(n_tokens, salt=0):
@@ -25,22 +26,35 @@ def filler(n_tokens, salt=0):
     return " ".join(w)
 
 
-def stream_chat(url, model, messages, max_tokens, api_key="", timeout=1200):
-    body = json.dumps({"model": model, "messages": messages, "max_tokens": max_tokens, "stream": True,
-                       "temperature": 0}).encode()
+def stream_chat(url, model, messages, max_tokens, api_key="", timeout=1200, body_extra=None):
+    b = {"model": model, "messages": messages, "max_tokens": max_tokens, "stream": True, "temperature": 0}
+    if body_extra is None:
+        body_extra = BODY_EXTRA
+    if body_extra:
+        b.update(body_extra)
+    body = json.dumps(b).encode()
     hdr = {"Content-Type": "application/json"}
     if api_key:
         hdr["Authorization"] = "Bearer " + api_key
     req = urllib.request.Request(url.rstrip("/") + "/chat/completions", data=body, headers=hdr)
     t0 = time.time()
     ttft = None
+    first_any = None
     content_chunks = 0
+    reason_chunks = 0
     last = t0
     usage = None
+    stats = None
     out = []
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
+            if line.startswith(": generation_stats "):
+                try:
+                    stats = json.loads(line[len(": generation_stats "):])
+                except Exception:
+                    pass
+                continue
             if not line.startswith("data:"):
                 continue
             data = line[5:].strip()
@@ -55,6 +69,13 @@ def stream_chat(url, model, messages, max_tokens, api_key="", timeout=1200):
             ch = (j.get("choices") or [{}])[0]
             delta = ch.get("delta") or {}
             txt = delta.get("content")
+            if txt or delta.get("reasoning_content"):
+                if first_any is None:
+                    first_any = time.time() - t0
+            if delta.get("reasoning_content"):
+                reason_chunks += 1
+                out.append(delta["reasoning_content"])
+                last = time.time()
             if txt:
                 if ttft is None:
                     ttft = time.time() - t0
@@ -64,9 +85,10 @@ def stream_chat(url, model, messages, max_tokens, api_key="", timeout=1200):
     end = time.time()
     toks = (usage or {}).get("completion_tokens") or content_chunks
     decode_s = max(1e-6, last - (t0 + (ttft or 0)))
-    return {"ttft_s": round(ttft or 0, 3), "decode_s": round(decode_s, 3), "tokens": toks,
+    return {"ttft_s": round(ttft or 0, 3), "ttft_any_s": round(first_any or 0, 3), "decode_s": round(decode_s, 3),
+            "tokens": toks, "reasoning_tokens": (usage or {}).get("completion_tokens_details", {}).get("reasoning_tokens"),
             "decode_tps": round((max(1, toks - 1)) / decode_s, 2), "total_s": round(end - t0, 3),
-            "text_head": "".join(out)[:80]}
+            "generation_stats": stats, "text_head": "".join(out)[:80]}
 
 
 def run_single(args):
@@ -130,8 +152,14 @@ def main():
     ap.add_argument("--sizes", default="8000,30000")
     ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument("--api-key", default="")
+    ap.add_argument("--reasoning-effort", default="")
+    ap.add_argument("--enable-thinking", default="")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
+    if a.reasoning_effort:
+        BODY_EXTRA["reasoning_effort"] = a.reasoning_effort
+    if a.enable_thinking:
+        BODY_EXTRA["enable_thinking"] = a.enable_thinking.lower() in ("1", "true", "yes")
     rows = {"single": run_single, "sweep": run_sweep, "ttft": run_ttft}[a.mode](a)
     if a.out:
         with open(a.out, "a") as f:
