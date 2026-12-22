@@ -16,12 +16,14 @@
     vent controller's downstairs heating bonus) or ecobee cool setpoint - 2F
     in cooling, plus input_number.basement_heatpump_offset.
 
-    The cool side only acts while the house itself is cooling: the ecobee is
-    set to cool, or its hvac_action is cooling. In heating season that cool
-    setpoint is only the ceiling of an auto band (72F), not a call to cool the
-    room. Without the gate a 66F-heated house let the basement drift past
-    70F on a mild day and the head was sent to cool at 61F
-    (2026-12-22 14:20, room 70.7F, outside 56F).
+    The cool side only acts in cooling season - the basement does not cool in
+    winter (owner, 2026-12-22). Mirrors the vent controller's seasonal gate
+    (PRECOOL_MIN_OUTDOOR_F = 65): never while the ecobee is heating; the
+    basement may cool when the thermostat is set to Cool or its hvac_action is
+    cooling, and in auto (heat_cool) only when it is at least 65F outside
+    (missing outdoor reading = no cooling). Without the gate a 66F-heated
+    house let the basement drift past 70F on a 56F day and the head was sent
+    to cool at 61F (2026-12-22 14:20, room 70.7F).
 
     The head is driven as a dumb on/off heater: while the room wants heat it
     is sent the RUN extreme (86F, the top of the unit's range) so its own
@@ -98,17 +100,23 @@
         do_heat: >-
           {{ (heating_now and ref | float(0) < heat_target | float(0) + 0.3)
              or (not heating_now and ref | float(0) <= heat_target | float(0) - 0.7) }}
-        # Cooling only while the house itself is cooling. The cool target is
-        # the ecobee's COOL setpoint minus 2F, and in heating season that
-        # setpoint is just the ceiling of an auto band (72F), not a call to
-        # cool. 2026-12-22 14:20: the basement drifted to 70.7F against a
-        # 66F-heated house (56F outside) and the old check sent it to cool at
-        # 61F. Gate on the thermostat: set to cool, or actually calling for
-        # the compressor. In heat/auto-idle the basement warming past the
-        # cool target parks at 84F instead of starting the head.
+        # Cooling season only - the basement does not cool in winter (owner,
+        # 2026-12-22). Mirrors the vent controller's seasonal gate
+        # (PRECOOL_MIN_OUTDOOR_F = 65): never while the thermostat is heating;
+        # allowed when the ecobee is set to Cool or is actually calling the
+        # compressor; in auto (heat_cool) only when outdoor >= 65F, failing
+        # closed when the outdoor reading is missing. Without it a 66F-heated
+        # house let the basement drift to 70.7F on a 56F day and the old check
+        # sent the head to cool at 61F (2026-12-22 14:20).
+        house_cooling: >-
+          {% set mode = states('climate.ecobee_thermostat') %}
+          {% set action = state_attr('climate.ecobee_thermostat', 'hvac_action') %}
+          {% set outdoor = state_attr('weather.forecast_home', 'temperature') %}
+          {{ action != 'heating' and mode != 'heat'
+             and (action == 'cooling' or mode == 'cool'
+                  or (mode == 'heat_cool' and outdoor is not none and outdoor | float(0) >= 65)) }}
         do_cool: >-
-          {{ (is_state('climate.ecobee_thermostat', 'cool')
-              or state_attr('climate.ecobee_thermostat', 'hvac_action') == 'cooling')
+          {{ house_cooling
              and ((cooling_now and ref | float(0) > cool_target | float(0) - 0.3)
                   or (not cooling_now and ref | float(0) >= cool_target | float(0) + 0.7)) }}
 
