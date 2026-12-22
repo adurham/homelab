@@ -3,10 +3,16 @@
 Loads ansible/files/workstation/studio-llm-probe.py and local_lane_report.py and drives them with mocked HTTP
 responses (/health for fork, /state + /v1/models + /metrics for exo), mocked ssh output and synthetic logs.
 """
+import datetime
+import http.server
 import importlib.util
 import json
 import pathlib
+import re
 import sqlite3
+import subprocess
+import sys
+import threading
 import time
 import types
 
@@ -822,3 +828,88 @@ def test_report_main_cluster_worker_up_from_master_and_procs(monkeypatch, tmp_pa
     text2 = prom2.read_text()
     assert 'hermes_local_lane_up{node="studio-1"} 1' in text2
     assert 'hermes_local_lane_up{node="studio-2"} 0' in text2
+
+
+# ---------------------------------------------------------------- exo builds with the 2026-12 upstream merge
+
+
+def seen(seconds_ago):
+    at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=seconds_ago)
+    return at.isoformat().replace("+00:00", "Z")
+
+
+def read_exo_lane(monkeypatch, state, metrics=EXO_METRICS):
+    mod = load_probe()
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    routes = {
+        "/health": (404, "{}"),
+        "/state": (200, json.dumps(state).encode()),
+        "/v1/models": (200, json.dumps({"data": [{"id": MODEL_ID}]}).encode()),
+        "/metrics": (200, metrics.encode()),
+    }
+    monkeypatch.setattr(mod, "http_get", FakeHTTP(routes))
+    return mod.read_lane("100.91.246.26")
+
+
+def test_probe_in_flight_comes_from_the_gauge_when_exo_has_it(monkeypatch):
+    # requests are no longer in /state: "tasks" only holds the workers' own (loading a model, say)
+    state = exo_state(tasks={"t1": {"LoadModel": {"taskStatus": "Running"}}})
+    metrics = EXO_METRICS + '\nexo_requests_in_flight{node_id="n1"} 3.0\n'
+    assert read_exo_lane(monkeypatch, state, metrics)["exo_in_flight"] == 3
+
+
+def test_probe_does_not_count_the_lane_of_a_node_unseen_for_30s(monkeypatch):
+    # exo keeps a node that died without saying so, and its "ready" runner, in /state for up to 5.5 minutes
+    state = exo_state()
+    state["lastSeen"] = {"n1": seen(1), "n2": seen(5)}
+    assert read_exo_lane(monkeypatch, state)["up"] == 1
+    state["lastSeen"]["n2"] = seen(45)
+    lane = read_exo_lane(monkeypatch, state)
+    assert (lane["up"], lane["exo_ready_instances"], lane["exo_instances"]) == (0, 1, 2)
+
+
+LAUNCHER = pathlib.Path(__file__).resolve().parents[3] / "roles/studio_llm/templates/studio-exo-llm.sh.j2"
+
+
+@pytest.mark.parametrize(
+    ("n2_seen", "code", "said"),
+    [(seen(1), 0, "ready: model=%s instances=2 runners=2 cluster_nodes=2"), (seen(45), 1, "not-ready: model=%s ready_instances=1"), (None, 0, "ready: model=%s")],
+)
+def test_launcher_health_does_not_count_the_lane_of_an_unseen_node(n2_seen, code, said):
+    """The launcher's own health check, run against a small API."""
+    blocks = re.findall(r"<<'PY'[^\n]*\n(.*?)\nPY\n", LAUNCHER.read_text(encoding="utf-8"), re.S)
+    (health,) = [b for b in blocks if "not-ready: model=" in b]
+    state = exo_state()
+    if n2_seen:
+        state["lastSeen"] = {"n1": seen(1), "n2": n2_seen}
+    bodies = {"/state": state, "/v1/models": {"data": [{"id": MODEL_ID}]}}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = json.dumps(bodies[self.path]).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = "http://127.0.0.1:%d" % server.server_port
+        run = subprocess.run([sys.executable, "-", base, MODEL_ID, "master", "2", "2"], input=health, capture_output=True, text=True, timeout=30)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert run.returncode == code, run.stdout + run.stderr
+    assert said % MODEL_ID in run.stdout
+
+
+def test_launcher_worker_adopts_its_own_exo_before_it_looks_for_a_listener():
+    """A --no-api node listens on the API port too, so the port check alone would take the lane's own exo for a stranger."""
+    text = LAUNCHER.read_text(encoding="utf-8")
+    worker = text[text.index('ATTACH=0\nif [ "$ROLE" = worker ]; then') :]
+    worker = worker[: worker.index('elif curl -sf -m 5 "$API/state"')]
+    assert worker.index("pgrep -f") < worker.index("lsof -nP")

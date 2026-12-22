@@ -138,6 +138,7 @@ health_check() {
   fi
   "$PY_STD" - "$health_base" "$MODEL_ID" "$ROLE" "$EXPECTED_INSTANCES" "$EXPECTED_NODES" <<'PY'
 import json, sys, urllib.request
+from datetime import datetime, timezone
 
 base, model_id, role, expect_instances, expect_nodes = (
     sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))
@@ -206,11 +207,25 @@ def cluster_node_count(st):
     return max(counts) if counts else 0
 
 
+# A node that dies without saying so (power, panic, SIGKILL) stays in /state with its lane still "ready" for up to 5.5 min since
+# the 2026-12 upstream merge (exo's split hold in a pair). A live node is seen about once a second.
+MAX_UNSEEN_S = 30
+
+
+def unseen(node):
+    at = (state.get("lastSeen") or {}).get(node)
+    try:
+        seen = datetime.fromisoformat(at.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return False  # no such field: trust the state, as before
+    return (datetime.now(timezone.utc) - seen).total_seconds() > MAX_UNSEEN_S
+
+
 ready = 0
 ready_nodes = set()
 for iid, inst in (instances if isinstance(instances, dict) else {}).items():
     mid, rids, nodes = instance_info(inst)
-    if mid != model_id or not rids:
+    if mid != model_id or not rids or any(unseen(n) for n in nodes):
         continue
     if all(runner_up(runners.get(r)) for r in rids):
         ready += 1
@@ -451,13 +466,14 @@ fi
 # (--no-api), so the local process is found by pid. Any other process on the port is left alone.
 ATTACH=0
 if [ "$ROLE" = worker ]; then
-  if /usr/sbin/lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-    log "something else is listening on :$PORT on this worker - not starting"
-    exit 0
-  fi
+  # Its own exo first: since the 2026-12 upstream merge a --no-api node listens on the API port too (it serves the cluster's
+  # own routes there), so a listener alone no longer means that something else has the port.
   if pgrep -f "[-]m exo .*--api-port $PORT" >/dev/null 2>&1; then
     ATTACH=1
     log "exo worker process already exists for :$PORT - adopting it (waiting for membership via $MASTER_API)"
+  elif /usr/sbin/lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    log "something else is listening on :$PORT on this worker - not starting"
+    exit 0
   fi
 elif curl -sf -m 5 "$API/state" >/dev/null 2>&1; then
   ATTACH=1

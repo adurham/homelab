@@ -7,7 +7,8 @@ Dual backend (the lane on :52600 is either the mlx_vlm fork or the exo CLUSTER; 
   exo   ONE 2-node exo cluster behind the Studio 1 master API (Studio 2 is a --no-api worker): GET /state + /v1/models
         + /metrics are read ONCE from the master (NODES[0] / LANE_PROBE_MASTER_URL). Cluster ready = the pinned model id
         is listed and the master /state has >=2 ready instances (every runner RunnerReady/RunnerRunning) on >=2 distinct
-        nodes. Per node, up = cluster_ready AND that node's ssh state shows its exo process running (server_procs > 0):
+        nodes, each seen within the last 30 s (/state keeps a dead node's lane "ready" for up to 5.5 min).
+        Per node, up = cluster_ready AND that node's ssh state shows its exo process running (server_procs > 0):
         the worker has no API of its own, so its up must not depend on a local listener. backend/http_ok/model_listed/
         exo_* are cluster-wide values from the master API, repeated on each node label (existing metric names/contract
         unchanged). exo counters come from the master's Prometheus endpoint GET /metrics (exo_generation_requests_total,
@@ -25,7 +26,8 @@ Per node it takes ONE ssh state read plus the HTTP reads and reports:
   admission_cap           fork: MLX_VLM_ADMISSION_MAX_INFLIGHT from the server env; exo: EXO_MAX_CONCURRENT_REQUESTS (a slot
                           limit that DEFERS work, not a refusal cap)
   admission_refused_total fork: AdmissionMiddleware refusal count; exo: always 0 (exo has no admission-refusal middleware)
-  in_flight               fork: latest in_flight= logged by the server; exo: Pending/Running generation tasks in /state
+  in_flight               fork: latest in_flight= logged by the server; exo: exo_requests_in_flight from the master's /metrics, or, in a
+                          build without that gauge (before the 2026-12 upstream merge), Pending/Running generation tasks in /state
   last_completed_age_seconds  fork: since the last 'Request completed:' log line; exo: seconds since this probe last saw
                           exo_generation_requests_total increase (seeded at first observation of a process; resets on restart)
   model_listed / exo_instances / exo_runners_ready / exo_runners_total / exo_runners_failed / exo_requests_total / exo_error_chunks_total /
@@ -47,6 +49,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 
 PROM = "/var/lib/prometheus/node-exporter/hermes_lane_probe.prom"
 PORT = 52600
@@ -63,6 +66,8 @@ EXO_MIN_INSTANCES = int(os.environ.get("LANE_PROBE_EXO_MIN_INSTANCES", "2"))
 EXO_MIN_NODES = int(os.environ.get("LANE_PROBE_EXO_MIN_NODES", "2"))
 BACKEND_CODE = {None: 0, "fork": 1, "exo": 2}
 GENERATION_TASK_KEYS = ("TextGeneration", "ImageGeneration", "ImageEdits")
+# A live node is seen about once a second; one that died without saying so stays in /state for minutes.
+MAX_UNSEEN_S = 30
 
 _PROM_SAMPLE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+(\S+)(?:\s+\S+)?$")
 _PROM_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
@@ -214,8 +219,21 @@ def runner_up(status):
     return isinstance(status, dict) and ("RunnerReady" in status or "RunnerRunning" in status)
 
 
-def exo_in_flight(state):
-    """Generation tasks Pending or Running in /state (exo's equivalent of the fork's in_flight)."""
+def node_unseen(state, node_id):
+    """Whether the master hasn't heard from the node for MAX_UNSEEN_S (False when /state doesn't say)."""
+    try:
+        seen = datetime.fromisoformat((state.get("lastSeen") or {})[node_id].replace("Z", "+00:00"))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return (datetime.now(timezone.utc) - seen).total_seconds() > MAX_UNSEEN_S
+
+
+def exo_in_flight(state, metrics=None):
+    """Requests being served (exo's equivalent of the fork's in_flight): the master API's gauge, or in a build without it the
+    generation tasks Pending or Running in /state (requests left /state with the 2026-12 upstream merge)."""
+    gauge = prom_sum(metrics or {}, "exo_requests_in_flight")
+    if gauge is not None:
+        return int(gauge)
     tasks = state.get("tasks") or {}
     if not isinstance(tasks, dict):
         return 0
@@ -267,6 +285,8 @@ def read_exo(ip, port, state):
                     runners_ready += 1
                 elif isinstance(status, dict) and "RunnerFailed" in status:
                     runners_failed += 1
+            if any(node_unseen(state, n) for n in node_ids):
+                continue
             if runner_ids and all(runner_up(runners.get(r)) for r in runner_ids):
                 ready_instance = True
                 ready_instances += 1
@@ -290,7 +310,7 @@ def read_exo(ip, port, state):
         "exo_runners_ready": runners_ready,
         "exo_runners_total": runners_total,
         "exo_runners_failed": runners_failed,
-        "exo_in_flight": exo_in_flight(state),
+        "exo_in_flight": exo_in_flight(state, metrics),
     }
     for key, metric_name in (
         ("exo_requests_total", "exo_generation_requests_total"),
@@ -599,7 +619,8 @@ HELP = {
     ),
     "in_flight": (
         "gauge",
-        "Fork: latest in_flight count logged by the server. Exo: Pending/Running generation tasks in /state.",
+        "Fork: latest in_flight count logged by the server. Exo: exo_requests_in_flight from /metrics (older builds: "
+        "Pending/Running generation tasks in /state).",
     ),
     "last_completed_age_seconds": (
         "gauge",
