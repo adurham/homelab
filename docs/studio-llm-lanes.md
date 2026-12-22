@@ -1,7 +1,11 @@
 # Studio local-LLM lanes: what runs, how it is monitored, what to do when it pages
 
-Two Mac Studios (M4 Max, 128 GB) each serve Qwen4-35B-A3B (oQ8e + MTP) from the `adurham/mlx-vlm` fork on `:52600`
+Two Mac Studios (M4 Max, 128 GB) each serve Qwen4-35B-A3B (oQ8e) from the `adurham/mlx-vlm` fork on `:52600`
 (OpenAI-compatible). Built and deployed by `ansible/roles/studio_llm` (`ansible/deploy_studio_llm.yml`).
+Since 2026-12-21 the role also carries a prepared, behind-a-flag `exo` backend (`studio_llm_backend: exo`, default
+`fork`): exo single-node from a qwen4-full checkout, no MTP, same `:52600`, model id
+`mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL`, its own zenoh/discovery ports + namespace per Studio; see
+`ansible/roles/studio_llm/README.md` and the `exo` section below.
 
 | node | host | tailnet | role | rig guard | admission cap |
 |---|---|---|---|---|---|
@@ -140,3 +144,42 @@ tasks should return to Qwen4. Watchers (transient user units, re-armed by the ke
 reboot): `dsv-mode-idle` (idle or the lane died → Qwen4), `dsv-mode-rig` (game rig, console or Screen Sharing on
 Studio 2 → Qwen4), `dsv-mode-deadman` (cap), plus the Studio-local cron guard. The full setup record, measured
 numbers and operating notes: `/mnt/vault/dsv41-1214-4bit/evidence/dsv-mode-default-20261220/`.
+
+## Exo home lane (prepared, `studio_llm_backend: exo`)
+
+The home Qwen4 lane can be served by exo single-node from `~/repos/exo-qwen4-mtp` (branch `qwen4-full`, reference
+recipe `tools_qwen4/run_single_node.sh`, `EXO_SPECULATIVE=0` — MTP is a net loss here, do not use
+`run_single_node_mtp.sh`). The ansible role default stays `fork`; the exo templates only render with
+`-e studio_llm_backend=exo`. Same port `:52600`, same `~/bin/studio-llm.sh` name (shim to `~/bin/studio-exo-llm.sh`),
+same lock/hold/log conventions so `dsv-mode` quiesce/restore, the broker and the watchdog work unchanged.
+
+* Model: `mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL`; weights directory `~/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp.REAL`
+  (the original directory next to the fork's ple-view symlink), card committed in the qwen4-full checkout. The fork
+  path `/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` is not used by exo.
+* Python: `~/repos/exo/.venv/bin/python` (compiled mlx/exo_rs), `PYTHONPATH` = checkout `src` + `mlx-lm`,
+  `EXO_DASHBOARD_DIR=repos/exo/dashboard/build`.
+* Ports/namespace: API `52600`, zenoh `52614`, discovery `52613`, namespace `QWEN4_HOME_S1` / `QWEN4_HOME_S2`
+  (disjoint from the DeepSeek cluster lane: API 52415 / zenoh 52414 / discovery 52413).
+* Serving env (all defaults in `roles/studio_llm/defaults`; launcher header documents each):
+  `EXO_OFFLINE=true`, `EXO_SPECULATIVE=0`, `EXO_PRIORITY_QUEUE=1`, `EXO_INTERACTIVE_RESERVE=1`, `EXO_SHORT_RESERVE=1`,
+  `EXO_SMALL_PROMPT_TOKENS=1500`, `EXO_BG_MAX_WAIT_S=25`, `EXO_DECODE_PER_PREFILL=16`, `EXO_PREFILL_CAP_ACTIVE=512`,
+  `EXO_BG_DECODE_PER_PREFILL=4`, `EXO_UNLABELED_CLASS=stream`, `EXO_QWEN4_TOOL_PARSER=qwen3_coder`,
+  `EXO_JIT_ENABLED=0` (pinned model only: unknown id → 404), `EXO_MAX_CONCURRENT_REQUESTS=6`.
+* Hermes request classes: the config already declares `request_class_header: X-MLX-Class` on `studio-mlx` and
+  `studio-mlx-2`; Hermes sends `interactive`/`normal`/`background` per provider (main turns by platform, auxiliary
+  tasks by task, capped by the owning agent's class) and exo honours the header in `src/exo/api/main.py`.
+  `ops/wire_exo_home.py` rewrites the model id on every studio-mlx/studio-mlx-2 field (aux tasks, session_search,
+  delegation roles) and ensures the header; it backs up + parse-checks `~/.hermes/config.yaml` and must be run in
+  the cutover window, not during prep.
+* Measured (Studio 1, 2026-12-21): exo single-node no-MTP 3 streams 101 tok/s vs fork 82; 143 tok/s at 6 streams;
+  idle prefill 8K 7.3 s / 30K 25.5 s; background stream kept 18.8 tok/s during a 30K prefill (max gap 3.3 s vs 25.2 s).
+* Swap flow: `dsv41` scripts accept both backends (`q4_state.py`, `stop_qwen4.sh`, `idle_age.sh`,
+  `exo_graceful_shutdown.sh`, `r1_local_guard.sh`, broker probe); quiesce stops the home exo lane on `:52600` only,
+  r1_launch starts the DeepSeek cluster on `:52415`, restore starts `~/bin/studio-llm.sh` and probes the model id
+  from `/state`. The DeepSeek window path is unchanged.
+* Gaps: the workstation monitoring collectors (`studio-llm-probe.py`, `local_lane_report.py`) and the Grafana alert
+  rules still assume the fork's `/health` endpoint and `Request completed` log line; they need an exo branch
+  (`/state` + `runner ready`) before the lane switch or `studio_llm_down`/report alerts will fire. The fork's
+  503 admission cap (`studio_llm_admission_max_inflight`) is not present in exo (it uses `EXO_MAX_CONCURRENT_REQUESTS`
+  + priority queue); exo rejects `reasoning_effort: off` (use `none`; Hermes configs use none/low/high/xhigh and exo
+  clamps `max` to `xhigh`).

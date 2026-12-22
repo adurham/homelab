@@ -37,11 +37,41 @@ log() { mkdir -p "$R1_VAULT"; echo "$(date '+%F %T') $*" | tee -a "$R1_VAULT/win
 # run a command on Studio N (1|2)
 on() { local n=$1; shift; if [ "$n" = 1 ]; then s1 "$@"; else s2 "$@"; fi; }
 
-# true when the exo cluster lane is up on Studio N. NOT a bare 'python.*exo' match: the Qwen4 server's
-# command line contains '.exo/models', so that pattern matches it and the shutdown helper would kill it.
-exo_running() { on "$1" 'lsof -nP -iTCP:52415 -sTCP:LISTEN >/dev/null 2>&1 || pgrep -f "[v]env/bin/python -m exo" >/dev/null 2>&1' ; }
+# true when the exo cluster lane is up on Studio N. NOT a bare 'python.*exo' match: the home Qwen4 lane is also
+# `venv/bin/python -m exo` (on :52600) and its command line contains '.exo/models', so that pattern matches it and
+# the shutdown helper would kill it. The cluster lane is the process listening on 52415 or an exo without --api-port 52600.
+exo_running() { on "$1" 'lsof -nP -iTCP:52415 -sTCP:LISTEN >/dev/null 2>&1 || for p in $(pgrep -f "[v]env/bin/python -m exo" 2>/dev/null); do ps -o command= -p "$p" 2>/dev/null | grep -q -- "--api-port 52600" || exit 0; done; exit 1'; }
 
-q4_up() { # Qwen4 answers on Studio N?
-  if [ "$1" = 1 ]; then curl -s -m 6 -o /dev/null -w '%{http_code}' "http://$S1_IP:$Q4_PORT/v1/models" 2>/dev/null
-  else s2 "curl -s -m 6 -o /dev/null -w '%{http_code}' http://127.0.0.1:$Q4_PORT/v1/models" 2>/dev/null; fi
+q4_state() { # print the home lane's /state JSON (exo); empty when the fork lane answers (404) or the lane is down
+  if [ "$1" = 1 ]; then curl -s -m 6 "http://$S1_IP:$Q4_PORT/state" 2>/dev/null
+  else s2 "curl -s -m 6 http://127.0.0.1:$Q4_PORT/state" 2>/dev/null; fi
+}
+
+q4_up() { # HTTP 200 iff the Qwen4 lane answers AND (exo) has a Ready/Running resident runner; fork has no /state so /v1/models is the signal
+  local n=$1 code st verdict
+  if [ "$n" = 1 ]; then
+    code=$(curl -s -m 6 -o /dev/null -w '%{http_code}' "http://$S1_IP:$Q4_PORT/v1/models" 2>/dev/null)
+  else
+    code=$(s2 "curl -s -m 6 -o /dev/null -w '%{http_code}' http://127.0.0.1:$Q4_PORT/v1/models" 2>/dev/null)
+  fi
+  code=${code:-000}
+  [ "$code" = 200 ] || { echo "$code"; return; }
+  st=$(q4_state "$n")
+  verdict=$(printf '%s' "$st" | python3 "$R1_BIN/q4_state.py" verdict 2>/dev/null)
+  case "$verdict" in
+    ready) echo 200 ;;
+    loading|noinstance) echo 503 ;;   # exo API is up but the model is not placed/ready yet
+    *) echo 200 ;;                    # fork lane (no /state endpoint): /v1/models 200 is its health signal
+  esac
+}
+
+q4_model_id() { # model id the home lane serves (exo: resident instance's modelId; fork: /v1/models data[0].id)
+  local n=$1 st mid
+  st=$(q4_state "$n")
+  mid=$(printf '%s' "$st" | python3 "$R1_BIN/q4_state.py" model 2>/dev/null)
+  if [ -n "$mid" ]; then printf '%s\n' "$mid"; return 0; fi
+  if [ "$n" = 1 ]; then curl -s -m 6 "http://$S1_IP:$Q4_PORT/v1/models" 2>/dev/null
+  else s2 "curl -s -m 6 http://127.0.0.1:$Q4_PORT/v1/models" 2>/dev/null; fi | python3 -c 'import json,sys
+try: print(json.load(sys.stdin)["data"][0]["id"])
+except Exception: pass'
 }

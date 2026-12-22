@@ -44,12 +44,19 @@ echo "$(date '+%F %T') $reason" > "$D/guard_fired"
 # 1. nothing may keep deploying or booting the cluster lane
 for p in "[s]tart_cluster.sh" "[m]aturin develop" "[u]v sync" "[n]pm run build"; do act "pkill -TERM -f '$p'"; done
 sleep 2
-# 2. the cluster lane itself: only if it is really there (the Qwen4 server's argv also contains '.exo', so no bare pattern)
-exo_up() { lsof -nP -iTCP:52415 -sTCP:LISTEN >/dev/null 2>&1 || pgrep -f "[v]env/bin/python -m exo" >/dev/null 2>&1; }
+# 2. the cluster lane itself: only if it is really there (the Qwen4 home lane is also `python -m exo`, on :52600:
+#    never match it, or stopping the cluster lane would take the home lane down too)
+exo_up() {
+  lsof -nP -iTCP:52415 -sTCP:LISTEN >/dev/null 2>&1 && return 0
+  for p in $(pgrep -f "[v]env/bin/python -m exo" 2>/dev/null); do
+    ps -o command= -p "$p" 2>/dev/null | grep -q -- '--api-port 52600' || return 0
+  done
+  return 1
+}
 if exo_up; then
   if [ -f "$D/bin/exo_graceful_shutdown.sh" ]; then act "bash '$D/bin/exo_graceful_shutdown.sh' 20 | tail -2"; fi
   if exo_up; then
-    act "kill -KILL \$(lsof -ti:52415,52416 2>/dev/null) 2>/dev/null; pkill -KILL -f '[v]env/bin/python -m exo'; screen -S exorun -X quit 2>/dev/null; sleep 5"
+    act "kill -KILL \$(lsof -ti:52415,52416 2>/dev/null) 2>/dev/null; for p in \$(pgrep -f '[v]env/bin/python -m exo'); do ps -o command= -p \"\$p\" | grep -q -- '--api-port 52600' || kill -KILL \"\$p\" 2>/dev/null; done; screen -S exorun -X quit 2>/dev/null; sleep 5"
   fi
 fi
 # 3. put the machine back

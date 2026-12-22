@@ -1,0 +1,5 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# studio_llm_backend=exo: studio-llm.sh is the stable entry point every caller already uses (the cron start
+# wrapper, the watchdog, dsv-mode quiesce/restore, r1_restore and the broker fail-home). It runs the exo launcher.
+exec /bin/bash "{{ studio_llm_bin_dir }}/studio-exo-llm.sh" "$@"

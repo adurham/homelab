@@ -1,0 +1,65 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Liveness + generation canary for the Studio local lane (backend=exo).
+#  * /state must show a resident instance for the pinned model with a Ready/Running runner, and /v1/models must list it.
+#    /v1/models alone proves only that the API process is up: exo answers it before the model is loaded.
+#  * a GENERATION probe queues behind live work and can time out on a healthy server, so it only runs when the lane
+#    has been idle for IDLE_SECS.
+export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+LOG="{{ studio_llm_log }}"
+IDLE_SECS=${IDLE_SECS:-{{ studio_llm_canary_idle_secs }}}
+LAUNCHER="{{ studio_llm_bin_dir }}/studio-exo-llm.sh"
+
+# Log rotation without root: copy, truncate in place, compress. The server and launcher both append (>>), so the open
+# file descriptors stay valid. Keeps {{ studio_llm_log_keep }} compressed generations ($LOG.1.gz newest).
+MAX_BYTES=$(( {{ studio_llm_log_max_mb }} * 1048576 ))
+if [ -f "$LOG" ] && [ "$(stat -f %z "$LOG")" -gt "$MAX_BYTES" ]; then
+  i={{ studio_llm_log_keep }}
+  rm -f "$LOG.$i.gz"
+  while [ "$i" -gt 1 ]; do prev=$((i - 1)); [ -f "$LOG.$prev.gz" ] && mv "$LOG.$prev.gz" "$LOG.$i.gz"; i=$prev; done
+  cp "$LOG" "$LOG.1" && : >"$LOG" && gzip -f "$LOG.1"
+  echo "$(date '+%F %T') canary: rotated the log" >>"$LOG"
+fi
+
+{% if studio_llm_rig_guard | bool %}
+# held for a rig: not an outage, and exiting 0 keeps the watchdog from launching anything (the guard clears the hold)
+[ -f "{{ studio_llm_state_dir }}/rig-hold" ] && exit 0
+{% endif %}
+if ! hout=$(/bin/bash "$LAUNCHER" --health 2>&1); then
+  echo "$(date '+%F %T') canary: lane not healthy: $hout" >>"$LOG"
+  exit 1
+fi
+
+# exo logs one transition per busy/idle edge: "runner running" when a batch starts, "runner ready" when it drains
+# (loguru colorize=True wraps messages in ANSI codes, so match the text without an end anchor).
+last=$(grep -aE '\] runner (running|ready)' "$LOG" | tail -1)
+if [ -n "$last" ]; then
+  case "$last" in
+    *'runner running'*) exit 0 ;;   # a request is in flight: liveness was enough
+  esac
+  lts=$(printf '%s' "$last" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}' | tail -1)
+  ls=$(date -j -f '%Y-%m-%d %H:%M:%S' "$lts" '+%s' 2>/dev/null || echo 0)
+  now_s=$(date '+%s')
+  if [ "$ls" != 0 ] && [ $((now_s - ls)) -lt "$IDLE_SECS" ]; then
+    exit 0   # finished a request recently; a generation probe would just queue
+  fi
+fi
+
+TOK=$(/usr/bin/python3 - <<'PY' 2>/dev/null
+import json, urllib.request
+r = urllib.request.Request("http://127.0.0.1:{{ studio_llm_port }}/v1/chat/completions",
+    data=json.dumps({"model": "{{ studio_llm_exo_model_id }}",
+                     "messages": [{"role": "user", "content": "Say OK"}],
+                     "max_tokens": 2, "temperature": 0, "reasoning_effort": "none"}).encode(),
+    headers={"Content-Type": "application/json", "X-MLX-Class": "background"})   # a probe, never a person
+with urllib.request.urlopen(r, timeout=120) as x:
+    d = json.loads(x.read())
+print((d["choices"][0]["message"].get("content") or "").strip()[:16])
+PY
+)
+if [ -n "$TOK" ]; then
+  echo "canary ok (idle probe): $TOK" >>"$LOG"
+  exit 0
+fi
+echo "$(date '+%F %T') canary: idle but generation failed" >>"$LOG"
+exit 1

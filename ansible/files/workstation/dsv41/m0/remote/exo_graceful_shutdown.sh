@@ -104,11 +104,15 @@ HOST=$(hostname -s 2>/dev/null || uname -n)
 _not_self() { grep -v -e "^${SELF}\$" -e "^${PARENT}\$"; }
 
 # Processes the SIGTERM/SIGKILL sweep targets by name.
-# A Qwen4 lane (mlx_vlm.server) sits next to exo on the Studios and its command line carries the model directory ('.exo/models'), which '[p]ython.*exo' matches:
-# never a target (launching or stopping the cluster lane must not take the local Qwen4 down with it).
+# A Qwen4 lane sits next to exo on the Studios: the fork's mlx_vlm.server (its command line carries '.exo/models')
+# and, with the exo home backend, `python -m exo ... --api-port 52600`. Never a target (launching or stopping the
+# cluster lane must not take the home Qwen4 lane down with it).
 _not_qwen() {
   while read -r _p; do
-    ps -o command= -p "$_p" 2>/dev/null | grep -q 'mlx_vlm\.server' || echo "$_p"
+    _cmd=$(ps -o command= -p "$_p" 2>/dev/null || true)
+    printf '%s' "$_cmd" | grep -q 'mlx_vlm\.server' && continue
+    printf '%s' "$_cmd" | grep -q -- '--api-port 52600' && continue
+    echo "$_p"
   done
 }
 

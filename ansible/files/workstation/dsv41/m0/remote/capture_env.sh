@@ -6,7 +6,7 @@ echo "iogpu: wired_limit_mb=$(sysctl -n iogpu.wired_limit_mb) disable_wired_coll
 uptime
 echo "thermal: $(pmset -g therm 2>/dev/null | tr '\n' ' ')"
 echo "swap: $(sysctl -n vm.swapusage)"
-echo "-- qwen4 argv"; pgrep -fl "[m]lx_vlm.server" | cut -c1-300
+echo "-- qwen4 argv"; pgrep -fl "[m]lx_vlm.server" | cut -c1-300; pgrep -fl "[-]m exo .*--api-port 52600" | cut -c1-300
 echo "-- crontab"; crontab -l 2>/dev/null
 echo "-- hold/rig files"
 # shellcheck disable=SC2010  # display only

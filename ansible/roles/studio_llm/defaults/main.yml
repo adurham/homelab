@@ -13,6 +13,13 @@ studio_llm_models_dir: "{{ studio_llm_state_dir }}/models"
 studio_llm_log: "{{ studio_llm_user_home }}/Library/Logs/studio-llm.log"
 studio_llm_port: 52600
 
+# --- backend selector: which server serves the home Qwen4 lane on :52600 ---
+# fork (default, unchanged): the adurham/mlx-vlm fork release venv (mlx_vlm.server, MTP drafter, offload view, admission cap).
+# exo: exo single-node from the qwen4-full checkout (tools_qwen4/run_single_node.sh; no MTP, no drafter). Every fork-mode
+# template renders byte-for-byte as before; exo mode installs ~/bin/studio-exo-llm.sh plus a ~/bin/studio-llm.sh shim so
+# the cron start wrapper, watchdog, dsv-mode quiesce/restore and the broker keep calling the same script names.
+studio_llm_backend: fork
+
 # --- the serving code: an immutable tag of the fork, installed into a release dir keyed by the lock inputs ---
 studio_llm_fork_repo: "https://github.com/adurham/mlx-vlm.git"
 studio_llm_fork_tag: "v0.8.3+adurham.9"
@@ -36,6 +43,46 @@ studio_llm_model_path: "{{ studio_llm_models_dir }}/{{ studio_llm_model_dirname 
 studio_llm_model_bytes: 62100000000        # expected size; verify-only floor, not an exact match
 studio_llm_model_min_free_gb: 80           # refuse to download unless this much is free (a stray fetch fills the disk)
 studio_llm_drafter_path: "{{ studio_llm_models_dir }}/qwen4-35b-a3b-oQ8e-mtp-drafter"
+
+# --- exo backend (studio_llm_backend: exo) ---
+# qwen4-full checkout on the Studio (branch qwen4-full; tools_qwen4/run_single_node.sh is the reference recipe).
+# The model is the ORIGINAL weights directory (.REAL), not the fork's ple-view symlink:
+# ModelId("mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL").normalize() == mlx-community--Qwen4-35B-A3B-oQ8e-mtp.REAL.
+# The live ~/repos/exo tree supplies the compiled venv (mlx / exo_rs) and the dashboard build; the checkout supplies the
+# Python sources (PYTHONPATH=<checkout>/src:<checkout>/mlx-lm), exactly as tools_qwen4/run_single_node.sh does.
+studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-qwen4-mtp"
+studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo"
+studio_llm_exo_python: "{{ studio_llm_exo_live_checkout }}/.venv/bin/python"
+studio_llm_exo_dashboard_dir: "repos/exo/dashboard/build"              # EXO_DASHBOARD_DIR (relative to the Studio home)
+studio_llm_exo_model_id: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL"
+studio_llm_exo_model_dirname: "mlx-community--Qwen4-35B-A3B-oQ8e-mtp.REAL"
+studio_llm_exo_model_path: "{{ studio_llm_models_dir }}/{{ studio_llm_exo_model_dirname }}"
+studio_llm_exo_card_path: "{{ studio_llm_exo_checkout }}/resources/inference_model_cards/{{ studio_llm_exo_model_dirname }}.toml"
+# Home-lane ports/namespace, disjoint from the DeepSeek cluster lane on Studio 1 (:52415 API / :52414 zenoh / :52413 discovery).
+studio_llm_exo_zenoh_port: 52614
+studio_llm_exo_discovery_port: 52613
+studio_llm_exo_namespace: "QWEN4_HOME_S{{ inventory_hostname | regex_replace('[^0-9]', '') }}"   # QWEN4_HOME_S1 / QWEN4_HOME_S2
+studio_llm_exo_ready_timeout: 900
+# Measured on Studio 1 (2026-12-21): 3 streams 101 tok/s (fork lane: 82), scaling to 143 tok/s at 6 streams.
+studio_llm_exo_max_concurrent: 6
+# Serving env defaults (exo's equivalents of the fork's studio_llm_env; the launcher documents every one):
+studio_llm_exo_env_base:
+  EXO_OFFLINE: "true"                      # air-gapped: only pre-staged local models, no internet checks/fetches
+  EXO_SPECULATIVE: "0"                     # MTP is a net loss on this lane: never enable the drafter
+  EXO_DISCOVERY_UNICAST_PEERS: ""          # single-node: no discovery peers
+  EXO_DISCOVERY_PEERS: ""
+  EXO_PRIORITY_QUEUE: "1"                  # class-aware queue + reserves (X-MLX-Class: interactive|normal|background)
+  EXO_INTERACTIVE_RESERVE: "1"             # slots background rows may not take
+  EXO_SHORT_RESERVE: "1"                   # slots long background rows may not take
+  EXO_SMALL_PROMPT_TOKENS: "1500"          # an unlabelled background prompt this short is a short job
+  EXO_BG_MAX_WAIT_S: "25"                  # a background request waiting longer is served next
+  EXO_DECODE_PER_PREFILL: "16"             # decode steps per prefill chunk while an interactive row decodes (1 = stock)
+  EXO_PREFILL_CAP_ACTIVE: "512"            # prefill chunk token cap while an interactive row decodes
+  EXO_BG_DECODE_PER_PREFILL: "4"           # decode steps per prefill chunk while only background rows decode
+  EXO_UNLABELED_CLASS: "stream"            # unlabelled request: stream=True -> interactive, else background
+  EXO_QWEN4_TOOL_PARSER: "qwen3_coder"     # structured tool_calls; "none" = raw text
+  EXO_JIT_ENABLED: "0"                     # pinned model only: an unknown model id is 404, never auto-placed
+studio_llm_exo_env_all: "{{ studio_llm_exo_env_base | combine({'EXO_MAX_CONCURRENT_REQUESTS': (studio_llm_exo_max_concurrent | string)}) }}"
 
 # --- n-gram table on SSD (fork patch 14) ---
 # false (default) = the stock model directory is served and everything renders exactly as before.

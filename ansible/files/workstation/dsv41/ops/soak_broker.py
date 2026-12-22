@@ -76,11 +76,41 @@ def chat(timeout: float = 1500.0) -> tuple[int, str, str]:
 
 
 def qwen_ok() -> bool:
+    """Qwen4 home lane healthy: /v1/models 200 and (exo) a Ready/Running resident runner; fork has no /state."""
     try:
         with urllib.request.urlopen(QWEN1_HEALTH, timeout=5) as r:  # noqa: S310
-            return r.status == 200
+            if r.status != 200:
+                return False
     except Exception:
         return False
+    base = QWEN1_HEALTH.split("/v1/models", 1)[0]
+    try:
+        with urllib.request.urlopen(base + "/state", timeout=5) as r:  # noqa: S310
+            state = json.loads(r.read())
+    except Exception:
+        return True  # fork lane: no /state endpoint
+    instances = state.get("instances") if isinstance(state, dict) else None
+    runners = state.get("runners") if isinstance(state, dict) else None
+    if not isinstance(instances, dict) or not isinstance(runners, dict) or not instances:
+        return False
+
+    def up(status: object) -> bool:
+        return isinstance(status, dict) and ("RunnerReady" in status or "RunnerRunning" in status)
+
+    for inst in instances.values():
+        if not isinstance(inst, dict):
+            continue
+        body = None
+        for key in ("MlxRingInstance", "MlxJacclInstance"):
+            if isinstance(inst.get(key), dict):
+                body = inst[key]
+                break
+        if not isinstance(body, dict):
+            continue
+        runner_ids = list(((body.get("shardAssignments") or {}).get("runnerToShard") or {}).keys())
+        if runner_ids and all(up(runners.get(r)) for r in runner_ids):
+            return True
+    return False
 
 
 def ssh_kill(host: str, pattern: str) -> None:

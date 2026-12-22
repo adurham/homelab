@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """dsv-broker v2 -- residency broker for the two Mac Studio lanes (2026-12-21).
 
-HOME = the two Qwen4 lanes (mlx-vlm servers on :52600, Studio 1 LAN + Studio 2).
+HOME = the two Qwen4 lanes (exo single-node or the mlx-vlm fork on :52600, Studio 1 LAN + Studio 2).
 A DeepSeek window is opened on request, closed when idle (broker's own idle timer:
 no request for idle_min minutes, never before min-dwell), at the cap, or by an
 explicit release: `dsv-mode off` hands the Studios back to Qwen4.
@@ -106,6 +106,56 @@ def probe(url: str, timeout: float = 4.0) -> bool:
         return False
 
 
+def _runner_ready(status: object) -> bool:
+    return isinstance(status, dict) and any(k in status for k in ("RunnerReady", "RunnerRunning"))
+
+
+def exo_home_ready(state: object) -> bool:
+    """True iff an exo /state has a resident instance whose runners are all Ready/Running."""
+    if not isinstance(state, dict):
+        return False
+    instances = state.get("instances")
+    runners = state.get("runners")
+    if not isinstance(instances, dict) or not isinstance(runners, dict):
+        return False
+    for inst in instances.values():
+        if not isinstance(inst, dict):
+            continue
+        body = None
+        for key in ("MlxRingInstance", "MlxJacclInstance"):
+            if isinstance(inst.get(key), dict):
+                body = inst[key]
+                break
+        if body is None and isinstance(inst.get("shardAssignments"), dict):
+            body = inst
+        if not isinstance(body, dict):
+            continue
+        assignments = body.get("shardAssignments") or {}
+        runner_ids = list((assignments.get("runnerToShard") or {}).keys())
+        if runner_ids and all(_runner_ready(runners.get(r)) for r in runner_ids):
+            return True
+    return False
+
+
+def qwen_lane_up(base_url: str = QWEN1_URL, timeout: float = 4.0) -> bool:
+    """True iff the Qwen4 home lane (:52600) is serving.
+
+    /v1/models answers on both backends. The exo backend answers it before the model is loaded, so when /state
+    exists require a resident instance with a Ready/Running runner; the fork lane has no /state endpoint and its
+    /v1/models 200 remains the health signal.
+    """
+    if not probe(base_url, timeout):
+        return False
+    try:
+        with urllib.request.urlopen(base_url.rstrip("/") + "/state", timeout=timeout) as r:  # noqa: S310
+            if r.status != 200:
+                return True
+            state = json.loads(r.read())
+    except Exception:
+        return True  # no /state endpoint (fork) or unreadable: keep the /v1/models answer
+    return exo_home_ready(state)
+
+
 def exo_state() -> dict | None:
     try:
         with urllib.request.urlopen(DS_URL.rstrip("/") + "/state", timeout=4) as r:  # noqa: S310
@@ -140,7 +190,7 @@ def snapshot() -> dict:
         "since": time.strftime("%F %T", time.localtime(since)),
         "mode": mj.get("mode", "unknown"),
         "deepseek": {"url": DS_URL, "up": deepseek_resident(), "exo_api": exo_state() is not None},
-        "qwen": {"studio1_up": probe(QWEN1_URL)},
+        "qwen": {"studio1_up": qwen_lane_up()},
         "window": win or None,
         "inflight": inflight,
         "healing": HEALING,
@@ -189,7 +239,7 @@ def home_fallback() -> bool:
         run([DSV_MODE, "off"], timeout=SWAP_TIMEOUT)
     except Exception as e:  # noqa: BLE001
         log("home_fallback off raised: %r" % (e,))
-    if probe(QWEN1_URL):
+    if qwen_lane_up():
         return True
     log("home_fallback: Qwen4 lane 1 still down after dsv-mode off -> cold studio-llm.sh start on both Studios")
     for host in (S1_SSH, S2_SSH):
@@ -201,7 +251,7 @@ def home_fallback() -> bool:
             log("home_fallback start via %s raised: %r" % (host, e))
     deadline = time.time() + 300
     while time.time() < deadline:
-        if probe(QWEN1_URL):
+        if qwen_lane_up():
             log("home_fallback: Qwen4 is back after a cold start")
             return True
         time.sleep(5)
@@ -297,7 +347,7 @@ def release_window(reason: str = "explicit") -> dict:
         log("release off raised: %r" % (e,))
     took = round(time.time() - t0, 1)
     res = deepseek_resident()
-    qwen_ok = probe(QWEN1_URL)
+    qwen_ok = qwen_lane_up()
     if res:
         with COND:
             STATE, STATE_SINCE = "open", time.time()

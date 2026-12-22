@@ -1,0 +1,558 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Studio local inference (backend=exo): Qwen4-35B-A3B oQ8e (NO MTP) served by exo single-node on :{{ studio_llm_port }}.
+# Reference recipe: {{ studio_llm_exo_checkout }}/tools_qwen4/run_single_node.sh (branch qwen4-full).
+# OpenAI-compatible on :{{ studio_llm_port }}; model id {{ studio_llm_exo_model_id }}.
+#
+# Usage:
+#   studio-exo-llm.sh              start the lane if it is not already serving (idempotent)
+#   studio-exo-llm.sh --stop       stop the home lane on :{{ studio_llm_port }} (API DELETE /instance, then pid)
+#   studio-exo-llm.sh --health     exit 0 iff the model is listed and a resident runner is Ready/Running
+#   studio-exo-llm.sh --status     print lane state
+#   DRY_RUN=1 studio-exo-llm.sh    preflight + print the plan; touches nothing, makes no network call
+#
+# Env overrides (for tests; production uses the rendered defaults):
+#   API_PORT, ZENOH_PORT, DISCOVERY_PORT, EXO_NAMESPACE, EXO_DIR, LIVE_EXO_DIR, EXO_PY, EXO_MODEL_DIR,
+#   QWEN4_MODEL_ID, EXO_CARD, EXO_DASHBOARD_DIR, EXO_LOG, EXO_PID_FILE, READY_TIMEOUT, DRY_RUN, DRY_RUN_VERIFY_IMPORT
+#
+# Serving env exported to the exo process (rendered from studio_llm_exo_env_all; defaults in roles/studio_llm/defaults):
+#   EXO_OFFLINE=true                 air-gapped: only pre-staged local models, no internet checks/fetches
+#   EXO_SPECULATIVE=0                MTP is a net loss on this lane: never enable the drafter
+#   EXO_ZENOH_NAMESPACE=<namespace>  per-Studio namespace (QWEN4_HOME_S1 / QWEN4_HOME_S2), disjoint from DeepSeek
+#   EXO_DISCOVERY_UNICAST_PEERS=""   single-node: no discovery peers
+#   EXO_DISCOVERY_PEERS=""
+#   EXO_PRIORITY_QUEUE=1             class-aware queue + reserves (X-MLX-Class: interactive|normal|background)
+#   EXO_INTERACTIVE_RESERVE=1        slots background rows may not take
+#   EXO_SHORT_RESERVE=1              slots long background rows may not take
+#   EXO_SMALL_PROMPT_TOKENS=1500     an unlabelled background prompt this short is a short job
+#   EXO_BG_MAX_WAIT_S=25             a background request waiting longer is served next
+#   EXO_DECODE_PER_PREFILL=16        decode steps per prefill chunk while an interactive row is decoding (1 = stock)
+#   EXO_PREFILL_CAP_ACTIVE=512       prefill chunk token cap while an interactive row is decoding
+#   EXO_BG_DECODE_PER_PREFILL=4      decode steps per prefill chunk while only background rows are decoding
+#   EXO_UNLABELED_CLASS=stream       unlabelled: stream=True -> interactive, else background
+#   EXO_QWEN4_TOOL_PARSER=qwen3_coder structured tool_calls (never raw text)
+#   EXO_JIT_ENABLED=0                pinned model only: an unknown model id is a 404, never auto-placed
+#   EXO_MAX_CONCURRENT_REQUESTS={{ studio_llm_exo_max_concurrent }}  slots (measured: 3 streams 101 tok/s, 6 streams 143 tok/s)
+#   PYTHONPATH={{ studio_llm_exo_checkout }}/src:{{ studio_llm_exo_checkout }}/mlx-lm
+#   EXO_DASHBOARD_DIR={{ studio_llm_exo_dashboard_dir }}
+#
+# Guards (same conventions as studio-llm.sh so the watchdog, dsv-mode quiesce/restore and the broker keep working):
+#  * single-flight lock: {{ studio_llm_state_dir }}/studio-llm.lock (a lock whose owner pid is gone is stale)
+#  * hold file: {{ studio_llm_state_dir }}/hold-local-llm stops the lane (dsv-mode, rig guard)
+#  * other-lane guard: refuses to start while the DeepSeek cluster lane (:52415) has a resident instance
+set -u
+export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+PORT="${API_PORT:-{{ studio_llm_port }}}"
+ZENOH_PORT="${ZENOH_PORT:-{{ studio_llm_exo_zenoh_port }}}"
+DISCOVERY_PORT="${DISCOVERY_PORT:-{{ studio_llm_exo_discovery_port }}}"
+NS="${EXO_NAMESPACE:-{{ studio_llm_exo_namespace }}}"
+EXO_DIR="${EXO_DIR:-{{ studio_llm_exo_checkout }}}"
+LIVE_EXO_DIR="${LIVE_EXO_DIR:-{{ studio_llm_exo_live_checkout }}}"
+PY="${EXO_PY:-{{ studio_llm_exo_python }}}"
+MODEL_ID="${QWEN4_MODEL_ID:-{{ studio_llm_exo_model_id }}}"
+MODEL_DIR="${EXO_MODEL_DIR:-{{ studio_llm_exo_model_path }}}"
+MODEL_NORM="$(printf '%s' "$MODEL_ID" | sed 's#/#--#g')"
+CARD="${EXO_CARD:-$EXO_DIR/resources/inference_model_cards/$MODEL_NORM.toml}"
+DASHBOARD_DIR="${EXO_DASHBOARD_DIR:-{{ studio_llm_exo_dashboard_dir }}}"
+API="http://127.0.0.1:$PORT"
+LOG="${EXO_LOG:-{{ studio_llm_log }}}"
+STATE="{{ studio_llm_state_dir }}"
+HOLD="$STATE/hold-local-llm"
+LOCK="$STATE/studio-llm.lock"
+PIDFILE="${EXO_PID_FILE:-$STATE/studio-exo-llm.pid}"
+STAMP="{{ studio_llm_dir }}/run/stamp.json"
+READY_TIMEOUT="${READY_TIMEOUT:-{{ studio_llm_exo_ready_timeout }}}"
+DRY_RUN="${DRY_RUN:-0}"
+PY_STD=/usr/bin/python3
+
+export PYTHONPATH="$EXO_DIR/src:$EXO_DIR/mlx-lm${PYTHONPATH:+:$PYTHONPATH}"
+export EXO_DASHBOARD_DIR="$DASHBOARD_DIR"
+export EXO_ZENOH_NAMESPACE="$NS"
+{% for k, v in studio_llm_exo_env_all | dictsort %}
+export {{ k }}={{ v | quote }}
+{% endfor %}
+
+log() { echo "$(date '+%F %T') studio-exo-llm: $*" >>"$LOG" 2>/dev/null || true; }
+say() { printf '%s\n' "$*"; }
+die() { echo "$(date '+%F %T') studio-exo-llm: ERROR: $*" >&2; log "ERROR: $*"; exit 1; }
+
+usage() {
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# Health: /v1/models lists the model AND /state has an instance for it whose runners are Ready/Running.
+health_check() {
+  "$PY_STD" - "$PORT" "$MODEL_ID" <<'PY'
+import json, sys, urllib.request
+
+port, model_id = sys.argv[1], sys.argv[2]
+base = "http://127.0.0.1:%s" % port
+
+
+def get(path):
+    with urllib.request.urlopen(base + path, timeout=8) as r:
+        if r.status != 200:
+            raise RuntimeError("HTTP %s on %s" % (r.status, path))
+        return json.loads(r.read())
+
+
+try:
+    models = get("/v1/models")
+    state = get("/state")
+except Exception as e:  # noqa: BLE001
+    print("api-down: %s" % e)
+    sys.exit(1)
+
+ids = {m.get("id") for m in (models.get("data") or []) if isinstance(m, dict)}
+if model_id not in ids:
+    print("model-not-listed: %s" % model_id)
+    sys.exit(1)
+
+instances = state.get("instances") or {}
+runners = state.get("runners") or {}
+
+
+def runner_up(v):
+    return isinstance(v, dict) and ("RunnerReady" in v or "RunnerRunning" in v)
+
+
+def instance_info(inst):
+    if not isinstance(inst, dict):
+        return None, []
+    for k in ("MlxRingInstance", "MlxJacclInstance"):
+        body = inst.get(k)
+        if isinstance(body, dict):
+            sa = body.get("shardAssignments") or {}
+            return sa.get("modelId"), list((sa.get("runnerToShard") or {}).keys())
+    return None, []
+
+
+ready = 0
+for inst in instances.values():
+    mid, rids = instance_info(inst)
+    if mid == model_id and rids and all(runner_up(runners.get(r)) for r in rids):
+        ready += 1
+if ready >= 1:
+    print("ready: model=%s instances=%d runners=%d" % (model_id, len(instances), len(runners)))
+    sys.exit(0)
+print("not-ready: model=%s instances=%d runners=%d" % (model_id, len(instances), len(runners)))
+sys.exit(1)
+PY
+}
+
+cmd_health() {
+  local out
+  out=$(health_check 2>&1)
+  rc=$?
+  say "$out"
+  return "$rc"
+}
+
+cmd_status() {
+  local pids out
+  pids=$(pgrep -f "[-]m exo .*--api-port $PORT" 2>/dev/null | tr '\n' ' ')
+  say "backend=exo model=$MODEL_ID api=$API namespace=$NS checkout=$EXO_DIR"
+  say "processes: ${pids:-none}"
+  out=$(health_check 2>&1)
+  say "health: $out"
+  return 0
+}
+
+cmd_stop() {
+  local ids iid n i pids kids alive p
+  ids=$(curl -s -m 5 "$API/state" 2>/dev/null | "$PY_STD" -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: sys.exit(0)
+for iid in (d.get("instances") or {}): print(iid)' 2>/dev/null || true)
+  for iid in $ids; do
+    curl -s -m 30 -X DELETE "$API/instance/$iid" >/dev/null 2>&1 || true
+  done
+  if [ -n "$ids" ]; then
+    i=0
+    while [ "$i" -lt 20 ]; do
+      i=$((i + 1))
+      n=$(curl -s -m 5 "$API/state" 2>/dev/null | "$PY_STD" -c 'import json,sys
+try: print(len(json.load(sys.stdin).get("instances") or {}))
+except Exception: print("x")' 2>/dev/null || echo x)
+      [ "$n" = 0 ] && break
+      sleep 1
+    done
+  fi
+  pids=$(pgrep -f "[-]m exo .*--api-port $PORT" 2>/dev/null || true)
+  if [ -z "$pids" ]; then
+    rm -f "$PIDFILE" 2>/dev/null || true
+    rm -rf "$LOCK" 2>/dev/null || true
+    say "exo home lane: not running"
+    return 0
+  fi
+  kids=""
+  for p in $pids; do kids="$kids $(pgrep -P "$p" 2>/dev/null || true)"; done
+  kill -TERM $pids 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 40 ]; do
+    i=$((i + 1))
+    sleep 1
+    alive=""
+    for p in $pids $kids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+    if [ -z "$alive" ]; then
+      rm -f "$PIDFILE" 2>/dev/null || true
+      rm -rf "$LOCK" 2>/dev/null || true
+      say "exo home lane: stopped after ${i}s"
+      return 0
+    fi
+  done
+  kill -KILL $pids $kids 2>/dev/null || true
+  sleep 2
+  alive=""
+  for p in $pids $kids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+  rm -f "$PIDFILE" 2>/dev/null || true
+  rm -rf "$LOCK" 2>/dev/null || true
+  if [ -n "$alive" ]; then
+    say "exo home lane: STILL RUNNING after SIGKILL:$alive"
+    return 1
+  fi
+  say "exo home lane: killed"
+  return 0
+}
+
+preflight() {
+  local missing="" dash_check
+  [ -d "$EXO_DIR/src/exo" ] || missing="$missing checkout-src"
+  [ -d "$EXO_DIR/mlx-lm/mlx_lm" ] || missing="$missing mlx-lm"
+  [ -f "$CARD" ] || missing="$missing model-card"
+  [ -d "$MODEL_DIR" ] || missing="$missing model-dir"
+  [ -f "$MODEL_DIR/model.safetensors.index.json" ] || missing="$missing model-index"
+  [ -x "$PY" ] || missing="$missing venv-python"
+  case "$DASHBOARD_DIR" in /*) dash_check="$DASHBOARD_DIR" ;; *) dash_check="$HOME/$DASHBOARD_DIR" ;; esac
+  [ -f "$dash_check/index.html" ] || missing="$missing dashboard-build"
+  [ -z "$missing" ] || die "preflight: missing:$missing (EXO_DIR=$EXO_DIR MODEL_DIR=$MODEL_DIR DASHBOARD_DIR=$DASHBOARD_DIR)"
+  if [ "$DRY_RUN" != 1 ] || [ "${DRY_RUN_VERIFY_IMPORT:-0}" = 1 ]; then
+    if ! "$PY" - "$EXO_DIR" <<'PY'
+import sys
+
+exo_dir = sys.argv[1]
+import exo  # noqa: F401
+import mlx_lm  # noqa: F401
+
+if not exo.__file__.startswith(exo_dir):
+    raise SystemExit("exo resolved to %s, expected under %s" % (exo.__file__, exo_dir))
+if not mlx_lm.__file__.startswith(exo_dir):
+    raise SystemExit("mlx_lm resolved to %s, expected under %s" % (mlx_lm.__file__, exo_dir))
+PY
+    then
+      die "preflight: import check failed (PYTHONPATH=$PYTHONPATH)"
+    fi
+  fi
+}
+
+print_plan() {
+  say "EXO_DIR=$EXO_DIR"
+  say "PY=$PY"
+  say "MODEL_ID=$MODEL_ID  (dir: $MODEL_DIR)"
+  say "CARD=$CARD"
+  say "api=$API  zenoh=$ZENOH_PORT  discovery=$DISCOVERY_PORT  namespace=$NS"
+  say "dashboard_dir=$DASHBOARD_DIR  log=$LOG  state=$STATE  timeout=${READY_TIMEOUT}s"
+  say "command: $PY -m exo -v --force-master --offline --api-port $PORT --zenoh-port $ZENOH_PORT --discovery-port $DISCOVERY_PORT --namespace $NS"
+  say "env (serving):"
+  say "  PYTHONPATH=$PYTHONPATH"
+  say "  EXO_DASHBOARD_DIR=$EXO_DASHBOARD_DIR"
+  say "  EXO_ZENOH_NAMESPACE=$EXO_ZENOH_NAMESPACE"
+{% for k, v in studio_llm_exo_env_all | dictsort %}
+  say "  {{ k }}={{ v }}"
+{% endfor %}
+}
+
+case "${1:-}" in
+  --help|-h|help) usage; exit 0 ;;
+  --stop|stop) cmd_stop; exit $? ;;
+  --health|health) cmd_health; exit $? ;;
+  --status|status) cmd_status; exit 0 ;;
+  "") ;;
+  *) echo "usage: $(basename "$0") [--stop|--health|--status|--help]" >&2; exit 2 ;;
+esac
+
+if [ "$DRY_RUN" = 1 ]; then
+  preflight
+  print_plan
+  say "DRY_RUN=1: preflight passed; not launching exo, creating an instance or touching the network."
+  exit 0
+fi
+
+mkdir -p "$STATE" 2>/dev/null || true
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+
+if ! mkdir "$LOCK" 2>/dev/null; then
+  owner=$(cat "$LOCK/pid" 2>/dev/null || true)
+  if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null && ps -o command= -p "$owner" 2>/dev/null | grep -qE 'mlx_vlm\.server|studio-llm\.sh|studio-exo-llm\.sh'; then
+    log "another start is in flight - exiting"
+    exit 0
+  fi
+  log "stale lock (owner ${owner:-unknown} is gone) - taking it over"
+  rm -rf "$LOCK"
+  mkdir "$LOCK" 2>/dev/null || { log "another start is in flight - exiting"; exit 0; }
+fi
+echo $$ >"$LOCK/pid"
+trap 'rm -rf "$LOCK"' EXIT INT TERM
+
+if [ -f "$HOLD" ]; then
+  log "hold file present - not starting"
+  exit 0
+fi
+
+{% if studio_llm_rig_guard | bool %}
+# rig-first: never start next to a game rig. An unreadable check counts as "rig present".
+if [ -f "$STATE/rig-hold" ]; then
+  log "rig-hold present - not starting"
+  exit 0
+fi
+tick_age=$(( $(date +%s) - $(stat -f %m "$STATE/rig-guard-tick" 2>/dev/null || echo 0) ))
+if [ "$tick_age" -gt {{ studio_llm_rig_guard_max_tick_age }} ]; then
+  log "rig guard is not ticking (last tick ${tick_age}s ago) - not starting"
+  exit 0
+fi
+if ! rigwhy=$("{{ studio_llm_bin_dir }}/studio-llm-rig-check.sh" 2>&1); then
+  log "rig signal ($rigwhy) - not starting"
+  exit 0
+fi
+
+{% endif %}
+# Already serving with a resident, ready instance?  (exo's /v1/models answers before the model is loaded.)
+if _h=$(health_check 2>&1); then
+  log "already serving ($_h)"
+  exit 0
+fi
+
+# An exo API on this port with no ready instance (a previous start died before placing the instance): attach to it
+# instead of starting a second process. Any other process on the port is left alone.
+ATTACH=0
+if curl -sf -m 5 "$API/state" >/dev/null 2>&1; then
+  ATTACH=1
+  log "exo API already answers on :$PORT with no ready instance - attaching to place the instance"
+elif /usr/sbin/lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  log "something else is listening on :$PORT - not starting"
+  exit 0
+elif pgrep -f "[-]m exo .*--api-port $PORT" >/dev/null 2>&1; then
+  log "a home exo process for :$PORT exists but its API does not answer yet - not starting another"
+  exit 0
+fi
+
+# The DeepSeek multi-node lane owns the GPU iff it has a RESIDENT INSTANCE (its /state lists one) or listens on its
+# non-API ports. Its API process may stay warm between DeepSeek windows with ZERO instances.
+if /usr/sbin/lsof -nP -iTCP:{{ studio_llm_other_lane_ports | join(' -iTCP:') }} -sTCP:LISTEN >/dev/null 2>&1; then
+  _resident=$(/usr/bin/curl -s -m 4 http://127.0.0.1:52415/state 2>/dev/null | /usr/bin/python3 -c 'import json,sys
+try: print(len(json.load(sys.stdin).get("instances",{})))
+except Exception: print("unknown")' 2>/dev/null)
+  if [ "${_resident:-unknown}" != "0" ]; then
+    log "multi-node lane active - not starting local model"
+    exit 0
+  fi
+fi
+
+if [ "$(/usr/sbin/sysctl -n iogpu.wired_limit_mb)" != "{{ studio_llm_wired_limit_mb }}" ]; then
+  sudo -n /usr/sbin/sysctl iogpu.wired_limit_mb={{ studio_llm_wired_limit_mb }} || echo "WARN: could not set wired limit" >&2
+fi
+
+preflight
+
+if [ ! -f "$EXO_DIR/mlx-lm/mlx_lm/_version.py" ]; then
+  mkdir -p "$EXO_DIR/mlx-lm/mlx_lm"
+  printf "__version__ = '20261017.dev111+gce493bceb'\n" >"$EXO_DIR/mlx-lm/mlx_lm/_version.py"
+fi
+
+# stamp: what this process was started from, so the read-only verify can compare it with the desired state
+mkdir -p "{{ studio_llm_dir }}/run"
+cat >"$STAMP" <<STAMP
+{"started":"$(date '+%F %T')","backend":"exo","model_id":"$MODEL_ID","model_dir":"$MODEL_DIR","exo_git":"$(git -C "$EXO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)","env_sha":"{{ studio_llm_exo_env_sha }}","max_concurrent":{{ studio_llm_exo_max_concurrent }},"api_port":$PORT,"zenoh_port":$ZENOH_PORT,"discovery_port":$DISCOVERY_PORT,"namespace":"$NS"}
+STAMP
+
+EXO_PID=0
+if [ "$ATTACH" = 0 ]; then
+  : >>"$LOG"
+  nohup "$PY" -m exo -v --force-master --offline \
+    --api-port "$PORT" --zenoh-port "$ZENOH_PORT" --discovery-port "$DISCOVERY_PORT" \
+    --namespace "$NS" >>"$LOG" 2>&1 </dev/null &
+  EXO_PID=$!
+  echo "$EXO_PID" >"$PIDFILE"
+  log "launched exo pid $EXO_PID (api :$PORT zenoh :$ZENOH_PORT discovery :$DISCOVERY_PORT namespace $NS)"
+else
+  log "attaching to exo already listening on :$PORT"
+fi
+
+# Wait for the node to join, ask for a 1-node placement (retrying while the node reports its memory), create the
+# instance, wait for the runner to be Ready, and verify /v1/models lists the model.
+"$PY_STD" - "$PORT" "$MODEL_ID" "$READY_TIMEOUT" "$EXO_PID" <<'PY' 2>&1 | while IFS= read -r _line; do log "$_line"; done
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+port, model_id, timeout, exo_pid = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+base = "http://127.0.0.1:%s" % port
+deadline = time.time() + timeout
+
+
+def out(msg):
+    print(msg, flush=True)
+
+
+def child_alive():
+    if exo_pid <= 0:
+        return True
+    try:
+        os.kill(exo_pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def request(method, path, body=None, req_timeout=10):
+    data = body.encode() if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(base + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=req_timeout) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read().decode()
+        except Exception:  # noqa: BLE001
+            raw = ""
+        return e.code, raw
+
+
+def get_json(path, req_timeout=5):
+    try:
+        code, raw = request("GET", path, req_timeout=req_timeout)
+        if code != 200:
+            return None
+        return json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def instance_infos(state):
+    for inst in (state.get("instances") or {}).values():
+        if not isinstance(inst, dict):
+            continue
+        for k in ("MlxRingInstance", "MlxJacclInstance"):
+            body = inst.get(k)
+            if isinstance(body, dict):
+                sa = body.get("shardAssignments") or {}
+                yield sa.get("modelId"), list((sa.get("runnerToShard") or {}).keys())
+
+
+def has_instance(state):
+    return any(mid == model_id for mid, _rids in instance_infos(state))
+
+
+out("waiting for the exo node to join (api %s)" % base)
+while time.time() < deadline:
+    if not child_alive():
+        raise SystemExit("exo process exited before the node reported")
+    st = get_json("/state")
+    if st:
+        nodes = len((st.get("topology") or {}).get("nodes") or [])
+        idents = len(st.get("nodeIdentities") or {})
+        if nodes >= 1 and idents >= 1:
+            out("cluster healthy: nodes=%d identities=%d" % (nodes, idents))
+            break
+    time.sleep(2)
+else:
+    raise SystemExit("cluster did not stabilize within %ds" % timeout)
+
+st = get_json("/state") or {}
+if not has_instance(st):
+    while True:
+        if time.time() > deadline:
+            raise SystemExit("placement did not succeed within %ds" % timeout)
+        if not child_alive():
+            raise SystemExit("exo process exited during placement")
+        query = urllib.parse.urlencode({
+            "model_id": model_id,
+            "sharding": "Pipeline",
+            "instance_meta": "MlxRing",
+            "min_nodes": "1",
+        })
+        code, raw = request("GET", "/instance/placement?" + query, req_timeout=20)
+        if code == 200:
+            try:
+                placement = json.loads(raw)
+            except Exception as e:  # noqa: BLE001
+                raise SystemExit("bad placement JSON: %s" % e)
+            ccode, craw = request("POST", "/instance", body=json.dumps({"instance": placement}), req_timeout=30)
+            if 200 <= ccode < 300:
+                out("instance created: %s" % craw[:200])
+                break
+            st2 = get_json("/state")
+            if st2 and has_instance(st2):
+                out("instance appeared after HTTP %s; continuing" % ccode)
+                break
+            raise SystemExit("POST /instance failed (HTTP %s): %s" % (ccode, craw[:300]))
+        detail = raw
+        try:
+            detail = json.loads(raw).get("detail", raw)
+        except Exception:  # noqa: BLE001
+            pass
+        detail_s = str(detail)
+        if "Waiting for the nodes to report their memory" in detail_s or code in (500, 502, 503):
+            out("placement not ready yet (HTTP %s): %s" % (code, detail_s[:160]))
+            time.sleep(2)
+            continue
+        raise SystemExit("placement failed (HTTP %s): %s" % (code, detail_s[:300]))
+else:
+    out("instance for %s already present; waiting for the runner" % model_id)
+
+while time.time() < deadline:
+    if not child_alive():
+        raise SystemExit("exo process exited while loading the model")
+    st = get_json("/state")
+    if st:
+        runners = st.get("runners") or {}
+        ready = 0
+        failed = ""
+        total = 0
+        for mid, rids in instance_infos(st):
+            if mid != model_id:
+                continue
+            for rid in rids:
+                total += 1
+                status = runners.get(rid)
+                if isinstance(status, dict):
+                    if "RunnerFailed" in status:
+                        failed = str((status.get("RunnerFailed") or {}).get("errorMessage") or "runner failed")
+                    elif "RunnerReady" in status or "RunnerRunning" in status:
+                        ready += 1
+        if failed:
+            raise SystemExit("runner failed: %s" % failed[:300])
+        if ready >= 1:
+            out("runner READY (%d/%d)" % (ready, max(total, 1)))
+            break
+    time.sleep(2)
+else:
+    raise SystemExit("runner did not become Ready within %ds" % timeout)
+
+models = None
+for _ in range(15):
+    models = get_json("/v1/models")
+    if models and any(m.get("id") == model_id for m in (models.get("data") or []) if isinstance(m, dict)):
+        out("verified /v1/models lists %s" % model_id)
+        break
+    time.sleep(2)
+else:
+    raise SystemExit("/v1/models does not list %s" % model_id)
+
+out("ready on %s (model %s)" % (base, model_id))
+PY
+rc=${PIPESTATUS[0]}
+if [ "$rc" != 0 ]; then
+  log "start failed (exo pid ${EXO_PID}; see $LOG)"
+  exit 1
+fi
+
+log "ready: model $MODEL_ID on $API (exo single-node, no MTP)"
+say "exo home lane ready: model $MODEL_ID at $API"
+exit 0

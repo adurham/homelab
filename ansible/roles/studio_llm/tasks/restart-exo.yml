@@ -1,0 +1,106 @@
+---
+# Restart the exo-backend lane at a quiet moment, and roll back to the previous launcher/canary/release if it does not come up healthy.
+# The rollback target was captured at the top of main.yml, BEFORE this play templated the new launcher and canary.
+- name: Keep the previous run stamp
+  ansible.builtin.shell: |
+    cp -p {{ studio_llm_dir }}/run/stamp.json {{ studio_llm_dir }}/run/stamp.prev.json 2>/dev/null || true
+  changed_when: false
+
+- name: Wait for the lane to go quiet (log silent for 5s, up to 3 min), then stop the exo lane
+  ansible.builtin.shell: |
+    set -u
+    set -o pipefail
+    LOGF={{ studio_llm_log }}
+    for i in $(seq 1 36); do a=$(stat -f %z "$LOGF"); sleep 5; b=$(stat -f %z "$LOGF"); [ "$a" = "$b" ] && break; done
+    /bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --stop >>"$LOGF" 2>&1 || true
+    for i in $(seq 1 60); do pgrep -f "[-]m exo .*--api-port {{ studio_llm_port }}" >/dev/null || break; sleep 1; done
+    pgrep -f "[-]m exo .*--api-port {{ studio_llm_port }}" >/dev/null && { pkill -9 -f "[-]m exo .*--api-port {{ studio_llm_port }}"; sleep 3; }
+    rm -f {{ studio_llm_state_dir }}/studio-exo-llm.pid
+    for i in $(seq 1 30); do f=$(memory_pressure | awk '/free percentage/ {gsub("%","",$5); print $5}'); [ "${f:-0}" -ge 85 ] && break; sleep 2; done
+    rm -rf {{ studio_llm_state_dir }}/studio-llm.lock
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+# The exo backend serves the .REAL weights directory directly: no offload-view swap/unswap step here.
+
+- name: Start the lane
+  ansible.builtin.shell: |
+    nohup /bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh >> {{ studio_llm_user_home }}/Library/Logs/studio-llm.cron.log 2>&1 &
+  changed_when: true
+
+- name: Wait for ready
+  ansible.builtin.shell: |
+    for i in $(seq 1 200); do
+      if out=$(/bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --health 2>&1); then echo "$out"; exit 0; fi
+      sleep 3
+    done
+    echo "not ready: $out"; exit 1
+  args:
+    executable: /bin/bash
+  register: studio_llm_ready
+  changed_when: false
+  failed_when: false
+
+- name: Warm up (the first requests after a restart run slow while kernels compile)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ studio_llm_port }}/v1/chat/completions"
+    method: POST
+    body_format: json
+    body:
+      model: "{{ studio_llm_exo_model_id }}"
+      max_tokens: 300
+      temperature: 0
+      reasoning_effort: "none"
+      messages: [{role: user, content: "Write a Python function that merges two sorted lists, with a docstring and 3 doctests. Output only code."}]
+    timeout: 180
+  loop: [1, 2, 3, 4]
+  when: studio_llm_ready.rc | default(1) == 0
+  failed_when: false
+
+- name: Reset the verify result (a stale 'pass' from earlier in this run must not count)
+  ansible.builtin.set_fact:
+    studio_llm_post_summary: ""
+
+- name: Post-restart verify (the result is recorded; a failure triggers the rollback below instead of aborting the play)
+  ansible.builtin.include_tasks: verify-exo.yml
+  vars:
+    studio_llm_verify_quiet: true
+
+- name: Did the restarted lane pass every check?
+  ansible.builtin.set_fact:
+    studio_llm_restart_healthy: "{{ studio_llm_post_summary == 'pass' }}"
+
+- name: Roll back if the restarted lane is not healthy
+  when: not (studio_llm_restart_healthy | bool)
+  block:
+    - name: Roll back launcher, canary and release
+      ansible.builtin.shell: |
+        /bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --stop >>{{ studio_llm_log }} 2>&1 || true
+        pkill -f "[-]m exo .*--api-port {{ studio_llm_port }}" || true
+        for i in $(seq 1 60); do pgrep -f "[-]m exo .*--api-port {{ studio_llm_port }}" >/dev/null || break; sleep 1; done
+        pgrep -f "[-]m exo .*--api-port {{ studio_llm_port }}" >/dev/null && { pkill -9 -f "[-]m exo .*--api-port {{ studio_llm_port }}"; sleep 3; }
+        rm -f {{ studio_llm_state_dir }}/studio-exo-llm.pid
+        [ -f {{ studio_llm_bin_dir }}/studio-llm.sh.prev ] && cp -p {{ studio_llm_bin_dir }}/studio-llm.sh.prev {{ studio_llm_bin_dir }}/studio-llm.sh
+        [ -f {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev ] && cp -p {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev {{ studio_llm_bin_dir }}/studio-llm-canary.sh
+        {% if studio_llm_prev_release.stdout | length > 0 %}ln -sfn {{ studio_llm_prev_release.stdout }} {{ studio_llm_dir }}/current{% endif %}
+
+        rm -rf {{ studio_llm_state_dir }}/studio-llm.lock
+        nohup /bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh >> {{ studio_llm_user_home }}/Library/Logs/studio-llm.cron.log 2>&1 &
+      changed_when: true
+    - name: Is the rolled-back lane serving again?
+      ansible.builtin.shell: |
+        for i in $(seq 1 90); do
+          if curl -s -m 5 "http://127.0.0.1:{{ studio_llm_port }}/health" 2>/dev/null | grep -q '"model_ready"[[:space:]]*:[[:space:]]*true'; then echo fork-ready; exit 0; fi
+          if /bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --health >/dev/null 2>&1; then echo exo-ready; exit 0; fi
+          sleep 3
+        done
+        echo not-ready; exit 1
+      args:
+        executable: /bin/bash
+      register: studio_llm_rb_ready
+      changed_when: false
+      failed_when: false
+    - name: Fail loudly
+      ansible.builtin.fail:
+        msg: "The restarted exo lane was not healthy; rolled back to the previous launcher, canary and release (serving again: {{ studio_llm_rb_ready.stdout | default('unknown') }}). Read {{ studio_llm_log }}."

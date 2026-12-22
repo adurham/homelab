@@ -8,7 +8,12 @@ Default (no args): LOCAL -> CLOUD for every task in TASKS (what the broker calls
 Each aux block is rewritten textually (comments and order elsewhere survive); the new file is parsed with
 yaml.safe_load and must equal "old doc with only these task blocks' route keys changed", and only then written.
 Local blocks carry a fallback_chain (the task's old cloud route) so a Qwen4 hiccup falls back to cloud on its own;
-the pinned cloud blocks carry none. Run with /usr/bin/python3 (PyYAML)."""
+the pinned cloud blocks carry none. Run with /usr/bin/python3 (PyYAML).
+
+The local model id is the exo home lane's id (mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL). wire_exo_home.py migrates
+the config from the old fork model path to it in the cutover window; --revert rewrites local blocks to this id (so
+run wire_exo_home.py before a revert that must match a running exo lane). AUX_PIN_QWEN_MODEL overrides it (tests).
+"""
 import copy
 import os
 import sys
@@ -16,7 +21,7 @@ import sys
 import yaml
 
 P = os.path.expanduser("~/.hermes/config.yaml")
-QWEN = "/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp"
+QWEN = os.environ.get("AUX_PIN_QWEN_MODEL", "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL")
 S1 = ("studio-mlx", "http://100.91.246.26:52600/v1")
 S2 = ("studio-mlx-2", "http://100.66.38.13:52600/v1")
 OLLAMA = "https://ollama.com/v1"

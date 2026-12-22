@@ -66,8 +66,7 @@ for n in 1 2; do start_q4 "$n"; done
 gen_ok() { # one real 8-token generation on the Qwen4 lane of Studio N, naming the model the lane is pinned to
   # (a wrong name is a logged HTTP 404 that the lane report counts and alerts on: never probe with a placeholder id)
   local mid body
-  if [ "$1" = 1 ]; then mid=$(curl -s -m 10 "http://$S1_IP:$Q4_PORT/v1/models" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null)
-  else mid=$(s2 "curl -s -m 10 http://127.0.0.1:$Q4_PORT/v1/models" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null); fi
+  mid=$(q4_model_id "$1")
   [ -n "$mid" ] || return 1
   body="{\"model\":\"$mid\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK.\"}],\"max_tokens\":8,\"temperature\":0}"
   if [ "$1" = 1 ]; then curl -s -m 90 -H 'Content-Type: application/json' -d "$body" "http://$S1_IP:$Q4_PORT/v1/chat/completions" 2>/dev/null | grep -q '"choices"'

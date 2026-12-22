@@ -7,6 +7,9 @@
 #   ansible-playbook ansible/deploy_studio_llm.yml --check --diff
 #   # restart at a quiet moment with automatic rollback (only when the report says a restart is needed):
 #   ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_do_restart=true --limit studio-1
+#   # exo backend (prepared, default stays fork; see roles/studio_llm/README.md):
+#   ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_backend=exo --check --diff
+#   ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_backend=exo -e studio_llm_do_restart=true --limit studio-1
 #
 # No root step is needed. The wired-memory limit survives reboots because the launcher re-applies it on every start through the
 # NOPASSWD sudoers rule both Studios already carry for exactly `/usr/sbin/sysctl iogpu.wired_limit_mb=120000` (verify.yml checks the rule

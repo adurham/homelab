@@ -38,7 +38,7 @@ done
 for n in 1 2; do
   for try in 1 2 3; do
     log "  Studio $n: $(on "$n" 'bash ~/exo-r1-traces/bin/stop_qwen4.sh' 2>&1 | tail -1)"
-    left=$(on "$n" 'pgrep -f "[m]lx_vlm.server.*52600" | wc -l | tr -d " "')
+    left=$(on "$n" '{ pgrep -f "[m]lx_vlm.server.*52600" || true; pgrep -f "[-]m exo .*--api-port 52600" || true; } | wc -l | tr -d " "')
     [ "${left:-1}" = 0 ] && break      # empty answer (ssh failed) counts as "still running": try again
     log "  Studio $n: the Qwen4 server is still there after attempt $try; retrying"; sleep 5
   done
