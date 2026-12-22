@@ -1,8 +1,10 @@
 #!/bin/bash
-# Stop the Qwen4 home lane's server on this Studio (pid-based; the pgrep patterns are bracketed so they cannot match themselves).
-# Handles both backends on :52600: the fork's mlx_vlm.server and the exo single-node lane (python -m exo ... --api-port 52600).
-# For exo: ask the API to delete resident instances first (clean unload), then SIGTERM, wait up to 40 s, then SIGKILL.
-# Never touches the DeepSeek cluster lane (python -m exo on :52415, which has no --api-port 52600). Prints what happened.
+# Stop this node's Qwen4 home-cluster server on this Studio (pid-based; the pgrep patterns are bracketed so they cannot match
+# themselves). Handles both backends on :52600: the fork's mlx_vlm.server and the exo cluster node (python -m exo ...
+# --api-port 52600; the Studio 1 master runs the API, the Studio 2 worker has --no-api but keeps --api-port in argv so
+# the pattern matches it too). On the master: ask the API to delete resident instances first (clean unload), then SIGTERM,
+# wait up to 40 s, then SIGKILL. Never touches the DeepSeek cluster lane (python -m exo on :52415, which has no --api-port
+# 52600). Prints what happened.
 pat_fork='[m]lx_vlm.server.*52600'
 pat_exo='[-]m exo .*--api-port 52600'
 API=http://127.0.0.1:52600

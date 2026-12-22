@@ -2,11 +2,15 @@
 """Studio local-LLM lane probe: a COLLECTOR, not an alerter (alerts live in Grafana). Runs every minute on amd-workstation, the only box that
 can reach the Studios' tailnet addresses (vm-01 cannot), and writes one node_exporter textfile for VictoriaMetrics.
 
-Dual backend (the lane on :52600 is either the mlx_vlm fork or exo single-node; detected over HTTP on every poll):
-  fork  GET /health returns 200 JSON with model_ready; up = model_ready.
-  exo   GET /state returns the exo state JSON (fork has no /state: 404); GET /v1/models lists the pinned model id and
-        the resident instance for EXO_MODEL_ID in /state has every runner RunnerReady/RunnerRunning; up = both.
-        exo counters come from exo's own Prometheus endpoint GET /metrics (exo_generation_requests_total,
+Dual backend (the lane on :52600 is either the mlx_vlm fork or the exo CLUSTER; detected over HTTP on every poll):
+  fork  GET /health returns 200 JSON with model_ready; up = model_ready (per node).
+  exo   ONE 2-node exo cluster behind the Studio 1 master API (Studio 2 is a --no-api worker): GET /state + /v1/models
+        + /metrics are read ONCE from the master (NODES[0] / LANE_PROBE_MASTER_URL). Cluster ready = the pinned model id
+        is listed and the master /state has >=2 ready instances (every runner RunnerReady/RunnerRunning) on >=2 distinct
+        nodes. Per node, up = cluster_ready AND that node's ssh state shows its exo process running (server_procs > 0):
+        the worker has no API of its own, so its up must not depend on a local listener. backend/http_ok/model_listed/
+        exo_* are cluster-wide values from the master API, repeated on each node label (existing metric names/contract
+        unchanged). exo counters come from the master's Prometheus endpoint GET /metrics (exo_generation_requests_total,
         exo_chunk_events_total{kind=ErrorChunk}, exo_tool_call_parse_failures_total).
 
 Per node it takes ONE ssh state read plus the HTTP reads and reports:
@@ -54,6 +58,9 @@ NODES = [
 MISSING = 999999
 # The pinned model id from roles/studio_llm/defaults (studio_llm_exo_model_id); the launcher's --health requires the same id.
 EXO_MODEL_ID = os.environ.get("LANE_PROBE_EXO_MODEL_ID", "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL")
+# Cluster readiness: the 2-node home cluster has one ready instance per Studio on distinct nodes.
+EXO_MIN_INSTANCES = int(os.environ.get("LANE_PROBE_EXO_MIN_INSTANCES", "2"))
+EXO_MIN_NODES = int(os.environ.get("LANE_PROBE_EXO_MIN_NODES", "2"))
 BACKEND_CODE = {None: 0, "fork": 1, "exo": 2}
 GENERATION_TASK_KEYS = ("TextGeneration", "ImageGeneration", "ImageEdits")
 
@@ -180,7 +187,7 @@ def prom_sum(metrics, name, **want_labels):
 
 
 def exo_instance_infos(inst):
-    """Yield (model_id, [runner_id, ...]) for one /state instance (tagged MlxRingInstance/MlxJacclInstance or untagged)."""
+    """Yield (model_id, [runner_id, ...], node_ids) for one /state instance (tagged MlxRingInstance/MlxJacclInstance or untagged)."""
     if not isinstance(inst, dict):
         return
     body = None
@@ -198,7 +205,9 @@ def exo_instance_infos(inst):
     model_id = assignments.get("modelId") or assignments.get("model_id")
     runner_map = assignments.get("runnerToShard") or assignments.get("runner_to_shard") or {}
     runner_ids = list(runner_map.keys()) if isinstance(runner_map, dict) else []
-    yield model_id, runner_ids
+    node_map = assignments.get("nodeToRunner") or assignments.get("node_to_runner") or {}
+    node_ids = set(node_map.keys()) if isinstance(node_map, dict) else set()
+    yield model_id, runner_ids, node_ids
 
 
 def runner_up(status):
@@ -242,11 +251,13 @@ def read_exo(ip, port, state):
     if not isinstance(runners, dict):
         runners = {}
     ready_instance = False
+    ready_instances = 0
+    ready_nodes = set()
     runners_ready = 0
     runners_total = 0
     runners_failed = 0
-    for inst in instances.values():
-        for model_id, runner_ids in exo_instance_infos(inst):
+    for iid, inst in instances.items():
+        for model_id, runner_ids, node_ids in exo_instance_infos(inst):
             if model_id != EXO_MODEL_ID:
                 continue
             runners_total += len(runner_ids)
@@ -258,14 +269,24 @@ def read_exo(ip, port, state):
                     runners_failed += 1
             if runner_ids and all(runner_up(runners.get(r)) for r in runner_ids):
                 ready_instance = True
+                ready_instances += 1
+                ready_nodes |= (node_ids or {"inst:%s" % iid})
 
     model_listed = 1 if EXO_MODEL_ID in model_ids else 0
+    cluster_ready = bool(
+        model_listed
+        and ready_instance
+        and ready_instances >= EXO_MIN_INSTANCES
+        and len(ready_nodes) >= EXO_MIN_NODES
+    )
     result = {
         "backend": "exo",
         "http_ok": 1,
-        "up": 1 if (model_listed and ready_instance) else 0,
+        "up": 1 if cluster_ready else 0,
         "model_listed": model_listed,
         "exo_instances": len(instances),
+        "exo_ready_instances": ready_instances,
+        "exo_ready_nodes": len(ready_nodes),
         "exo_runners_ready": runners_ready,
         "exo_runners_total": runners_total,
         "exo_runners_failed": runners_failed,
@@ -438,14 +459,20 @@ def probe_hermes_local_health(window_s=900):
     return broken_warnings, at_cap_failures
 
 
-def probe(node, prev_cache=None):
+def probe(node, prev_cache=None, cluster_lane=None):
     name, host, ip, guard = node
-    lane = read_lane(ip)
+    # One master API for the exo cluster: every node derives exo readiness from the master lane; per-node up still
+    # requires this node's own ssh state to show its exo process running (the worker has --no-api, no local listener).
+    lane = dict(cluster_lane) if cluster_lane is not None else read_lane(ip)
     backend = lane.get("backend")
     state = read_state(host)
+    up_value = lane.get("up", 0)
+    if cluster_lane is not None:
+        proc_up = 1 if (state is not None and state.get("procs", 0) > 0) else 0
+        up_value = 1 if (up_value == 1 and proc_up) else 0
     rows = [
         ("http_ok", lane.get("http_ok", 0)),
-        ("up", lane.get("up", 0)),
+        ("up", up_value),
         ("ssh_ok", 0 if state is None else 1),
         ("guard_expected", guard),
         ("backend", BACKEND_CODE.get(backend, 0)),
@@ -538,15 +565,16 @@ HELP = {
     ),
     "up": (
         "gauge",
-        "1 when the lane reports a ready model: fork /health model_ready; exo /v1/models lists the pinned model id AND "
-        "/state has a resident instance for it whose runners are all Ready/Running.",
+        "1 when the lane reports a ready model: fork /health model_ready; exo cluster: master /v1/models lists the pinned "
+        "model id AND master /state has >=2 ready instances on >=2 distinct nodes AND this node's ssh state shows its exo "
+        "process running (worker Studio 2 is --no-api; its up comes from the master /state, not a local listener).",
     ),
     "ssh_ok": (
         "gauge",
         "1 when the Mac's rig/guard state could be read over ssh (0: the Mac is unreachable, which is not the same as the server being down).",
     ),
     "guard_expected": ("gauge", "1 when a rig-first guard runs on this node and its heartbeat must be fresh."),
-    "backend": ("gauge", "Backend serving :52600 as detected over HTTP: 0 unknown/unreachable, 1 fork (/health), 2 exo (/state)."),
+    "backend": ("gauge", "Backend detected over HTTP at the single master API (NODES[0]): 0 unknown/unreachable, 1 fork (/health), 2 exo cluster (/state on the Studio 1 master)."),
     "rig_hold": ("gauge", "1 while rig-hold exists: a game rig keeps the lane off on purpose."),
     "hold_local": ("gauge", "1 while hold-local-llm exists: the lane is switched off by hand/ansible."),
     "lane_held": (
@@ -582,10 +610,10 @@ HELP = {
         "gauge",
         "Exo only: 1 when /v1/models lists the pinned exo model id (mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL).",
     ),
-    "exo_instances": ("gauge", "Exo only: resident instances in /state."),
-    "exo_runners_ready": ("gauge", "Exo only: runners of the pinned model's instance(s) in RunnerReady or RunnerRunning."),
-    "exo_runners_total": ("gauge", "Exo only: runners assigned to the pinned model's instance(s) in /state."),
-    "exo_runners_failed": ("gauge", "Exo only: runners of the pinned model's instance(s) in RunnerFailed."),
+    "exo_instances": ("gauge", "Exo only, cluster-wide from the master /state: resident instances (2 on the 2-node home cluster)."),
+    "exo_runners_ready": ("gauge", "Exo only, cluster-wide: runners of the pinned model's instance(s) in RunnerReady or RunnerRunning."),
+    "exo_runners_total": ("gauge", "Exo only, cluster-wide: runners assigned to the pinned model's instance(s) in /state."),
+    "exo_runners_failed": ("gauge", "Exo only, cluster-wide: runners of the pinned model's instance(s) in RunnerFailed."),
     "exo_requests_total": (
         "counter",
         "Exo only: sum of exo_generation_requests_total from exo /metrics (text generations that reached a finish state, "
@@ -636,6 +664,17 @@ def render(results, fleet_rows=()):
     return "\n".join(out) + "\n"
 
 
+def master_endpoint(nodes):
+    """(ip, port) of the single master API for the exo cluster (LANE_PROBE_MASTER_URL or the first node)."""
+    url = os.environ.get("LANE_PROBE_MASTER_URL")
+    if url:
+        from urllib.parse import urlsplit
+
+        u = urlsplit(url if "://" in url else "http://" + url)
+        return u.hostname or nodes[0][2], u.port or PORT
+    return nodes[0][2], PORT
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prom", default=PROM)
@@ -645,8 +684,13 @@ def main():
         [tuple(n) for n in json.loads(os.environ["LANE_PROBE_NODES"])] if os.environ.get("LANE_PROBE_NODES") else NODES
     )
     cache = _load_cache()
+    master_ip, master_port = master_endpoint(nodes)
+    master_lane = read_lane(master_ip) if master_port == PORT else read_lane(master_ip, master_port)
+    # One master API for the exo cluster: when the master answers as exo, every node shares that lane's cluster
+    # readiness; per-node probe() then ANDs in the local ssh procs (worker studio-2 has --no-api).
+    cluster_lane = master_lane if master_lane.get("backend") == "exo" else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes)) as pool:
-        raw_results = list(pool.map(lambda n: probe(n, cache), nodes))
+        raw_results = list(pool.map(lambda n: probe(n, cache, cluster_lane), nodes))
     results = []
     new_cache = dict(cache)
     for name, rows, centry in raw_results:

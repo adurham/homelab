@@ -1,10 +1,11 @@
 #!/bin/bash
 # {{ ansible_managed }}
-# Liveness + generation canary for the Studio local lane (backend=exo).
-#  * /state must show a resident instance for the pinned model with a Ready/Running runner, and /v1/models must list it.
-#    /v1/models alone proves only that the API process is up: exo answers it before the model is loaded.
+# Liveness + generation canary for the Studio local lane (backend=exo, 2-node cluster).
+#  * health is the launcher --health: master API /state must show the pinned model with the expected ready instances on
+#    distinct nodes and /v1/models must list it (on the worker the local exo process must also be alive). /v1/models alone
+#    proves only that the API process is up: exo answers it before the model is loaded.
 #  * a GENERATION probe queues behind live work and can time out on a healthy server, so it only runs when the lane
-#    has been idle for IDLE_SECS.
+#    has been idle for IDLE_SECS. On the worker it targets the master API (the worker has --no-api).
 export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 LOG="{{ studio_llm_log }}"
 IDLE_SECS=${IDLE_SECS:-{{ studio_llm_canary_idle_secs }}}
@@ -47,7 +48,7 @@ fi
 
 TOK=$(/usr/bin/python3 - <<'PY' 2>/dev/null
 import json, urllib.request
-r = urllib.request.Request("http://127.0.0.1:{{ studio_llm_port }}/v1/chat/completions",
+r = urllib.request.Request("{{ (studio_llm_exo_master_api if studio_llm_exo_role == 'worker' else 'http://127.0.0.1:' ~ studio_llm_port) }}/v1/chat/completions",
     data=json.dumps({"model": "{{ studio_llm_exo_model_id }}",
                      "messages": [{"role": "user", "content": "Say OK"}],
                      "max_tokens": 2, "temperature": 0, "reasoning_effort": "none"}).encode(),

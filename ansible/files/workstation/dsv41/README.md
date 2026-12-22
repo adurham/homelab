@@ -15,7 +15,7 @@ this directory is canonical — edit here, commit, deploy with `install.sh`.
 | `aux_pin.py` | pin `background_review` / `memory_extraction` to hosted DeepSeek while Qwen4 is paused (`--revert` restores byte for byte) |
 | `m0/` | what `dsv_mode.sh` sources and pushes: `r1_env.sh`, `r1_quiesce.sh`, `r1_launch.sh`, `r1_restore.sh`, `r1_rigwatch.sh`, `r1_ping.py`, `r1_replay.py`, `stream_probe.py`, `stream_compare.py`, `piecrust_edit.npz` (uncensor hook), `remote/` (helpers scp'd to both Studios) |
 | `depth/dsv_deadline.py` | seconds left on the cap (`extend_deadman.sh` prints it) |
-| `ops/` | guarded per-task helpers: `mem_snapshot.sh`, `disk_inspect.sh`, `qwen_inventory.sh`, `rm_old_qwen.sh`, `rm_repack.sh`, `tap_archive.sh`, `drafter_to_vault.sh`, `nocache_cat.py`, `wire_exo_home.py` |
+| `ops/` | guarded per-task helpers: `mem_snapshot.sh`, `disk_inspect.sh`, `qwen_inventory.sh`, `rm_old_qwen.sh`, `rm_repack.sh`, `tap_archive.sh`, `drafter_to_vault.sh`, `nocache_cat.py`, `wire_exo_cluster.py` (cluster cutover, supersedes `wire_exo_home.py`), `wire_exo_home.py` |
 | `bin/s1` | ssh wrapper for Studio 1 (`~/.hermes/bin/s1`; `extend_deadman.sh` runs it) |
 | `systemd/dsv-mode-keep.{service,timer}` | persistent user timer: daily 04:30 + 3 min after boot → `dsv_mode.sh renew` (re-arms missing watchers, keeps the hand-back date 96 h ahead while keep is on) |
 
@@ -48,8 +48,11 @@ the last idle checkpoint is the fallback). The store is on by default (`EXO_DSV4
 Qwen4 stays resident on both Studios; a DeepSeek window is leased and closed again, and the broker keeps
 the Hermes aux pin in step (`aux_pin.py` hosted while a window is open/swapping, `--revert` when Qwen4 is
 home). The Qwen4 health probe accepts both backend servers on :52600: the fork has no `/state` endpoint, so
-`/v1/models` 200 is its signal; the exo home lane answers `/v1/models` before the model loads, so an
-instance with a Ready/Running runner is required there too (`q4_state.py` does the same for `q4_up`).
+`/v1/models` 200 is its signal; the exo home lane is ONE 2-node cluster behind the Studio 1 master API
+(`http://192.168.86.77:52600`, worker Studio 2 runs `--no-api`), so its `/state` must show >=2 ready instances
+on >=2 distinct nodes (`exo_home_ready`, `qwen_lane_up`). `q4_state.py`/`q4_up` do the same for the dsv41
+helpers; both node numbers report the same logical cluster lane. `aux_pin.py --revert` points all 7 aux tasks
+at the ONE `studio-mlx` provider and the master API `http://192.168.86.77:52600/v1`.
 
     GET  http://192.168.86.19:52420/status          # state, deepseek up?, qwen up?, window
     curl -s -X POST http://192.168.86.19:52420/window/open -d '{"idle_min":60,"max_hours":8}'   # lease a window (blocks 4-15 min)
@@ -72,23 +75,30 @@ an instance is resident (or the API state is unreadable), not merely because the
 Measured: warm close 17 s; warm open = drain wait (Qwen4 idle 90 s) + swap place 124-334 s (weight page
 cache warm vs cold) + hook check.
 
-## Exo home lane (qwen4-full, no MTP)
+## Exo home cluster (qwen4-full, no MTP)
 
-The home lane on both Studios can be served by exo single-node instead of the mlx-vlm fork; the ansible role
-`studio_llm` selects it with `studio_llm_backend: exo` (default stays `fork`). The wire protocol is unchanged for
-dsv41: same `~/bin/studio-llm.sh` entry point (a shim to `~/bin/studio-exo-llm.sh`), same `~/.exo/hold-local-llm`
-hold file and `studio-llm.lock`, same port `:52600`. Only the model id changes:
-`mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL` (the fork path `/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp`
-is retired). `q4_up`/`q4_model_id` in `m0/r1_env.sh` read the exo `/state` (model id of the resident instance,
-runner Ready/Running) and fall back to `/v1/models` for the fork; `stop_qwen4.sh`, `idle_age.sh` and the
-Studio-side shutdown/guard helpers accept both `mlx_vlm.server` and `python -m exo ... --api-port 52600` and never
-touch the DeepSeek cluster lane on :52415. The DeepSeek window flow (quiesce home lane, launch DS exo on 52415,
-restore home lane) is unchanged.
+The home lane on both Studios can be served by ONE 2-node exo cluster instead of the mlx-vlm fork (or two
+single-node exo lanes); the ansible role `studio_llm` selects it with `studio_llm_backend: exo` (default stays
+`fork`). Studio 1 is the master/API (`--force-master`), Studio 2 is the worker (`--no-api`, `--api-port 52600`
+kept in argv so pgrep/stop patterns match); namespace `QWEN4_HOME`; discovery peers are the Tailscale IPs. The
+wire protocol is unchanged for dsv41: same `~/bin/studio-llm.sh` entry point (a shim to
+`~/bin/studio-exo-llm.sh`), same `~/.exo/hold-local-llm` hold file and `studio-llm.lock`, same port `:52600`
+on the master only. Only the model id changes: `mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL` (the fork path
+`/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` is retired).
+`q4_state.py verdict` requires 2 ready instances on 2 distinct nodes; `q4_state`/`q4_up`/`q4_model_id` in
+`m0/r1_env.sh` read only the master API (`http://192.168.86.77:52600`, fork fallback to `/v1/models`).
+`stop_qwen4.sh`, `idle_age.sh` and the Studio-side shutdown/guard helpers accept both `mlx_vlm.server` and
+`python -m exo ... --api-port 52600` and never touch the DeepSeek cluster lane on :52415. `r1_quiesce` stops
+both nodes; `r1_restore` starts worker then master via the shim (order-independent) and waits master health
+(2 ready instances) + generation. The DeepSeek window flow is unchanged.
 
-Before aux calls ride the exo lane, run `/usr/bin/python3 ~/.hermes/scripts/dsv41/ops/wire_exo_home.py` (see
-`--check` first): it rewrites every `studio-mlx`/`studio-mlx-2` model field to the exo id and ensures both provider
-entries carry `request_class_header: X-MLX-Class` (Hermes labels aux calls `background`/`normal`/`interactive`).
-It backs up and parse-checks `~/.hermes/config.yaml`; do not apply it before the Studios serve the exo backend.
+Before aux calls ride the exo cluster, run `/usr/bin/python3 ~/.hermes/scripts/dsv41/ops/wire_exo_cluster.py`
+(see `--check` first): it collapses `studio-mlx` + `studio-mlx-2` to ONE `studio-mlx` provider at
+`http://192.168.86.77:52600/v1` with `request_class_header: X-MLX-Class`, rewrites every `studio-mlx-2`
+reference (aux tasks, session_search, model_map options), rewrites Studio `:52600` base URLs and the model id
+to `mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL`, dedupes identical model_map options, and backs up +
+parse-checks `~/.hermes/config.yaml`. `ops/wire_exo_home.py` is kept for the intermediate single-node exo step;
+`wire_exo_cluster.py` supersedes it. Do not apply before the Studios serve the exo cluster.
 
 ## What the lane is
 

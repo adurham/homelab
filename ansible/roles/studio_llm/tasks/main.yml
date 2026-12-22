@@ -7,7 +7,7 @@
   tags: [always]
   ansible.builtin.set_fact:
     studio_llm_env_sha: "{{ (studio_llm_env_all | to_json(sort_keys=True) ~ studio_llm_max_seqs ~ studio_llm_draft_block_size ~ studio_llm_max_tokens) | hash('sha1') | truncate(12, True, '') }}"
-    studio_llm_exo_env_sha: "{{ (studio_llm_exo_env_all | to_json(sort_keys=True) ~ studio_llm_exo_max_concurrent ~ studio_llm_exo_model_id) | hash('sha1') | truncate(12, True, '') }}"
+    studio_llm_exo_env_sha: "{{ (studio_llm_exo_env_all | to_json(sort_keys=True) ~ studio_llm_exo_max_concurrent ~ studio_llm_exo_model_id ~ studio_llm_exo_role ~ studio_llm_exo_namespace) | hash('sha1') | truncate(12, True, '') }}"
     studio_llm_release_id: "{{ (studio_llm_fork_commit ~ studio_llm_python ~ (studio_llm_extra_pip | join(',')) ~ lookup('ansible.builtin.file', 'constraints.txt')) | hash('sha1') | truncate(12, True, '') }}"
 
 - name: The selected backend is known
@@ -15,6 +15,21 @@
   ansible.builtin.assert:
     that: studio_llm_backend in ['fork', 'exo']
     fail_msg: "studio_llm_backend must be 'fork' or 'exo' (got '{{ studio_llm_backend }}')"
+
+- name: The exo cluster role and discovery peer are valid
+  tags: [always]
+  ansible.builtin.assert:
+    that:
+      - studio_llm_exo_role in ['master', 'worker', 'single']
+      - studio_llm_exo_role == 'single' or ((studio_llm_exo_peer_tailscale_ip | string) | length > 0)
+      - studio_llm_exo_role == 'single' or (studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] | length > 0)
+      - studio_llm_exo_role == 'single' or (studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] != ((studio_llm_exo_tailscale_ip | string) ~ ':' ~ (studio_llm_exo_discovery_port | string)))
+    fail_msg: >-
+      exo cluster config invalid: role={{ studio_llm_exo_role }}
+      peer={{ studio_llm_exo_peer_tailscale_ip | default('') }}
+      unicast_peers={{ studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] }}
+      (cluster roles master/worker need the PEER'S Tailscale IP, not LAN IPs and not self)
+  when: studio_llm_backend == 'exo'
 
 # An unmanaged launcher guards on `pgrep -f "<name of the other lane>|mlx_lm.server"`, a text match on ANY command line. The
 # thermalforge fan daemon runs with that name in its argv on both Studios, so that launcher refuses to start the lane whenever the
@@ -424,7 +439,9 @@
     /usr/bin/python3 - "$S" <<'PY'
     import json, sys
     s = json.load(open(sys.argv[1]))
-    want = {"backend": "exo", "model_id": "{{ studio_llm_exo_model_id }}", "env_sha": "{{ studio_llm_exo_env_sha }}",
+    want = {"backend": "exo", "role": "{{ studio_llm_exo_role }}", "cluster": "{{ studio_llm_exo_namespace }}",
+            "namespace": "{{ studio_llm_exo_namespace }}", "peers": "{{ studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] }}",
+            "model_id": "{{ studio_llm_exo_model_id }}", "env_sha": "{{ studio_llm_exo_env_sha }}",
             "max_concurrent": {{ studio_llm_exo_max_concurrent }}, "exo_git": "{{ studio_llm_exo_git.stdout | default('') | trim }}"}
     bad = [k for k, v in want.items() if s.get(k) != v]
     print("match" if not bad else "drift:" + ",".join(bad))

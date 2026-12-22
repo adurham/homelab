@@ -59,9 +59,22 @@ studio_llm_exo_model_dirname: "mlx-community--Qwen4-35B-A3B-oQ8e-mtp.REAL"
 studio_llm_exo_model_path: "{{ studio_llm_models_dir }}/{{ studio_llm_exo_model_dirname }}"
 studio_llm_exo_card_path: "{{ studio_llm_exo_checkout }}/resources/inference_model_cards/{{ studio_llm_exo_model_dirname }}.toml"
 # Home-lane ports/namespace, disjoint from the DeepSeek cluster lane on Studio 1 (:52415 API / :52414 zenoh / :52413 discovery).
+# ONE exo cluster spans both Studios with a single namespace (QWEN4_HOME) and a single API on the master (Studio 1).
+# Role-aware launcher: studio-1 = master (--force-master + API), studio-2 = worker (--no-api, no --force-master).
+# 'single' is the legacy single-node mode (no peers, one instance) kept for DRY_RUN/tests.
+# Discovery MUST use the Tailscale IPs: macOS TCC blocks local-subnet traffic from nohup/detached processes, and LAN
+# discovery produced split-brain (both nodes elected themselves master, nodeIdentities=1); with Tailscale IPs the
+# cluster reports nodeIdentities=2 in ~15 s.
 studio_llm_exo_zenoh_port: 52614
 studio_llm_exo_discovery_port: 52613
-studio_llm_exo_namespace: "QWEN4_HOME_S{{ inventory_hostname | regex_replace('[^0-9]', '') }}"   # QWEN4_HOME_S1 / QWEN4_HOME_S2
+studio_llm_exo_namespace: "QWEN4_HOME"                  # cluster-wide namespace (was QWEN4_HOME_S1/S2 per Studio)
+studio_llm_exo_role: "master"                           # master | worker | single (inventory sets master/worker)
+studio_llm_exo_tailscale_ip: ""                         # this Studio's Tailscale IP (inventory)
+studio_llm_exo_peer_tailscale_ip: ""                    # the other Studio's Tailscale IP: EXO_DISCOVERY_UNICAST_PEERS peer
+studio_llm_exo_master_lan_ip: "192.168.86.77"           # Studio 1 LAN address: the single master API clients use
+studio_llm_exo_master_api: "http://{{ studio_llm_exo_master_lan_ip }}:{{ studio_llm_port }}"
+studio_llm_exo_cluster_instances: 2                     # one Qwen4 instance per Studio (master places both on distinct nodes)
+studio_llm_exo_cluster_nodes: 2
 studio_llm_exo_ready_timeout: 900
 # Measured on Studio 1 (2026-12-21): 3 streams 101 tok/s (fork lane: 82), scaling to 143 tok/s at 6 streams.
 studio_llm_exo_max_concurrent: 6
@@ -69,7 +82,7 @@ studio_llm_exo_max_concurrent: 6
 studio_llm_exo_env_base:
   EXO_OFFLINE: "true"                      # air-gapped: only pre-staged local models, no internet checks/fetches
   EXO_SPECULATIVE: "0"                     # MTP is a net loss on this lane: never enable the drafter
-  EXO_DISCOVERY_UNICAST_PEERS: ""          # single-node: no discovery peers
+  EXO_DISCOVERY_UNICAST_PEERS: "{{ (studio_llm_exo_peer_tailscale_ip ~ ':' ~ (studio_llm_exo_discovery_port | string)) if ((studio_llm_exo_role in ['master', 'worker']) and ((studio_llm_exo_peer_tailscale_ip | string) | length > 0)) else '' }}"
   EXO_DISCOVERY_PEERS: ""
   EXO_PRIORITY_QUEUE: "1"                  # class-aware queue + reserves (X-MLX-Class: interactive|normal|background)
   EXO_INTERACTIVE_RESERVE: "1"             # slots background rows may not take

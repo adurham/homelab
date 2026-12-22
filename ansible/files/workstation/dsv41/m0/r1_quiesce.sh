@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pause the Qwen4 lanes for the R1 window. Order matters:
+# Pause the Qwen4 home cluster (both nodes: studio-1 master, studio-2 worker) for the R1 window. Order matters:
 #   0. record the "before" state so the restore can be compared against it
 #   1. the Studio-local guard goes in FIRST (one cron line per Studio, every minute): it restores its own Studio when the hold
 #      outlives the limit or, on Studio 2, when a game rig appears, with no help from this workstation

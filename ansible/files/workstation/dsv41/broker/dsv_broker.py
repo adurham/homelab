@@ -52,7 +52,8 @@ BIND = os.environ.get("DSV_BROKER_HOST", "0.0.0.0")  # noqa: S104 - LAN broker, 
 PORT = int(os.environ.get("DSV_BROKER_PORT", "52420"))
 DS_URL = os.environ.get("DSV_DEEPSEEK_URL", "http://192.168.86.77:52415")
 DS_MODEL = os.environ.get("DSV_DEEPSEEK_MODEL", "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw")
-QWEN1_URL = os.environ.get("DSV_QWEN1_URL", "http://192.168.86.77:52600")
+QWEN1_URL = os.environ.get("DSV_QWEN1_URL", "http://192.168.86.77:52600")   # single master API of the 2-node exo Qwen4 cluster
+QWEN_EXPECTED_INSTANCES = int(os.environ.get("DSV_QWEN_EXPECTED_INSTANCES", "2"))
 STATE_DIR = os.path.join(HOME, ".hermes", "dsv-mode")
 MODE_JSON = os.path.join(STATE_DIR, "mode.json")
 EVENTS = os.path.join(STATE_DIR, "broker_events.jsonl")
@@ -110,39 +111,54 @@ def _runner_ready(status: object) -> bool:
     return isinstance(status, dict) and any(k in status for k in ("RunnerReady", "RunnerRunning"))
 
 
-def exo_home_ready(state: object) -> bool:
-    """True iff an exo /state has a resident instance whose runners are all Ready/Running."""
+def _instance_body(inst: object) -> dict | None:
+    if not isinstance(inst, dict):
+        return None
+    for key in ("MlxRingInstance", "MlxJacclInstance"):
+        if isinstance(inst.get(key), dict):
+            return inst[key]
+    if isinstance(inst.get("shardAssignments"), dict):
+        return inst
+    return None
+
+
+def _instance_nodes(body: dict) -> set:
+    node_map = (body.get("shardAssignments") or {}).get("nodeToRunner")
+    return set(node_map.keys()) if isinstance(node_map, dict) and node_map else set()
+
+
+def exo_home_ready(state: object, min_instances: int = QWEN_EXPECTED_INSTANCES) -> bool:
+    """True iff the exo /state holds MIN_INSTANCES (default 2) ready instances of the home model on distinct nodes.
+
+    The home lane is ONE 2-node exo cluster behind the Studio 1 master API: readiness means at least 2 instances whose
+    runners are all Ready/Running, placed on >=2 distinct nodes (nodeToRunner keys; fallback instance ids when absent).
+    """
     if not isinstance(state, dict):
         return False
     instances = state.get("instances")
     runners = state.get("runners")
     if not isinstance(instances, dict) or not isinstance(runners, dict):
         return False
-    for inst in instances.values():
-        if not isinstance(inst, dict):
-            continue
-        body = None
-        for key in ("MlxRingInstance", "MlxJacclInstance"):
-            if isinstance(inst.get(key), dict):
-                body = inst[key]
-                break
-        if body is None and isinstance(inst.get("shardAssignments"), dict):
-            body = inst
+    ready = 0
+    ready_nodes: set = set()
+    for iid, inst in instances.items():
+        body = _instance_body(inst)
         if not isinstance(body, dict):
             continue
         assignments = body.get("shardAssignments") or {}
         runner_ids = list((assignments.get("runnerToShard") or {}).keys())
         if runner_ids and all(_runner_ready(runners.get(r)) for r in runner_ids):
-            return True
-    return False
+            ready += 1
+            ready_nodes |= (_instance_nodes(body) or {"inst:%s" % iid})
+    return ready >= min_instances and len(ready_nodes) >= min_instances
 
 
 def qwen_lane_up(base_url: str = QWEN1_URL, timeout: float = 4.0) -> bool:
-    """True iff the Qwen4 home lane (:52600) is serving.
+    """True iff the Qwen4 home cluster (:52600 on the Studio 1 master API) is serving.
 
-    /v1/models answers on both backends. The exo backend answers it before the model is loaded, so when /state
-    exists require a resident instance with a Ready/Running runner; the fork lane has no /state endpoint and its
-    /v1/models 200 remains the health signal.
+    /v1/models answers on both backends. The exo backend answers it before the model is loaded, so when /state exists
+    require the cluster shape: at least 2 ready instances on 2 distinct nodes (the worker Studio 2 has no API of its
+    own, --no-api). The fork lane has no /state endpoint and its /v1/models 200 remains the health signal.
     """
     if not probe(base_url, timeout):
         return False
@@ -190,7 +206,7 @@ def snapshot() -> dict:
         "since": time.strftime("%F %T", time.localtime(since)),
         "mode": mj.get("mode", "unknown"),
         "deepseek": {"url": DS_URL, "up": deepseek_resident(), "exo_api": exo_state() is not None},
-        "qwen": {"studio1_up": qwen_lane_up()},
+        "qwen": {"studio1_up": qwen_lane_up(), "master_api": QWEN1_URL, "expected_instances": QWEN_EXPECTED_INSTANCES},
         "window": win or None,
         "inflight": inflight,
         "healing": HEALING,

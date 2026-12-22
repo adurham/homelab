@@ -1,4 +1,4 @@
-"""Tests for aux_pin.py's model-id handling against a throwaway HOME (never the live config)."""
+"""Tests for aux_pin.py's cluster route/model-id handling against a throwaway HOME (never the live config)."""
 import os
 import pathlib
 import subprocess
@@ -10,25 +10,31 @@ BASE = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = BASE / "aux_pin.py"
 NEW = "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL"
 OLD = "/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp"
+MASTER_BASE = "http://192.168.86.77:52600/v1"
 
 TASKS = ["background_review", "memory_extraction", "moa_reference", "title_generation",
          "profile_describer", "monitor", "memory_query_rewrite"]
 
 
 def config_text(model):
-    lines = ["providers:", "  ollama-cloud-team:", "    base_url: https://ollama.com/v1", "auxiliary:"]
-    for i, t in enumerate(TASKS):
-        provider = "studio-mlx" if i in (0, 1, 2) else "studio-mlx-2"
-        url = "http://100.91.246.26:52600/v1" if provider == "studio-mlx" else "http://100.66.38.13:52600/v1"
+    lines = [
+        "providers:",
+        "  ollama-cloud-team:",
+        "    base_url: https://ollama.com/v1",
+        "  studio-mlx:",
+        f"    base_url: {MASTER_BASE}",
+        "auxiliary:",
+    ]
+    for t in TASKS:
         lines += [
             f"  {t}:",
-            f"    provider: {provider}",
+            "    provider: studio-mlx",
             f"    model: {model}",
-            f"    base_url: {url}",
+            f"    base_url: {MASTER_BASE}",
             "    reasoning_effort: low",
             "    fallback_chain:",
             "      - provider: ollama-cloud-team",
-            "        model: gemma4:31b",
+            "        model: deepseek-v4.1-flash:1214",
             "        base_url: https://ollama.com/v1",
         ]
     return "\n".join(lines) + "\n"
@@ -39,7 +45,7 @@ def run(home, *args):
     return subprocess.run([sys.executable, str(SCRIPT), *args], env=env, capture_output=True, text=True)
 
 
-def test_pin_and_revert_use_exo_model_id(tmp_path):
+def test_pin_and_revert_use_cluster_provider_and_master_api(tmp_path):
     cfg = tmp_path / ".hermes" / "config.yaml"
     cfg.parent.mkdir(parents=True)
     cfg.write_text(config_text(NEW))
@@ -51,7 +57,9 @@ def test_pin_and_revert_use_exo_model_id(tmp_path):
     assert r.returncode == 0, r.stderr
     doc = yaml.safe_load(cfg.read_text())
     for t in TASKS:
+        assert doc["auxiliary"][t]["provider"] == "studio-mlx"
         assert doc["auxiliary"][t]["model"] == NEW
+        assert doc["auxiliary"][t]["base_url"] == MASTER_BASE
     assert "fallback_chain" in doc["auxiliary"]["background_review"]
 
 
@@ -64,3 +72,4 @@ def test_revert_rewrites_fork_path_to_exo_id(tmp_path):
     doc = yaml.safe_load(cfg.read_text())
     for t in TASKS:
         assert doc["auxiliary"][t]["model"] == NEW
+        assert doc["auxiliary"][t]["base_url"] == MASTER_BASE

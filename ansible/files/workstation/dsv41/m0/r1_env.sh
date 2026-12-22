@@ -25,8 +25,9 @@ s2() {
 }
 S1_SSH="ssh -o BatchMode=yes -o ConnectTimeout=10 -o HostKeyAlias=macstudio-m4-1 -o IdentitiesOnly=yes -i $HOME/.ssh/id_mac_fleet adam.durham@$S1_IP"
 S2_SSH="ssh -o BatchMode=yes -o ConnectTimeout=10 macstudio-m4-2"
-API="http://$S1_IP:52415"                  # the cluster lane
-Q4_PORT=52600                              # the Qwen4 lanes
+API="http://$S1_IP:52415"                  # the DeepSeek cluster lane
+Q4_PORT=52600                              # the Qwen4 home cluster API (Studio 1 master only)
+Q4_API="http://$S1_IP:$Q4_PORT"            # single master API for the 2-node exo Qwen4 cluster (worker Studio 2 runs --no-api)
 MODEL="LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw"
 TRACE_DIR=/Users/adam.durham/exo-r1-traces
 BRANCH=${R1_BRANCH:-m0/tap-20261216}      # the streaming window sets R1_BRANCH=stream/engine-20261217
@@ -42,36 +43,31 @@ on() { local n=$1; shift; if [ "$n" = 1 ]; then s1 "$@"; else s2 "$@"; fi; }
 # the shutdown helper would kill it. The cluster lane is the process listening on 52415 or an exo without --api-port 52600.
 exo_running() { on "$1" 'lsof -nP -iTCP:52415 -sTCP:LISTEN >/dev/null 2>&1 || for p in $(pgrep -f "[v]env/bin/python -m exo" 2>/dev/null); do ps -o command= -p "$p" 2>/dev/null | grep -q -- "--api-port 52600" || exit 0; done; exit 1'; }
 
-q4_state() { # print the home lane's /state JSON (exo); empty when the fork lane answers (404) or the lane is down
-  if [ "$1" = 1 ]; then curl -s -m 6 "http://$S1_IP:$Q4_PORT/state" 2>/dev/null
-  else s2 "curl -s -m 6 http://127.0.0.1:$Q4_PORT/state" 2>/dev/null; fi
+q4_state() { # print the Qwen4 home cluster's /state JSON from the Studio 1 master API (both nodes; empty when fork/down)
+  curl -s -m 6 "$Q4_API/state" 2>/dev/null
 }
 
-q4_up() { # HTTP 200 iff the Qwen4 lane answers AND (exo) has a Ready/Running resident runner; fork has no /state so /v1/models is the signal
-  local n=$1 code st verdict
-  if [ "$n" = 1 ]; then
-    code=$(curl -s -m 6 -o /dev/null -w '%{http_code}' "http://$S1_IP:$Q4_PORT/v1/models" 2>/dev/null)
-  else
-    code=$(s2 "curl -s -m 6 -o /dev/null -w '%{http_code}' http://127.0.0.1:$Q4_PORT/v1/models" 2>/dev/null)
-  fi
+q4_up() { # HTTP 200 iff the MASTER API answers AND the cluster has 2 ready instances on 2 distinct nodes; fork has no /state so /v1/models is the signal.
+  # The home lane is ONE 2-node cluster, so both node numbers (1 and 2) report the same logical lane readiness.
+  local code st verdict
+  code=$(curl -s -m 6 -o /dev/null -w '%{http_code}' "$Q4_API/v1/models" 2>/dev/null)
   code=${code:-000}
   [ "$code" = 200 ] || { echo "$code"; return; }
-  st=$(q4_state "$n")
+  st=$(q4_state)
   verdict=$(printf '%s' "$st" | python3 "$R1_BIN/q4_state.py" verdict 2>/dev/null)
   case "$verdict" in
     ready) echo 200 ;;
-    loading|noinstance) echo 503 ;;   # exo API is up but the model is not placed/ready yet
+    loading|noinstance) echo 503 ;;   # exo master API is up but the 2 instances are not placed/ready yet
     *) echo 200 ;;                    # fork lane (no /state endpoint): /v1/models 200 is its health signal
   esac
 }
 
-q4_model_id() { # model id the home lane serves (exo: resident instance's modelId; fork: /v1/models data[0].id)
-  local n=$1 st mid
-  st=$(q4_state "$n")
+q4_model_id() { # model id the home cluster serves (exo: resident instance's modelId; fork: /v1/models data[0].id)
+  local st mid
+  st=$(q4_state)
   mid=$(printf '%s' "$st" | python3 "$R1_BIN/q4_state.py" model 2>/dev/null)
   if [ -n "$mid" ]; then printf '%s\n' "$mid"; return 0; fi
-  if [ "$n" = 1 ]; then curl -s -m 6 "http://$S1_IP:$Q4_PORT/v1/models" 2>/dev/null
-  else s2 "curl -s -m 6 http://127.0.0.1:$Q4_PORT/v1/models" 2>/dev/null; fi | python3 -c 'import json,sys
+  curl -s -m 6 "$Q4_API/v1/models" 2>/dev/null | python3 -c 'import json,sys
 try: print(json.load(sys.stdin)["data"][0]["id"])
 except Exception: pass'
 }

@@ -10,6 +10,10 @@
 #   # exo backend (prepared, default stays fork; see roles/studio_llm/README.md):
 #   ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_backend=exo --check --diff
 #   ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_backend=exo -e studio_llm_do_restart=true --limit studio-1
+#   # exo cluster cutover (both nodes restart concurrently; master waits for the worker and places both instances):
+#   ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_backend=exo -e studio_llm_do_restart=true -e studio_llm_serial=2
+#   # (serial defaults to 1: a plain converge/rollout of an already-clustered lane can run host by host; the first cutover
+#   # from two separate single-node lanes MUST use serial=2 so master and worker start in the same batch.)
 #
 # No root step is needed. The wired-memory limit survives reboots because the launcher re-applies it on every start through the
 # NOPASSWD sudoers rule both Studios already carry for exactly `/usr/sbin/sysctl iogpu.wired_limit_mb=120000` (verify.yml checks the rule
@@ -19,6 +23,6 @@
 - name: Converge the local-inference lane
   hosts: mac_studios
   gather_facts: true
-  serial: 1
+  serial: "{{ studio_llm_serial | default(1) }}"
   roles:
     - studio_llm

@@ -1,4 +1,4 @@
-"""Tests for the broker's Qwen4 home-lane health probe (accepts both fork and exo backends)."""
+"""Tests for the broker's Qwen4 home-cluster health probe (fork + exo cluster semantics)."""
 import importlib.util
 import pathlib
 
@@ -12,28 +12,37 @@ def load():
     return mod
 
 
-def exo_state(runner_status="RunnerReady", instances=True, model_id="mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL"):
+def exo_state(runner_status="RunnerReady", instances=2, model_id="mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL",
+              nodes=("n1", "n2")):
     insts = {}
-    if instances:
-        insts["i1"] = {
+    runners = {}
+    for i in range(instances):
+        iid = "i%d" % (i + 1)
+        rid = "r%d" % (i + 1)
+        node = nodes[i] if i < len(nodes) else "n%d" % (i + 1)
+        insts[iid] = {
             "MlxRingInstance": {
                 "shardAssignments": {
                     "modelId": model_id,
-                    "runnerToShard": {"r1": {}},
-                    "nodeToRunner": {"n1": "r1"},
+                    "runnerToShard": {rid: {}},
+                    "nodeToRunner": {node: rid},
                 }
             }
         }
-    return {"instances": insts, "runners": {"r1": {runner_status: {}}}}
+        runners[rid] = {runner_status: {}} if runner_status != "MIXED" else ({"RunnerReady": {}} if i == 0 else {"RunnerLoading": {}})
+    return {"instances": insts, "runners": runners}
 
 
-def test_exo_home_ready():
+def test_exo_home_ready_cluster_requires_two_ready_instances_on_distinct_nodes():
     mod = load()
     assert mod.exo_home_ready(exo_state("RunnerReady")) is True
     assert mod.exo_home_ready(exo_state("RunnerRunning")) is True
     assert mod.exo_home_ready(exo_state("RunnerLoading")) is False
     assert mod.exo_home_ready(exo_state("RunnerFailed")) is False
-    assert mod.exo_home_ready(exo_state(instances=False)) is False
+    assert mod.exo_home_ready(exo_state("MIXED")) is False
+    assert mod.exo_home_ready(exo_state("RunnerReady", instances=1)) is False
+    assert mod.exo_home_ready(exo_state("RunnerReady", instances=2, nodes=("n1", "n1"))) is False
+    assert mod.exo_home_ready(exo_state("RunnerReady", instances=0)) is False
     assert mod.exo_home_ready(None) is False
     assert mod.exo_home_ready({"instances": {}, "runners": {}}) is False
 
@@ -49,7 +58,7 @@ def test_qwen_lane_up_fork_falls_back_to_models(monkeypatch):
     assert mod.qwen_lane_up("http://127.0.0.1:52600") is True
 
 
-def test_qwen_lane_up_exo_requires_ready_instance(monkeypatch):
+def test_qwen_lane_up_exo_requires_cluster_ready(monkeypatch):
     mod = load()
     monkeypatch.setattr(mod, "probe", lambda url, timeout=4.0: True)
 
@@ -73,6 +82,8 @@ def test_qwen_lane_up_exo_requires_ready_instance(monkeypatch):
     monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: Resp(json.dumps(exo_state("RunnerReady")).encode()))
     assert mod.qwen_lane_up("http://127.0.0.1:52600") is True
     monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: Resp(json.dumps(exo_state("RunnerLoading")).encode()))
+    assert mod.qwen_lane_up("http://127.0.0.1:52600") is False
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: Resp(json.dumps(exo_state("RunnerReady", instances=1)).encode()))
     assert mod.qwen_lane_up("http://127.0.0.1:52600") is False
     monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: Resp(b"not-json"))
     assert mod.qwen_lane_up("http://127.0.0.1:52600") is True

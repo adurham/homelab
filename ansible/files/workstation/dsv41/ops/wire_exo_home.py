@@ -18,6 +18,10 @@ Usage:
 
 Do NOT run against the live config as part of preparing the change; run it in the cutover window after the Studios
 serve the exo backend (or together with the ansible backend flip), then reload Hermes so it re-reads provider config.
+
+NOTE: kept for the intermediate single-node exo step (model id + request_class_header on the two providers). The 2-node
+exo cluster cutover uses ops/wire_exo_cluster.py instead (ONE studio-mlx provider at http://192.168.86.77:52600/v1,
+removes studio-mlx-2 and rewrites every reference).
 """
 from __future__ import annotations
 

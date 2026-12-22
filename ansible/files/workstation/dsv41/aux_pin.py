@@ -10,9 +10,10 @@ yaml.safe_load and must equal "old doc with only these task blocks' route keys c
 Local blocks carry a fallback_chain (the task's old cloud route) so a Qwen4 hiccup falls back to cloud on its own;
 the pinned cloud blocks carry none. Run with /usr/bin/python3 (PyYAML).
 
-The local model id is the exo home lane's id (mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL). wire_exo_home.py migrates
-the config from the old fork model path to it in the cutover window; --revert rewrites local blocks to this id (so
-run wire_exo_home.py before a revert that must match a running exo lane). AUX_PIN_QWEN_MODEL overrides it (tests).
+The local route is the ONE studio-mlx provider pointing at the Studio 1 master API of the 2-node exo Qwen4 cluster
+(http://192.168.86.77:52600/v1); wire_exo_cluster.py collapses the old studio-mlx / studio-mlx-2 pair and rewrites
+the model paths to the exo id in the cutover window. --revert rewrites local blocks to this route and model id.
+AUX_PIN_QWEN_MODEL overrides the model id (tests).
 """
 import copy
 import os
@@ -22,21 +23,21 @@ import yaml
 
 P = os.path.expanduser("~/.hermes/config.yaml")
 QWEN = os.environ.get("AUX_PIN_QWEN_MODEL", "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL")
-S1 = ("studio-mlx", "http://100.91.246.26:52600/v1")
-S2 = ("studio-mlx-2", "http://100.66.38.13:52600/v1")
+QWEN_MASTER_BASE = os.environ.get("AUX_PIN_QWEN_BASE_URL", "http://192.168.86.77:52600/v1")
+LOCAL = ("studio-mlx", QWEN_MASTER_BASE)
 OLLAMA = "https://ollama.com/v1"
 DS = ("ollama-cloud-team", "deepseek-v4.1-flash:1214", OLLAMA)
 GEMMA = ("ollama-cloud-team", "gemma4:31b", OLLAMA)
 
 # task: (local provider, local base_url, cloud route (provider, model, base_url))
 TASKS = {
-    "background_review": (S1[0], S1[1], DS),
-    "memory_extraction": (S1[0], S1[1], DS),
-    "moa_reference": (S1[0], S1[1], GEMMA),
-    "title_generation": (S2[0], S2[1], DS),
-    "profile_describer": (S2[0], S2[1], GEMMA),
-    "monitor": (S2[0], S2[1], GEMMA),
-    "memory_query_rewrite": (S2[0], S2[1], GEMMA),
+    "background_review": (LOCAL[0], LOCAL[1], DS),
+    "memory_extraction": (LOCAL[0], LOCAL[1], DS),
+    "moa_reference": (LOCAL[0], LOCAL[1], GEMMA),
+    "title_generation": (LOCAL[0], LOCAL[1], DS),
+    "profile_describer": (LOCAL[0], LOCAL[1], GEMMA),
+    "monitor": (LOCAL[0], LOCAL[1], GEMMA),
+    "memory_query_rewrite": (LOCAL[0], LOCAL[1], GEMMA),
 }
 
 

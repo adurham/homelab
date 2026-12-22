@@ -1,11 +1,12 @@
 # Studio local-LLM lanes: what runs, how it is monitored, what to do when it pages
 
-Two Mac Studios (M4 Max, 128 GB) each serve Qwen4-35B-A3B (oQ8e) from the `adurham/mlx-vlm` fork on `:52600`
-(OpenAI-compatible). Built and deployed by `ansible/roles/studio_llm` (`ansible/deploy_studio_llm.yml`).
-Since 2026-12-21 the role also carries a prepared, behind-a-flag `exo` backend (`studio_llm_backend: exo`, default
-`fork`): exo single-node from a qwen4-full checkout, no MTP, same `:52600`, model id
-`mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL`, its own zenoh/discovery ports + namespace per Studio; see
-`ansible/roles/studio_llm/README.md` and the `exo` section below.
+Two Mac Studios (M4 Max, 128 GB) serve Qwen4-35B-A3B (oQ8e). The `fork` backend runs one `mlx_vlm.server` per Studio on `:52600`
+(OpenAI-compatible). Since 2026-12-21 the role also carries an `exo` backend (`studio_llm_backend: exo`, default `fork`):
+ONE 2-node exo **cluster** — Studio 1 master/API on `:52600`, Studio 2 worker `--no-api` — serving two Qwen4 instances (one per
+Studio, placed on distinct nodes) behind the single Studio 1 API; namespace `QWEN4_HOME`, model id
+`mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL`, discovery over the Tailscale peers (LAN discovery split-brains). Built and
+deployed by `ansible/roles/studio_llm` (`ansible/deploy_studio_llm.yml`); see `ansible/roles/studio_llm/README.md` and the
+cluster `exo` section below.
 
 | node | host | tailnet | role | rig guard | admission cap |
 |---|---|---|---|---|---|
@@ -66,11 +67,16 @@ Everything runs on `amd-workstation` (the only box that reaches the tailnet) and
 | `ansible/files/workstation/local_lane_report.py` (Hermes cron `local-lane-report`) | 6 h | `hermes_local_lane.prom` | `hermes_local_lane_*{node}`: latency, cache, 4xx/5xx, `admission_refused*`, reloads, disk, swap, report timestamp, `backend`; exo-only `tool_parse_failures[_6h]`, `queue_deferrals[_6h]`; `task_calls` is Hermes-side and has no node |
 
 Both collectors detect the backend over HTTP on every poll: **fork** uses `GET /health` and the fork's structured log lines
-(`Request completed`, `Prefill started`, `Decode completed`, `Loading model`); **exo** uses `GET /state` + `GET /v1/models`
-(model listed and a resident instance whose runners are `RunnerReady`/`RunnerRunning`) plus exo's own Prometheus
-`GET /metrics` (`exo_generation_requests_total`, `exo_chunk_events_total{kind=ErrorChunk}`,
-`exo_tool_call_parse_failures_total`, `exo_prefix_cache_hits_total{hit_kind}`, `exo_generation_tps`/`exo_prompt_tps`
-histograms). Exo metrics that the fork derived from its log are mapped to the closest real exo counter and documented in
+(`Request completed`, `Prefill started`, `Decode completed`, `Loading model`); **exo** is ONE 2-node cluster behind the Studio 1
+master API (the worker Studio 2 runs `--no-api`): the collectors read `GET /state`, `GET /v1/models` and `GET /metrics` **once
+from the master** (`NODES[0]`; `LANE_PROBE_MASTER_URL` / `LOCAL_LANE_MASTER_IP` override). Cluster ready = the pinned model is
+listed and master `/state` holds >=2 ready instances (every runner `RunnerReady`/`RunnerRunning`) on >=2 distinct nodes. Per
+node, `up` = cluster ready AND that node's ssh state shows its exo process running (`server_procs > 0`): worker `studio-2` has
+no local listener, so its `up` must not go 0 in a healthy cluster (it goes 0 when its worker process or the cluster is gone).
+`backend`/`http_ok`/`exo_*` are cluster-wide values from the master repeated on each node label; every existing metric name and
+label contract is unchanged. Exo counters come from the master's own Prometheus `GET /metrics` (`exo_generation_requests_total`,
+`exo_chunk_events_total{kind=ErrorChunk}`, `exo_tool_call_parse_failures_total`, `exo_prefix_cache_hits_total{hit_kind}`,
+`exo_generation_tps`/`exo_prompt_tps` histograms). Exo metrics that the fork derived from its log are mapped to the closest real exo counter and documented in
 each metric's HELP: `http_500` = ErrorChunk events (exo writes no HTTP access log), `cache_hit_ratio` =
 (partial+exact)/completed requests, decode/prefill = histogram quantiles (all completions/prompts), reloads = `warming up
 inference for instance:` log lines. Exo has no HTTP-404 counter, no per-request queue wait / interactive vs background
@@ -163,48 +169,80 @@ reboot): `dsv-mode-idle` (idle or the lane died → Qwen4), `dsv-mode-rig` (game
 Studio 2 → Qwen4), `dsv-mode-deadman` (cap), plus the Studio-local cron guard. The full setup record, measured
 numbers and operating notes: `/mnt/vault/dsv41-1214-4bit/evidence/dsv-mode-default-20261220/`.
 
-## Exo home lane (prepared, `studio_llm_backend: exo`)
+## Exo home cluster (`studio_llm_backend: exo`)
 
-The home Qwen4 lane can be served by exo single-node from `~/repos/exo-qwen4-mtp` (branch `qwen4-full`, reference
-recipe `tools_qwen4/run_single_node.sh`, `EXO_SPECULATIVE=0` — MTP is a net loss here, do not use
-`run_single_node_mtp.sh`). The ansible role default stays `fork`; the exo templates only render with
-`-e studio_llm_backend=exo`. Same port `:52600`, same `~/bin/studio-llm.sh` name (shim to `~/bin/studio-exo-llm.sh`),
-same lock/hold/log conventions so `dsv-mode` quiesce/restore, the broker and the watchdog work unchanged.
+The home Qwen4 lane is ONE 2-node exo **cluster** from `~/repos/exo-qwen4-mtp` (branch `qwen4-full`,
+`EXO_SPECULATIVE=0` — MTP is a net loss here). The ansible role default stays `fork`; the exo templates render with
+`-e studio_llm_backend=exo`. Same port `:52600` on the Studio 1 master only, same `~/bin/studio-llm.sh` name (shim to
+`~/bin/studio-exo-llm.sh`), same lock/hold/log conventions so `dsv-mode` quiesce/restore, the broker and the watchdog work
+unchanged.
 
+* **Topology**: `studio-1` = `studio_llm_exo_role: master` (`--force-master --api-port 52600 ...`, the single API);
+  `studio-2` = `worker` (`--no-api --api-port 52600 ...`, no API server, keeps `--api-port` in argv so pgrep patterns
+  match). Single namespace `QWEN4_HOME` cluster-wide (was per-Studio `QWEN4_HOME_S1`/`S2`). Two Qwen4 instances (one per
+  Studio, placed on DISTINCT nodes) are created by the master launcher (`GET /instance/placement` min_nodes=1 -> `POST
+  /instance`, twice; a placement onto an already-used node is refused and retried; failed/duplicate extras are deleted
+  and re-placed); master load-balances requests across instances sharing the model id (`_sort_by_load_then_node`).
+* **Discovery (CRITICAL)**: `EXO_DISCOVERY_UNICAST_PEERS` = the PEER'S Tailscale IP + discovery port
+  (`studio-1`: `100.66.38.13:52613`, `studio-2`: `100.91.246.26:52613`), from inventory
+  `studio_llm_exo_tailscale_ip` / `studio_llm_exo_peer_tailscale_ip`. macOS 26/27 TCC blocks local-subnet traffic from
+  nohup/detached processes: LAN IPs produced split-brain (both nodes elected themselves master, `nodeIdentities=1`);
+  Tailscale IPs give `nodeIdentities=2` in ~15 s. Never put the LAN IPs in the peer var.
+* **Readiness / health**: master launcher waits for 2 nodes (`/state` nodeIdentities/topology), places the two distinct
+  instances, waits both runners Ready/Running, verifies `/v1/models`, and `--health` prints
+  `ready: model=<id> instances=2 runners=2 cluster_nodes=2` only when the master API has the model listed and 2 ready
+  instances on 2 distinct nodes. Worker launcher starts `--no-api`, waits for the master API (`studio_llm_exo_master_api`,
+  default `http://192.168.86.77:52600`) to show the ready cluster, and worker `--health` additionally requires the local
+  exo process alive. Cold start works in EITHER order (worker first, master first, or concurrent) because exo's discovery
+  beacon retries forever; a worker launcher that times out leaves its exo process up for the watchdog to re-attach.
+* **Stamp**: `~/llm/run/stamp.json` records `role`, `cluster`, `namespace`, `peers`; verify-exo checks the stamp plus the
+  role-specific flags/env on both nodes (`--force-master` + no `--no-api` on master; `--no-api` + no `--force-master` on
+  worker; `EXO_DISCOVERY_UNICAST_PEERS`, `EXO_ZENOH_NAMESPACE=QWEN4_HOME`, PYTHONPATH, ports, env_sha).
 * Model: `mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL`; weights directory `~/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp.REAL`
   (the original directory next to the fork's ple-view symlink), card committed in the qwen4-full checkout. The fork
   path `/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` is not used by exo.
 * Python: `~/repos/exo/.venv/bin/python` (compiled mlx/exo_rs), `PYTHONPATH` = checkout `src` + `mlx-lm`,
   `EXO_DASHBOARD_DIR=repos/exo/dashboard/build`.
-* Ports/namespace: API `52600`, zenoh `52614`, discovery `52613`, namespace `QWEN4_HOME_S1` / `QWEN4_HOME_S2`
+* Ports/namespace: API `52600` (master only), zenoh `52614`, discovery `52613` on both nodes, namespace `QWEN4_HOME`
   (disjoint from the DeepSeek cluster lane: API 52415 / zenoh 52414 / discovery 52413).
 * Serving env (all defaults in `roles/studio_llm/defaults`; launcher header documents each):
   `EXO_OFFLINE=true`, `EXO_SPECULATIVE=0`, `EXO_PRIORITY_QUEUE=1`, `EXO_INTERACTIVE_RESERVE=1`, `EXO_SHORT_RESERVE=1`,
   `EXO_SMALL_PROMPT_TOKENS=1500`, `EXO_BG_MAX_WAIT_S=25`, `EXO_DECODE_PER_PREFILL=16`, `EXO_PREFILL_CAP_ACTIVE=512`,
   `EXO_BG_DECODE_PER_PREFILL=4`, `EXO_UNLABELED_CLASS=stream`, `EXO_QWEN4_TOOL_PARSER=qwen3_coder`,
-  `EXO_JIT_ENABLED=0` (pinned model only: unknown id → 404), `EXO_MAX_CONCURRENT_REQUESTS=6`.
-* Hermes request classes: the config already declares `request_class_header: X-MLX-Class` on `studio-mlx` and
-  `studio-mlx-2`; Hermes sends `interactive`/`normal`/`background` per provider (main turns by platform, auxiliary
-  tasks by task, capped by the owning agent's class) and exo honours the header in `src/exo/api/main.py`.
-  `ops/wire_exo_home.py` rewrites the model id on every studio-mlx/studio-mlx-2 field (aux tasks, session_search,
-  delegation roles) and ensures the header; it backs up + parse-checks `~/.hermes/config.yaml` and must be run in
-  the cutover window, not during prep.
-* Measured (Studio 1, 2026-12-21): exo single-node no-MTP 3 streams 101 tok/s vs fork 82; 143 tok/s at 6 streams;
-  idle prefill 8K 7.3 s / 30K 25.5 s; background stream kept 18.8 tok/s during a 30K prefill (max gap 3.3 s vs 25.2 s).
-* Swap flow: `dsv41` scripts accept both backends (`q4_state.py`, `stop_qwen4.sh`, `idle_age.sh`,
-  `exo_graceful_shutdown.sh`, `r1_local_guard.sh`, broker probe); quiesce stops the home exo lane on `:52600` only,
-  r1_launch starts the DeepSeek cluster on `:52415`, restore starts `~/bin/studio-llm.sh` and probes the model id
-  from `/state`. The DeepSeek window path is unchanged.
-* Monitoring: both collectors (`studio-llm-probe.py`, `local_lane_report.py`) and the alert rules are dual-backend (fork
-  `/health` + log lines; exo `/state` + `/v1/models` + `/metrics` + `warming up`/`deferring task` log lines). Remaining
-  exo gaps are deliberate and documented in the monitoring section above: no HTTP-404 counter, no per-request queue wait
-  or interactive/background split, no TTFT histogram, no admission cap refusals (exo defers at
+  `EXO_JIT_ENABLED=0` (pinned model only: unknown id → 404), `EXO_MAX_CONCURRENT_REQUESTS=6`,
+  `EXO_DISCOVERY_UNICAST_PEERS=<peer-tailscale-ip>:52613`.
+* Hermes single provider: the cluster is ONE OpenAI-compatible API on Studio 1 (`http://192.168.86.77:52600/v1`), so
+  Hermes has ONE `studio-mlx` provider. `ops/wire_exo_cluster.py` reads `~/.hermes/config.yaml`, sets
+  `providers.studio-mlx` base_url to the master API and `request_class_header: X-MLX-Class`, removes `studio-mlx-2`,
+  rewrites every `studio-mlx-2` reference (aux tasks, session_search, model_map options, descriptions) to `studio-mlx`,
+  rewrites Studio `:52600` base_urls and the retired fork model path, dedupes identical model_map options, backs up
+  (`config.yaml.bak-*`) + parse-checks, and has `--check`. `wire_exo_home.py` is kept for the intermediate single-node
+  exo step; `wire_exo_cluster.py` supersedes it in the cutover window. Hermes sends `interactive`/`normal`/`background`
+  via `X-MLX-Class`; exo honours it in `src/exo/api/main.py`.
+* Measured (2026-12-21 live window): 2-node cluster `nodeIdentities=2` in ~15 s over Tailscale; two sequential placements
+  returned distinct nodes (first `3600a41f`, second `e4037c66`; one 62 GB instance fills a node's headroom), both runners
+  Ready ~12 s after each POST; `/state` instances=2 runners=2; 4 concurrent 160-token requests finished ~5.1 s each
+  (~125 tok/s aggregate); single-node exo no-MTP 3 streams 101 tok/s vs fork 82, 143 tok/s at 6 streams; idle prefill 8K
+  7.3 s / 30K 25.5 s; background stream kept 18.8 tok/s during a 30K prefill (max gap 3.3 s vs 25.2 s).
+* **dsv41 / broker / monitoring cluster semantics**: home-lane readiness = master API ready with 2 ready instances on 2
+  distinct nodes. `q4_state.py verdict` default requires 2 ready instances on 2 distinct nodes; `q4_state`/`q4_up`/
+  `q4_model_id` in `m0/r1_env.sh` query only the master API (`http://192.168.86.77:52600`; both node numbers report the
+  same logical lane); broker `qwen_lane_up`/`exo_home_ready` require >=2 ready instances on distinct nodes from master
+  `/state`; `r1_quiesce` stops both nodes (`stop_qwen4.sh` matches `python -m exo --api-port 52600`, worker included);
+  `r1_restore` starts worker then master via the `~/bin/studio-llm.sh` shim (order-independent) and waits master health +
+  generation. `aux_pin.py` reverts all 7 aux tasks to ONE `studio-mlx` at the master base_url. Both monitoring
+  collectors read the master API once and derive worker `studio-2` `up` from master cluster readiness + per-node ssh
+  procs (see Monitoring above).
+* Swap flow: the DeepSeek window path is unchanged (`r1_quiesce` stops both Qwen4 nodes; `r1_launch` starts DeepSeek on
+  `:52415`; `r1_restore` brings the Qwen4 cluster back). The DeepSeek cluster lane on `:52415` is a separate exo server
+  with its own namespace/ports and never has `--api-port 52600`.
+* Monitoring gaps remain deliberate and documented in the monitoring section above: no HTTP-404 counter, no per-request
+  queue wait or interactive/background split, no TTFT histogram, no admission cap refusals (exo defers at
   `EXO_MAX_CONCURRENT_REQUESTS`). The fork's 503 admission cap (`studio_llm_admission_max_inflight`) is not present in
-  exo (it uses `EXO_MAX_CONCURRENT_REQUESTS` + priority queue); exo rejects `reasoning_effort: off` (use `none`;
-  Hermes configs use none/low/high/xhigh and exo clamps `max` to `xhigh`). Live verification still needed after the
-  backend flip: run both collectors against an exo lane on `:52600` to confirm `/state` + `/metrics` shapes, the
-  snapshot-based `_6h` windows after two report runs, and that no `studio_llm_down`/report alert fires; `studio_llm_server_errors`
-  maps to ErrorChunk events and `studio_llm_cache_misses` uses the all-requests prefix-cache ratio (threshold provisional).
+  exo; exo rejects `reasoning_effort: off` (use `none`; Hermes configs use none/low/high/xhigh and exo clamps `max` to
+  `xhigh`). Live verification still needed after the cluster flip: run both collectors against the master API to confirm
+  cluster `/state` + `/metrics` shapes, worker `up=1`, the snapshot-based `_6h` windows after two report runs, and that
+  no `studio_llm_down`/report alert fires.
 
 ## Cutover field notes (2026-12-21, first live flip fork -> exo)
 
@@ -221,3 +259,34 @@ same lock/hold/log conventions so `dsv-mode` quiesce/restore, the broker and the
   + `studio-llm.sh` shim, Hermes config wired to `mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL`
   (`config.yaml.bak-20261221-231938`), probe/report dual-backend live (`backend=2`, `up=1`), quiesce stops both in 4 s,
   restore brings both back in 23 s (`generates=1`).
+
+## Cluster cutover notes (exo 2-node home cluster, prepared offline)
+
+* **Why Tailscale for discovery**: macOS 26/27 TCC blocks local-subnet traffic from `nohup`/detached processes. With LAN
+  peers in `EXO_DISCOVERY_UNICAST_PEERS` both Studios elected themselves master (`nodeIdentities=1`); with the peer's
+  Tailscale IP (`100.66.38.13:52613` on studio-1, `100.91.246.26:52613` on studio-2) `/state` reports `nodeIdentities=2`
+  in ~15 s and the empirical window verified two distinct instances placed and serving concurrently.
+* **One namespace, one API**: both nodes use `EXO_ZENOH_NAMESPACE=QWEN4_HOME`; only Studio 1 runs the API
+  (`--force-master --api-port 52600`); Studio 2 runs `--no-api` with `--api-port 52600` still in argv so `stop_qwen4.sh`,
+  rig guard and dsv41 pgrep patterns keep matching it.
+* **Cutover order (first cluster window)**: stage with
+  `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_backend=exo` (verify fails on drift, expected), then
+  restart BOTH nodes in one batch with `-e studio_llm_do_restart=true -e studio_llm_serial=2`. `serial=2` is required
+  because the master launcher waits for the worker and the worker waits for the master; a serial=1 restart from two
+  separate single-node lanes would time out waiting on the old namespace. After the cluster is live, host-by-host
+  converges work. Then run `ops/wire_exo_cluster.py` (backup + parse check; `--check` first) on the workstation and
+  reload Hermes.
+* **Cold start order**: either node first works. Worker first: `--no-api` process retries discovery; launcher waits for
+  master API; when master starts it waits for 2 nodes, sees the beacon, places two instances on distinct nodes. Master
+  first: its launcher waits for 2 nodes; worker joins and it places. Both concurrently: same, whichever discovery order
+  completes first.
+* **Instance placement**: place one instance, wait its runner Ready (~12 s), then request the second placement so the
+  memory-aware placement picks the other node (one 62 GB instance fills a node's headroom). The launcher refuses a
+  placement whose `nodeToRunner` node is already used, deletes duplicate/failed/extra instances, and retries on
+  `Waiting for the nodes to report their memory`.
+* **Untested live items** (prepared offline only): both Studio templates rendered + DRY_RUN/fake-cluster tested, pytest
+  suites green, ansible `--syntax-check` only. Not yet exercised against the live Studios: ansible converge/restart with
+  `serial=2`, real master placement against the live 2-node cluster, worker-first cold start on the actual Macs, canary
+  generation on the worker via master API, verify-exo on both roles, cluster monitoring collectors against real
+  `/state` + `/metrics` + worker `up=1`, dsv41 quiesce/restore and broker against the live cluster, and the live
+  `wire_exo_cluster.py` cutover (tested only on a copy of the live config).

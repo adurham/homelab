@@ -55,34 +55,43 @@ exo_instances{model_id="%(m)s"} 1.0
 """ % {"m": MODEL_ID}
 
 
-def exo_state(runner="RunnerReady", model_id=MODEL_ID, instances=True, tasks=None):
+def exo_state(runner="RunnerReady", model_id=MODEL_ID, instances=True, tasks=None, nodes=("n1", "n2"), runners_override=None):
+    """A 2-node cluster /state: two instances (i1/r1 on nodes[0], i2/r2 on nodes[1]) by default."""
     insts = {}
+    runners = {}
     if instances:
-        insts["i1"] = {
-            "MlxRingInstance": {
-                "shardAssignments": {
-                    "modelId": model_id,
-                    "runnerToShard": {"r1": {}},
-                    "nodeToRunner": {"n1": "r1"},
+        for i, (iid, rid) in enumerate((("i1", "r1"), ("i2", "r2"))):
+            node = nodes[i] if i < len(nodes) else "n%d" % (i + 1)
+            insts[iid] = {
+                "MlxRingInstance": {
+                    "shardAssignments": {
+                        "modelId": model_id,
+                        "runnerToShard": {rid: {}},
+                        "nodeToRunner": {node: rid},
+                    }
                 }
             }
-        }
-    state = {"instances": insts, "runners": {"r1": {runner: {}}}}
+            runners[rid] = {runner: {}}
+    if runners_override is not None:
+        runners = runners_override
+    state = {"instances": insts, "runners": runners, "nodeIdentities": {n: {} for n in nodes}}
     if tasks is not None:
         state["tasks"] = tasks
     return state
 
 
 def exo_lane(state=None, metrics=EXO_METRICS, models=(MODEL_ID,), ready=True, requests_total=10):
-    """A fake read_lane() result for probe tests."""
+    """A fake read_lane() result for probe tests (2-node cluster: 2 instances, 2 runners ready)."""
     return {
         "backend": "exo",
         "http_ok": 1,
         "up": 1 if ready else 0,
         "model_listed": 1 if MODEL_ID in models else 0,
-        "exo_instances": 1,
-        "exo_runners_ready": 1 if ready else 0,
-        "exo_runners_total": 1,
+        "exo_instances": 2,
+        "exo_ready_instances": 2 if ready else 0,
+        "exo_ready_nodes": 2 if ready else 0,
+        "exo_runners_ready": 2 if ready else 0,
+        "exo_runners_total": 2,
         "exo_runners_failed": 0,
         "exo_in_flight": 2,
         "exo_requests_total": requests_total,
@@ -142,8 +151,9 @@ def test_probe_detects_exo_and_readiness(monkeypatch):
     assert lane["backend"] == "exo"
     assert lane["http_ok"] == 1 and lane["up"] == 1
     assert lane["model_listed"] == 1
-    assert lane["exo_instances"] == 1
-    assert lane["exo_runners_ready"] == 1 and lane["exo_runners_total"] == 1 and lane["exo_runners_failed"] == 0
+    assert lane["exo_instances"] == 2
+    assert lane["exo_ready_instances"] == 2 and lane["exo_ready_nodes"] == 2
+    assert lane["exo_runners_ready"] == 2 and lane["exo_runners_total"] == 2 and lane["exo_runners_failed"] == 0
     assert lane["exo_in_flight"] == 2
     assert lane["exo_requests_total"] == 10.0
     assert lane["exo_error_chunks_total"] == 2.0
@@ -260,8 +270,8 @@ def test_probe_rows_exo_and_last_completed_cache(monkeypatch):
     assert r["admission_refused_total"] == 0
     assert r["in_flight"] == 2
     assert r["model_listed"] == 1
-    assert r["exo_instances"] == 1
-    assert r["exo_runners_ready"] == 1 and r["exo_runners_total"] == 1 and r["exo_runners_failed"] == 0
+    assert r["exo_instances"] == 2
+    assert r["exo_runners_ready"] == 2 and r["exo_runners_total"] == 2 and r["exo_runners_failed"] == 0
     assert r["exo_requests_total"] == 10
     assert r["exo_error_chunks_total"] == 2 and r["exo_tool_call_parse_failures_total"] == 1
     assert r["last_completed_age_seconds"] == 0
@@ -374,7 +384,7 @@ def fmt(ts_epoch):
 
 def exo_log(now):
     lines = [
-        f"{fmt(now - 8 * 3600)} studio-exo-llm: launched exo pid 4242 (api :52600 zenoh :52614 discovery :52613 namespace QWEN4_HOME_S1)",
+        f"{fmt(now - 8 * 3600)} studio-exo-llm: launched exo pid 4242 role=master cluster=QWEN4_HOME namespace=QWEN4_HOME peers=100.66.38.13:52613",
         f"[ {fmt(now - 8 * 3600)}.100 | INFO     | exo.main:main_inner:367 ] pid = 4242",
         f"\x1b[36m[ {fmt(now - 5 * 3600)}.000 | INFO     | exo.worker.engines.mlx.generator.generate:warmup_inference:2190 ] "
         f"warming up inference for instance: {MODEL_ID}\x1b[0m",
@@ -674,3 +684,141 @@ def test_report_hist_quantile_and_prom_parser():
     assert mod.hist_quantile({"buckets": [], "count": 0.0, "sum": 0.0}, 0.5) is None
     assert mod.prom_sum(metrics, "exo_tool_call_parse_failures_total") == 1.0
     assert mod.prom_sum(metrics, "exo_prefix_cache_hits_total", hit_kind="exact") == 5.0
+
+
+# ---------------------------------------------------------------- cluster semantics (one master API, 2 nodes)
+
+
+def test_probe_exo_up_requires_two_ready_instances_on_distinct_nodes(monkeypatch):
+    mod = load_probe()
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    one_node_state = exo_state(nodes=("n1", "n1"))
+    fake = FakeHTTP(
+        {
+            "/health": (404, "{}"),
+            "/state": (200, json.dumps(one_node_state).encode()),
+            "/v1/models": (200, json.dumps({"data": [{"id": MODEL_ID}]}).encode()),
+            "/metrics": (200, EXO_METRICS.encode()),
+        }
+    )
+    monkeypatch.setattr(mod, "http_get", fake)
+    lane = mod.read_lane("100.91.246.26")
+    assert lane["backend"] == "exo" and lane["up"] == 0 and lane["exo_ready_nodes"] == 1
+
+    single = exo_state()
+    single["instances"].pop("i2")
+    fake.routes["/state"] = (200, json.dumps(single).encode())
+    lane = mod.read_lane("100.91.246.26")
+    assert lane["up"] == 0 and lane["exo_ready_instances"] == 1
+
+
+def test_probe_cluster_worker_up_derives_from_master_and_ssh_procs(monkeypatch):
+    mod = load_probe()
+    lane = exo_lane(ready=True)
+    monkeypatch.setattr(mod, "read_lane", lambda *a, **k: (_ for _ in ()).throw(AssertionError("worker must not probe local API")))
+
+    remote = exo_remote_state(procs=1, exo_procs=1)
+    monkeypatch.setattr(mod, "read_state", lambda host: remote)
+    name, rows, _ = mod.probe(("studio-2", "macstudio-m4-2", "100.66.38.13", 1), {}, cluster_lane=lane)
+    r = dict(rows)
+    assert name == "studio-2" and r["up"] == 1 and r["backend"] == 2 and r["server_procs"] == 1
+
+    down = exo_remote_state(procs=0, exo_procs=0)
+    monkeypatch.setattr(mod, "read_state", lambda host: down)
+    _, rows, _ = mod.probe(("studio-2", "macstudio-m4-2", "100.66.38.13", 1), {}, cluster_lane=lane)
+    assert dict(rows)["up"] == 0
+
+    # cluster not ready on master -> both nodes up 0 even with procs running
+    monkeypatch.setattr(mod, "read_state", lambda host: remote)
+    _, rows, _ = mod.probe(("studio-1", "macstudio-m4-1", "100.91.246.26", 0), {}, cluster_lane=exo_lane(ready=False))
+    assert dict(rows)["up"] == 0
+
+
+def test_probe_main_reads_master_api_once_for_both_nodes(monkeypatch, tmp_path):
+    mod = load_probe()
+    calls = []
+    lane = exo_lane(ready=True)
+
+    def fake_read_lane(ip, port=mod.PORT):
+        calls.append((ip, port))
+        return dict(lane)
+
+    monkeypatch.setattr(mod, "read_lane", fake_read_lane)
+    monkeypatch.setattr(mod, "read_state", lambda host: exo_remote_state(procs=1, exo_procs=1))
+    monkeypatch.setattr(mod.time, "time", lambda: 1234.0)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(mod, "NODES", [("studio-1", "macstudio-m4-1", "100.91.246.26", 0),
+                                       ("studio-2", "macstudio-m4-2", "100.66.38.13", 1)])
+    import io
+    import sys
+
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "argv", ["studio-llm-probe.py", "--print"])
+    monkeypatch.setattr(sys, "stdout", out)
+    assert mod.main() == 0
+    text = out.getvalue()
+    assert calls == [("100.91.246.26", mod.PORT)]
+    assert 'hermes_lane_probe_up{node="studio-1"} 1' in text
+    assert 'hermes_lane_probe_up{node="studio-2"} 1' in text
+    assert 'hermes_lane_probe_backend{node="studio-2"} 2' in text
+    assert 'hermes_lane_probe_exo_instances{node="studio-2"} 2' in text
+
+
+def test_report_exo_health_requires_cluster_shape(monkeypatch):
+    mod = load_report()
+    monkeypatch.setattr(mod, "http_get", FakeHTTP({"/v1/models": (200, json.dumps({"data": [{"id": MODEL_ID}]}))}))
+    one = exo_state()
+    one["instances"].pop("i2")
+    assert mod.exo_health(one, "ip")["model_ready"] is False
+    same = exo_state(nodes=("n1", "n1"))
+    assert mod.exo_health(same, "ip")["model_ready"] is False
+    assert mod.exo_health(exo_state(), "ip")["model_ready"] is True
+
+
+def _cluster_report_ssh(log_text, stamp, sysinfo_by_host):
+    def fake_ssh(host, cmd, timeout=60):
+        if "studio-llm.log" in cmd:
+            return log_text
+        if "stamp.json" in cmd:
+            return json.dumps(stamp)
+        if "sysctl" in cmd:
+            return sysinfo_by_host[host]
+        return ""
+
+    return fake_ssh
+
+
+def test_report_main_cluster_worker_up_from_master_and_procs(monkeypatch, tmp_path):
+    mod = load_report()
+    now = float(int(time.time()))
+    monkeypatch.setattr(mod, "NODES", [("studio-1", "macstudio-m4-1", "100.91.246.26"),
+                                       ("studio-2", "macstudio-m4-2", "100.66.38.13")])
+    stamp = {"backend": "exo", "role": "master", "model_id": MODEL_ID, "exo_git": "abc1234", "started": "2026-12-21 22:00:00"}
+    ssh_healthy = _cluster_report_ssh(exo_log(now), stamp,
+                                      {"macstudio-m4-1": "120000 512.5 85 1234", "macstudio-m4-2": "120000 512.5 85 1234"})
+    monkeypatch.setattr(mod, "ssh", ssh_healthy)
+    monkeypatch.setattr(mod, "http_get", report_http_exo())
+    db = tmp_path / "state.db"
+    make_state_db(str(db))
+    prom = tmp_path / "lane.prom"
+    summary = tmp_path / "summary.txt"
+    cache = tmp_path / "snapshots.json"
+    rc = mod.main(["--hours", "24", "--host", "macstudio-m4-1", "--prom", str(prom), "--summary", str(summary),
+                   "--state-db", str(db), "--cache", str(cache)])
+    assert rc == 0
+    text = prom.read_text()
+    assert 'hermes_local_lane_up{node="studio-1"} 1' in text
+    assert 'hermes_local_lane_up{node="studio-2"} 1' in text
+    assert 'hermes_local_lane_backend{node="studio-2"} 2' in text
+
+    # worker process gone: studio-2 up 0 while the master node stays up
+    ssh_worker_down = _cluster_report_ssh(exo_log(now), stamp,
+                                          {"macstudio-m4-1": "120000 512.5 85 1234", "macstudio-m4-2": "120000 512.5 85 "})
+    monkeypatch.setattr(mod, "ssh", ssh_worker_down)
+    prom2 = tmp_path / "lane2.prom"
+    rc = mod.main(["--hours", "24", "--host", "macstudio-m4-1", "--prom", str(prom2), "--summary", str(summary),
+                   "--state-db", str(db), "--cache", str(cache)])
+    assert rc == 0
+    text2 = prom2.read_text()
+    assert 'hermes_local_lane_up{node="studio-1"} 1' in text2
+    assert 'hermes_local_lane_up{node="studio-2"} 0' in text2

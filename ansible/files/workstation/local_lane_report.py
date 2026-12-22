@@ -5,10 +5,15 @@
       alerts originate in Grafana.
 Read-only. Bars are the multi-day acceptance bars agreed with Adam/Fable; every bar prints PASS / FAIL / NO-DATA.
 
-Dual backend (the lane on :52600 is either the mlx_vlm fork or exo single-node; detected over HTTP):
+Dual backend (the lane on :52600 is either the mlx_vlm fork or the exo CLUSTER; detected over HTTP):
   fork  GET /health (model_ready); latency/cache/error stats parsed from the fork's structured log lines.
-  exo   GET /state + /v1/models (model listed and a resident instance whose runners are Ready/Running) and GET /metrics
-        (exo's own Prometheus endpoint). Exo stats come from the real exo counters/histograms, not log greps:
+  exo   ONE 2-node exo cluster behind the Studio 1 master API (Studio 2 is a --no-api worker): GET /state + /v1/models
+        + /metrics are read ONCE from the master (NODES[0] / LOCAL_LANE_MASTER_IP). Cluster ready = the pinned model is
+        listed and master /state holds >=2 ready instances (runners Ready/Running) on >=2 distinct nodes. Per node, up =
+        cluster ready AND that node's ssh probe shows its exo process running (server_procs > 0): the worker has no API
+        of its own, so its up must not go 0 in a healthy cluster. backend/http_ok/exo_* are cluster-wide values from the
+        master API repeated per node label (metric names/contract unchanged). Exo stats come from the real exo
+        counters/histograms, not log greps:
           exo_generation_requests_total, exo_chunk_events_total{kind=ErrorChunk} (failed generations; the closest
           equivalent of HTTP 500s - exo writes no HTTP access log), exo_tool_call_parse_failures_total,
           exo_prefix_cache_hits_total{hit_kind=none|partial|exact}, exo_generation_tps / exo_prompt_tps histograms.
@@ -49,6 +54,8 @@ NODES = [
 ]
 PORT = 52600
 EXO_MODEL_ID = os.environ.get("LOCAL_LANE_EXO_MODEL_ID", "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL")
+EXO_MIN_INSTANCES = int(os.environ.get("LOCAL_LANE_EXO_MIN_INSTANCES", "2"))
+EXO_MIN_NODES = int(os.environ.get("LOCAL_LANE_EXO_MIN_NODES", "2"))
 BACKEND_CODE = {None: 0, "unknown": 0, "fork": 1, "exo": 2}
 DEFAULT_STATE_DB = os.path.expanduser("~/.hermes/state.db")
 DEFAULT_SUMMARY = os.path.expanduser("~/.hermes/cache/local-lane-server-summary.txt")
@@ -151,7 +158,10 @@ def exo_instance_infos(inst):
         return
     model_id = assignments.get("modelId") or assignments.get("model_id")
     runner_map = assignments.get("runnerToShard") or assignments.get("runner_to_shard") or {}
-    yield model_id, (list(runner_map.keys()) if isinstance(runner_map, dict) else [])
+    runner_ids = list(runner_map.keys()) if isinstance(runner_map, dict) else []
+    node_map = assignments.get("nodeToRunner") or assignments.get("node_to_runner") or {}
+    node_ids = set(node_map.keys()) if isinstance(node_map, dict) else set()
+    yield model_id, runner_ids, node_ids
 
 
 def runner_up(status):
@@ -159,7 +169,11 @@ def runner_up(status):
 
 
 def exo_health(state, ip, port=PORT):
-    """Synthesize the fork's /health shape from exo /state + /v1/models for the report's health consumers."""
+    """Synthesize the fork's /health shape from exo /state + /v1/models for the report's health consumers.
+
+    Cluster semantics: model_ready requires >=EXO_MIN_INSTANCES (2) ready instances of the pinned model on >=2 distinct
+    nodes (nodeToRunner keys; instance ids when node ids are absent).
+    """
     status, text = http_get(ip, port, "/v1/models")
     ids = set()
     if status == 200:
@@ -170,24 +184,29 @@ def exo_health(state, ip, port=PORT):
                     ids.add(entry["id"])
     instances = state.get("instances") or {}
     runners = state.get("runners") or {}
-    ready = False
+    ready_instances = 0
+    ready_nodes = set()
     first_model = ""
     if isinstance(instances, dict) and isinstance(runners, dict):
-        for inst in instances.values():
-            for model_id, runner_ids in exo_instance_infos(inst):
+        for iid, inst in instances.items():
+            for model_id, runner_ids, node_ids in exo_instance_infos(inst):
                 if model_id and not first_model:
                     first_model = model_id
                 if model_id != EXO_MODEL_ID:
                     continue
                 if runner_ids and all(runner_up(runners.get(r)) for r in runner_ids):
-                    ready = True
+                    ready_instances += 1
+                    ready_nodes |= (node_ids or {"inst:%s" % iid})
     model_listed = EXO_MODEL_ID in ids
+    cluster_ready = bool(
+        model_listed and ready_instances >= EXO_MIN_INSTANCES and len(ready_nodes) >= EXO_MIN_NODES
+    )
     health = {
-        "model_ready": bool(model_listed and ready),
+        "model_ready": cluster_ready,
         "model_listed": model_listed,
         "loaded_model": EXO_MODEL_ID if model_listed else first_model,
     }
-    if ready and not model_listed:
+    if cluster_ready and not model_listed:
         health["loaded_model"] = EXO_MODEL_ID
     return health
 
@@ -462,8 +481,38 @@ def save_snapshots(path, data):
         pass
 
 
-def collect(host, ip, hours, now, snapshots=None, port=PORT):
-    """Everything the server side can tell about one node, or None when the node cannot be read at all."""
+def collect_http(ip, port, now):
+    """HTTP probe of one API endpoint -> {backend, health, exo_state, exo_snapshot}."""
+    health = {}
+    backend = "unknown"
+    exo_state = None
+    exo_snapshot = None
+    hstatus, htext = http_get(ip, port, "/health", timeout=10)
+    if hstatus == 200:
+        doc = _json_dict(htext)
+        if doc is not None and "model_ready" in doc:
+            backend = "fork"
+            health = doc
+    if backend == "unknown":
+        sstatus, stext = http_get(ip, port, "/state", timeout=10)
+        if sstatus == 200:
+            doc = _json_dict(stext)
+            if doc is not None and any(k in doc for k in ("instances", "runners", "topology")):
+                backend = "exo"
+                exo_state = doc
+                health = exo_health(doc, ip, port)
+                mstatus, mtext = http_get(ip, port, "/metrics", timeout=10)
+                if mstatus == 200:
+                    exo_snapshot = exo_make_snapshot(parse_prom_text(mtext), now, None)
+    return {"backend": backend, "health": health, "exo_state": exo_state, "exo_snapshot": exo_snapshot}
+
+
+def collect(host, ip, hours, now, snapshots=None, port=PORT, shared_http=None):
+    """Everything the server side can tell about one node, or None when the node cannot be read at all.
+
+    shared_http: cluster probe result from collect_http(master_ip) used for every node when the master answers as exo
+    (single master API; per-node up is ANDed with the node's own ssh proc count below).
+    """
     since = now - hours * 3600
     rs = now - 6 * 3600
     log_text = ssh(host, "tail -n 60000 ~/Library/Logs/studio-llm.log", 90)
@@ -484,38 +533,46 @@ def collect(host, ip, hours, now, snapshots=None, port=PORT):
         stamp = {}
     d["stamp"] = stamp
 
-    # ---------- HTTP: detect backend and readiness ----------
-    health = {}
-    backend = "unknown"
-    hstatus, htext = http_get(ip, port, "/health", timeout=10)
-    if hstatus == 200:
-        doc = _json_dict(htext)
-        if doc is not None and "model_ready" in doc:
-            backend = "fork"
-            health = doc
-    exo_state = None
-    exo_snapshot = None
-    if backend == "unknown":
-        sstatus, stext = http_get(ip, port, "/state", timeout=10)
-        if sstatus == 200:
-            doc = _json_dict(stext)
-            if doc is not None and any(k in doc for k in ("instances", "runners", "topology")):
-                backend = "exo"
-                exo_state = doc
-                health = exo_health(doc, ip, port)
-                mstatus, mtext = http_get(ip, port, "/metrics", timeout=10)
-                if mstatus == 200:
-                    exo_snapshot = exo_make_snapshot(parse_prom_text(mtext), now, None)
+    # ---------- HTTP: detect backend and readiness (single master API for the exo cluster) ----------
+    http_info = shared_http if shared_http is not None else collect_http(ip, port, now)
+    if shared_http is None and http_info.get("backend") == "unknown":
+        master_ip = os.environ.get("LOCAL_LANE_MASTER_IP") or (NODES[0][2] if NODES else "")
+        if master_ip and master_ip != ip:
+            # The worker (--no-api) has no local API: fall back to the Studio 1 master API for cluster state.
+            http_info = collect_http(master_ip, port, now)
+    backend = http_info.get("backend", "unknown")
+    health = dict(http_info.get("health") or {})
+    exo_state = http_info.get("exo_state")
+    exo_snapshot = http_info.get("exo_snapshot")
+    if exo_snapshot is not None:
+        exo_snapshot = dict(exo_snapshot)
     d["backend"] = backend
-    d["health"] = health
-    d["exo_state"] = exo_state
     sysinfo = ssh(
         host,
         "sysctl -n iogpu.wired_limit_mb; sysctl -n vm.swapusage | sed 's/.*used = \\([0-9.]*\\)M.*/\\1/'; df -g /Users | awk 'NR==2{print $4}'; "
         "p=$(pgrep -f 'mlx_vlm.server.*52600' | head -1); [ -n \"$p\" ] || p=$(pgrep -f '[-]m exo .*--api-port 52600' | head -1); "
-        "[ -n \"$p\" ] && ps -o rss= -p \"$p\"",
+        "[ -n \"$p\" ] && ps -o rss= -p \"$p\"; "
+        "echo \"procs=$({ pgrep -f 'mlx_vlm.server.*52600' >/dev/null && pgrep -f 'mlx_vlm.server.*52600' || true; pgrep -f '[-]m exo .*--api-port 52600' || true; } | wc -l | tr -d ' ')\"",
     ).split()
-    d["wired"], d["swap_mb"], d["free_gb"], d["rss_kb"] = (sysinfo + ["", "", "", ""])[:4]
+    procs = None
+    cleaned = []
+    for tok in sysinfo:
+        if tok.startswith("procs="):
+            try:
+                procs = int(tok.split("=", 1)[1])
+            except ValueError:
+                procs = None
+        else:
+            cleaned.append(tok)
+    d["wired"], d["swap_mb"], d["free_gb"], d["rss_kb"] = (cleaned + ["", "", "", ""])[:4]
+    if procs is None:
+        procs = 1 if d["rss_kb"] else 0
+    d["procs"] = procs
+    if backend == "exo":
+        # Per-node up = master cluster ready AND this node's exo process is alive (worker Studio 2 is --no-api).
+        health["model_ready"] = bool(health.get("model_ready") and procs > 0)
+    d["health"] = health
+    d["exo_state"] = exo_state
 
     iwait_6h, bwait_6h = [], []  # fork: queue waits (s) of interactive/background requests in the last 6 h
     rows_p, rows_d = [], []
@@ -772,9 +829,14 @@ def main(argv=None):
     cache = load_snapshots(args.cache)
     results = {}
     new_snaps = {}
+    # Single master API for the exo cluster: probe it once; when it answers as exo, every node shares the cluster state
+    # and per-node up is derived there + the node's ssh proc count (worker Studio 2 has no API of its own).
+    master_ip = os.environ.get("LOCAL_LANE_MASTER_IP") or (NODES[0][2] if NODES else "")
+    master_http = collect_http(master_ip, PORT, now) if master_ip else None
+    shared_http = master_http if master_http and master_http.get("backend") == "exo" else None
     for node, host, ip in NODES:
         snaps = cache.get(node) if isinstance(cache.get(node), list) else []
-        d, snap = collect(host, ip, H, now, snaps)
+        d, snap = collect(host, ip, H, now, snaps, shared_http=shared_http)
         results[node] = d
         if snap is not None:
             merged = snaps + [snap]
@@ -896,8 +958,8 @@ def main(argv=None):
     m("bars_failed", sum(1 for _, s, _ in bars if s == "FAIL"), lab(primary_node))
     m("bars_no_data", sum(1 for _, s, _ in bars if s == "NO-DATA"), lab(primary_node))
     HELP = {
-        "backend": "Backend serving :52600: 0 unknown/unreachable, 1 fork (/health), 2 exo (/state + /v1/models).",
-        "up": "1 when the Studio local lane reports a loaded, ready model (6-hourly sample; liveness alerts use hermes_lane_probe_up).",
+        "backend": "Backend detected at the single master API (NODES[0]/LOCAL_LANE_MASTER_IP): 0 unknown/unreachable, 1 fork (/health), 2 exo cluster (/state on the Studio 1 master).",
+        "up": "1 when this Studio node's home-cluster lane is ready: exo cluster master API shows >=2 ready instances on >=2 distinct nodes AND the node's ssh state shows its exo process running; fork: /health model_ready (6-hourly sample; liveness alerts use hermes_lane_probe_up).",
         "requests_completed": "Chat requests completed in the report window (exo: sum of exo_generation_requests_total).",
         "cache_hit_ratio": "Fork: share of tool-loop continuations with >=80% of the earlier prompt cached. Exo: share of completed requests whose exo prefix-cache outcome is partial or exact (no continuation filter).",
         "cache_continuations": "Fork: tool-loop continuations in the window. Exo: completed requests classified by exo_prefix_cache_hits_total (proxy denominator; exo has no continuation detector).",
@@ -923,7 +985,7 @@ def main(argv=None):
         "bars_failed": "Acceptance bars currently FAILing (primary node).",
         "bars_no_data": "Acceptance bars with not enough data to judge (primary node).",
         "report_timestamp_seconds": "Unix time this node's report was generated (alert when stale).",
-        "tool_parse_failures": "Exo only: tool-call generations that failed to parse, report window (exo_tool_call_parse_failures_total).",
+        "tool_parse_failures": "Exo only, cluster-wide from master /metrics: tool-call generations that failed to parse, report window (exo_tool_call_parse_failures_total).",
         "tool_parse_failures_6h": "Exo only: tool-call parse failures in the last 6 hours.",
         "queue_deferrals": "Exo only: log lines 'deferring task ... at concurrency limit' in the report window (requests queued at EXO_MAX_CONCURRENT_REQUESTS).",
         "queue_deferrals_6h": "Exo only: concurrency-limit deferrals in the last 6 hours.",

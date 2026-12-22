@@ -1,9 +1,16 @@
 ---
-# Read-only verify for the exo backend. Compares the live lane with the desired state and FAILS on drift or a failed check.
+# Read-only verify for the exo backend (2-node cluster: master API on Studio 1, worker --no-api on Studio 2).
+# Compares the live lane with the desired state and FAILS on drift or a failed check.
 # Callers set studio_llm_verify_quiet=true (the restart step) to get a recorded result instead of a failed play.
-- name: Verify the lane (exo backend, read-only)
+- name: Verify the lane (exo cluster backend, read-only)
   block:
-    - name: "Health endpoint (exo: resident instance ready and model listed)"
+    - name: Derive the cluster expectations for this host
+      ansible.builtin.set_fact:
+        studio_llm_exo_verify_instances: "{{ studio_llm_exo_cluster_instances if (studio_llm_exo_role in ['master', 'worker']) else 1 }}"
+        studio_llm_exo_verify_nodes: "{{ studio_llm_exo_cluster_nodes if (studio_llm_exo_role in ['master', 'worker']) else 1 }}"
+        studio_llm_exo_verify_api: "{{ ('http://127.0.0.1:' ~ studio_llm_port) if (studio_llm_exo_role in ['master', 'single']) else studio_llm_exo_master_api }}"
+
+    - name: "Health endpoint (exo cluster: master API lists the model and has 2 ready instances on 2 distinct nodes; worker also requires its local process)"
       ansible.builtin.shell: /bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --health
       args:
         executable: /bin/bash
@@ -11,13 +18,63 @@
       changed_when: false
       register: studio_llm_health
 
-    - name: The pinned model is the one loaded and ready
+    - name: The pinned model is loaded and the cluster is ready (instances, runners and cluster nodes match)
       ansible.builtin.assert:
         that:
-          - "'ready: model=' ~ studio_llm_exo_model_id ~ ' ' in studio_llm_health.stdout"
+          - "'ready: model={{ studio_llm_exo_model_id }} instances={{ studio_llm_exo_verify_instances }} runners={{ studio_llm_exo_verify_instances }} cluster_nodes={{ studio_llm_exo_verify_nodes }}' in studio_llm_health.stdout"
         fail_msg: "{{ studio_llm_health.stdout }}"
 
-    - name: The exo server process carries the desired env, model, ports and namespace
+    - name: The master API /state reports the cluster nodes and ready instances on distinct nodes
+      ansible.builtin.shell: |
+        set -eu
+        /usr/bin/python3 - "{{ studio_llm_exo_verify_api }}/state" "{{ studio_llm_exo_model_id }}" "{{ studio_llm_exo_verify_instances }}" "{{ studio_llm_exo_verify_nodes }}" <<'PY'
+        import json, sys, urllib.request
+        url, model_id, expect_instances, expect_nodes = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+        with urllib.request.urlopen(url, timeout=8) as r:
+            st = json.loads(r.read())
+        idents = st.get("nodeIdentities")
+        topo = st.get("topology") or {}
+        tnodes = topo.get("nodes") if isinstance(topo, dict) else None
+        cluster_nodes = max(len(idents) if isinstance(idents, (dict, list)) else 0,
+                            len(tnodes) if isinstance(tnodes, (dict, list)) else 0)
+        runners = st.get("runners") or {}
+        ready = 0
+        ready_nodes = set()
+        seen_nodes = set()
+        for iid, inst in (st.get("instances") or {}).items():
+            if not isinstance(inst, dict):
+                continue
+            body = None
+            for k in ("MlxRingInstance", "MlxJacclInstance"):
+                if isinstance(inst.get(k), dict):
+                    body = inst[k]
+                    break
+            if body is None and isinstance(inst.get("shardAssignments"), dict):
+                body = inst
+            if not isinstance(body, dict):
+                continue
+            sa = body.get("shardAssignments") or {}
+            nodes = set((sa.get("nodeToRunner") or {}).keys()) if isinstance(sa.get("nodeToRunner"), dict) else set()
+            nodes = nodes or {"inst:%s" % iid}
+            seen_nodes |= nodes
+            rids = list((sa.get("runnerToShard") or {}).keys())
+            if sa.get("modelId") != model_id or not rids:
+                continue
+            if all(isinstance(runners.get(r), dict) and ("RunnerReady" in runners.get(r) or "RunnerRunning" in runners.get(r)) for r in rids):
+                ready += 1
+                ready_nodes |= nodes
+        cluster_nodes = max(cluster_nodes, len(seen_nodes))
+        print("topology: cluster_nodes=%d ready_instances=%d distinct_nodes=%d" % (cluster_nodes, ready, len(ready_nodes)))
+        ok = (cluster_nodes >= expect_nodes and ready == expect_instances and len(ready_nodes) >= expect_nodes)
+        sys.exit(0 if ok else 1)
+        PY
+      args:
+        executable: /bin/bash
+      register: studio_llm_topology_check
+      check_mode: false
+      changed_when: false
+
+    - name: The exo process carries the desired env, role flags, model, ports and namespace
       ansible.builtin.shell: |
         set -eu
         set -o pipefail
@@ -32,18 +89,51 @@
         echo "$ENV" | grep -q '^PYTHONPATH={{ studio_llm_exo_checkout }}/src:{{ studio_llm_exo_checkout }}/mlx-lm' || bad="$bad PYTHONPATH"
         echo "$ENV" | grep -qx 'EXO_DASHBOARD_DIR={{ studio_llm_exo_dashboard_dir }}' || bad="$bad EXO_DASHBOARD_DIR"
         echo "$ENV" | grep -qx 'EXO_ZENOH_NAMESPACE={{ studio_llm_exo_namespace }}' || bad="$bad EXO_ZENOH_NAMESPACE"
+        echo "$ENV" | grep -qx 'EXO_DISCOVERY_UNICAST_PEERS={{ studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] }}' || bad="$bad EXO_DISCOVERY_UNICAST_PEERS"
         echo "$CMD" | grep -q "^{{ studio_llm_exo_python }} -m exo " || bad="$bad not-launched-from-live-venv"
-        echo "$CMD" | grep -q -- '--force-master' || bad="$bad force-master"
-        echo "$CMD" | grep -q -- '--offline' || bad="$bad offline"
-        echo "$CMD" | grep -q -- '--api-port {{ studio_llm_port }}' || bad="$bad api-port"
-        echo "$CMD" | grep -q -- '--zenoh-port {{ studio_llm_exo_zenoh_port }}' || bad="$bad zenoh-port"
-        echo "$CMD" | grep -q -- '--discovery-port {{ studio_llm_exo_discovery_port }}' || bad="$bad discovery-port"
-        echo "$CMD" | grep -q -- '--namespace {{ studio_llm_exo_namespace }}' || bad="$bad namespace"
+        {% if studio_llm_exo_role in ['master', 'single'] %}
+        if ! echo "$CMD" | grep -q -- '--force-master'; then bad="$bad force-master"; fi
+        if echo "$CMD" | grep -q -- '--no-api'; then bad="$bad unexpected-no-api"; fi
+        {% else %}
+        if ! echo "$CMD" | grep -q -- '--no-api'; then bad="$bad no-api"; fi
+        if echo "$CMD" | grep -q -- '--force-master'; then bad="$bad unexpected-force-master"; fi
+        {% endif %}
+        if ! echo "$CMD" | grep -q -- '--offline'; then bad="$bad offline"; fi
+        if ! echo "$CMD" | grep -q -- '--api-port {{ studio_llm_port }}'; then bad="$bad api-port"; fi
+        if ! echo "$CMD" | grep -q -- '--zenoh-port {{ studio_llm_exo_zenoh_port }}'; then bad="$bad zenoh-port"; fi
+        if ! echo "$CMD" | grep -q -- '--discovery-port {{ studio_llm_exo_discovery_port }}'; then bad="$bad discovery-port"; fi
+        if ! echo "$CMD" | grep -q -- '--namespace {{ studio_llm_exo_namespace }}'; then bad="$bad namespace"; fi
         [ -z "$bad" ] || { echo "DRIFT:$bad"; exit 1; }
-        echo "process matches desired state"
+        echo "process matches desired state (role={{ studio_llm_exo_role }})"
       args:
         executable: /bin/bash
       register: studio_llm_proc_check
+      check_mode: false
+      changed_when: false
+
+    - name: The run stamp records role, namespace, cluster model and discovery peers
+      ansible.builtin.shell: |
+        set -eu
+        /usr/bin/python3 - "{{ studio_llm_dir }}/run/stamp.json" <<'PY'
+        import json, sys
+        s = json.load(open(sys.argv[1]))
+        want = {
+            "backend": "exo",
+            "role": "{{ studio_llm_exo_role }}",
+            "cluster": "{{ studio_llm_exo_namespace }}",
+            "namespace": "{{ studio_llm_exo_namespace }}",
+            "peers": "{{ studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] }}",
+            "model_id": "{{ studio_llm_exo_model_id }}",
+        }
+        bad = [k for k, v in want.items() if s.get(k) != v]
+        if bad:
+            print("stamp drift: " + ",".join(bad) + " in " + json.dumps(s, sort_keys=True))
+            sys.exit(1)
+        print("stamp ok: role=%s cluster=%s namespace=%s peers=%s" % (s["role"], s["cluster"], s["namespace"], s["peers"]))
+        PY
+      args:
+        executable: /bin/bash
+      register: studio_llm_stamp_check
       check_mode: false
       changed_when: false
 
@@ -64,7 +154,7 @@
 
     - name: A request naming any other model is refused and does not unload the live model
       ansible.builtin.uri:
-        url: "http://127.0.0.1:{{ studio_llm_port }}/v1/chat/completions"
+        url: "{{ studio_llm_exo_verify_api }}/v1/chat/completions"
         method: POST
         body_format: json
         body: {model: "gpt-4o", max_tokens: 5, messages: [{role: user, content: "hi"}]}
@@ -72,7 +162,7 @@
         timeout: 20
       check_mode: false
 
-    - name: Still the same model afterwards
+    - name: Still the same model and cluster afterwards
       ansible.builtin.shell: /bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --health
       args:
         executable: /bin/bash
@@ -82,7 +172,7 @@
 
     - name: Generation works (17*23)
       ansible.builtin.uri:
-        url: "http://127.0.0.1:{{ studio_llm_port }}/v1/chat/completions"
+        url: "{{ studio_llm_exo_verify_api }}/v1/chat/completions"
         method: POST
         body_format: json
         body:
@@ -107,7 +197,8 @@
     - name: Summary
       ansible.builtin.debug:
         msg: >-
-          OK: {{ studio_llm_exo_model_id }} ready (exo single-node, no MTP), {{ studio_llm_health.stdout }},
+          OK: {{ studio_llm_exo_model_id }} ready (exo cluster role={{ studio_llm_exo_role }}, namespace={{ studio_llm_exo_namespace }},
+          peers={{ studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] }}), {{ studio_llm_health.stdout }},
           wired limit {{ studio_llm_wired.stdout }}, other-model request refused, 17*23 answered, {{ studio_llm_free_after.stdout }} GB free.
 
     - name: Record that every check passed

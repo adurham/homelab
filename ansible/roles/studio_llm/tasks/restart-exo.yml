@@ -47,7 +47,7 @@
 
 - name: Warm up (the first requests after a restart run slow while kernels compile)
   ansible.builtin.uri:
-    url: "http://127.0.0.1:{{ studio_llm_port }}/v1/chat/completions"
+    url: "{{ (('http://127.0.0.1:' ~ studio_llm_port) if (studio_llm_exo_role in ['master', 'single']) else studio_llm_exo_master_api) }}/v1/chat/completions"
     method: POST
     body_format: json
     body:
