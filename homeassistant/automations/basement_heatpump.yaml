@@ -16,14 +16,15 @@
     vent controller's downstairs heating bonus) or ecobee cool setpoint - 2F
     in cooling, plus input_number.basement_heatpump_offset.
 
-    The cool side only acts in cooling season - the basement does not cool in
-    winter (owner, 2026-12-22). Mirrors the vent controller's seasonal gate
-    (PRECOOL_MIN_OUTDOOR_F = 65): never while the ecobee is heating; the
-    basement may cool when the thermostat is set to Cool or its hvac_action is
-    cooling, and in auto (heat_cool) only when it is at least 65F outside
-    (missing outdoor reading = no cooling). Without the gate a 66F-heated
-    house let the basement drift past 70F on a 56F day and the head was sent
-    to cool at 61F (2026-12-22 14:20, room 70.7F).
+    The cool side only acts in cooling season - the basement never cools in
+    winter (owner, 2026-12-22). Hard outdoor floor: no cooling at all while
+    it is below 60F outside (owner's 55-60F band, top of the band so the
+    "never below that" rule always holds; missing outdoor reading = no
+    cooling). On top of that floor it still needs the thermostat behind it:
+    never while the ecobee is heating, and only when the thermostat is set
+    to Cool or Auto (heat_cool) or its hvac_action is cooling. Without the
+    gate a 66F-heated house let the basement drift past 70F on a 56F day and
+    the head was sent to cool at 61F (2026-12-22 14:20, room 70.7F).
 
     The head is driven as a dumb on/off heater: while the room wants heat it
     is sent the RUN extreme (86F, the top of the unit's range) so its own
@@ -100,21 +101,22 @@
         do_heat: >-
           {{ (heating_now and ref | float(0) < heat_target | float(0) + 0.3)
              or (not heating_now and ref | float(0) <= heat_target | float(0) - 0.7) }}
-        # Cooling season only - the basement does not cool in winter (owner,
-        # 2026-12-22). Mirrors the vent controller's seasonal gate
-        # (PRECOOL_MIN_OUTDOOR_F = 65): never while the thermostat is heating;
-        # allowed when the ecobee is set to Cool or is actually calling the
-        # compressor; in auto (heat_cool) only when outdoor >= 65F, failing
-        # closed when the outdoor reading is missing. Without it a 66F-heated
-        # house let the basement drift to 70.7F on a 56F day and the old check
-        # sent the head to cool at 61F (2026-12-22 14:20).
+        # Cooling season only - the basement never cools in winter (owner,
+        # 2026-12-22). Hard outdoor floor of 60F (owner's 55-60F band; top of
+        # the band so "never below that" always holds): below 60F outside the
+        # basement does not cool at all, whatever the thermostat says, and a
+        # missing outdoor reading fails closed. Above the floor it also needs
+        # the thermostat: not heating, mode Cool/Auto or action cooling.
+        # Without the gate a 66F-heated house let the basement drift to 70.7F
+        # on a 56F day and the old check sent the head to cool at 61F
+        # (2026-12-22 14:20).
         house_cooling: >-
           {% set mode = states('climate.ecobee_thermostat') %}
           {% set action = state_attr('climate.ecobee_thermostat', 'hvac_action') %}
           {% set outdoor = state_attr('weather.forecast_home', 'temperature') %}
-          {{ action != 'heating' and mode != 'heat'
-             and (action == 'cooling' or mode == 'cool'
-                  or (mode == 'heat_cool' and outdoor is not none and outdoor | float(0) >= 65)) }}
+          {{ outdoor is not none and outdoor | float(0) >= 60
+             and action != 'heating' and mode != 'heat'
+             and (action == 'cooling' or mode in ['cool', 'heat_cool']) }}
         do_cool: >-
           {{ house_cooling
              and ((cooling_now and ref | float(0) > cool_target | float(0) - 0.3)
