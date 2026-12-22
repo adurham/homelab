@@ -41,7 +41,7 @@ on() { local n=$1; shift; if [ "$n" = 1 ]; then s1 "$@"; else s2 "$@"; fi; }
 # true when the exo cluster lane is up on Studio N. NOT a bare 'python.*exo' match: the home Qwen4 lane is also
 # `venv/bin/python -m exo` (on :52600) and its command line contains '.exo/models', so that pattern matches it and
 # the shutdown helper would kill it. The cluster lane is the process listening on 52415 or an exo without --api-port 52600.
-exo_running() { on "$1" 'lsof -nP -iTCP:52415 -sTCP:LISTEN >/dev/null 2>&1 || for p in $(pgrep -f "[v]env/bin/python -m exo" 2>/dev/null); do ps -o command= -p "$p" 2>/dev/null | grep -q -- "--api-port 52600" || exit 0; done; exit 1'; }
+exo_running() { on "$1" 'lsof -nP -iTCP:52415 -sTCP:LISTEN >/dev/null 2>&1 && exit 0; for p in $(pgrep -f "[v]env/bin/python -m exo" 2>/dev/null); do ps -o command= -p "$p" 2>/dev/null | grep -q -- "--api-port 52600" || exit 0; done; exit 1'; }
 
 q4_state() { # print the Qwen4 home cluster's /state JSON from the Studio 1 master API (both nodes; empty when fork/down)
   curl -s -m 6 "$Q4_API/state" 2>/dev/null
