@@ -30,3 +30,22 @@ repo at `9a20bd4c` plus the stock repo's tokenizer and config files (same vocabu
 adds its model card (tag `running/2026-12-22/abliterated`). The stock folder stays on both Studios; to go back,
 revert the two `studio_llm_exo_model_*` lines in `ansible/roles/studio_llm/defaults/main.yml` and redeploy with a restart.
 Measured after the switch: 0 refusals on the 72 probe prompts (stock: 26); tool calls and thinking on/off work.
+
+## 2026-12-22 23:23: home lane moved to the upstream-merged build
+
+| | Running (home lane, both Studios) | Before (still installed) |
+|---|---|---|
+| checkout | `~/repos/exo-next` | `~/repos/exo-qwen4-mtp` + venv of `~/repos/exo` |
+| exo | `25e5c200c` (`integrate/upstream-20261222`) | `8fed8e831` (`qwen4-full`) |
+| mlx | `a4d84b7fb` (0.34.0.dev, built from source, `jaccl_v2opt`) | `4b4479d3b` |
+| mlx-lm | `65d307210` | `9a8f28632` |
+
+Tags `running/2026-12-22/next-home` mark all three. Role commits: `fbf83c5`, `689665b`.
+Roll back: `~/repos/sync-20261222/scripts-deploy/rollback.sh now`, then revert `689665b`, or the next
+deploy points the lane at `exo-next` again.
+
+- The DeepSeek lane still runs the old build. A DeepSeek window has not been tried on the real
+  Studios since the switch.
+- Studio 1 now passes requests to Studio 2 over Tailscale; the Studios' node keys have an expiry date.
+- Not fixed, older than this change: `m0/idle_age.sh` never matches exo's coloured log lines, so
+  opening a DeepSeek window stops the home lane without waiting for running chats.
