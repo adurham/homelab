@@ -45,17 +45,14 @@ studio_llm_model_min_free_gb: 80           # refuse to download unless this much
 studio_llm_drafter_path: "{{ studio_llm_models_dir }}/qwen4-35b-a3b-oQ8e-mtp-drafter"
 
 # --- exo backend (studio_llm_backend: exo) ---
-# The build the lane runs has a directory of its own, the same on both Studios: exo integrate/upstream-20261222 (the 2026-12 upstream merge) with its
-# mlx-lm, a venv with the compiled mlx, and the dashboard. The DeepSeek lane doesn't use it: that one stays on ~/repos/exo.
-# The build before it is still on both Studios. These three lines pointed at it (venv and dashboard were the DeepSeek lane's), so taking this change
-# back is the rollback. Nodes of different builds don't form a cluster: both Studios have to change, and restart, together.
-#   studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-qwen4-mtp"
-#   studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo"
-#   studio_llm_exo_dashboard_dir: "repos/exo/dashboard/build"
-studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-next"            # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm
-studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo-next"       # venv and dashboard
+# The build the lane runs has a directory of its own, the same on both Studios: exo's branch one-exo (the 2026-12 upstream merge, and what DeepSeek
+# needs to take turns with Qwen4 in one cluster) with its mlx-lm, a venv with the compiled mlx, and the dashboard. Both models run from it.
+# The build before it, without the turns, is still on both Studios in ~/repos/exo-next: with that name in these three lines instead, and the rest of
+# this change taken back, the lane is what it was. Nodes of different builds don't form a cluster: both Studios have to change, and restart, together.
+studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-one"             # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm
+studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo-one"        # venv and dashboard
 studio_llm_exo_python: "{{ studio_llm_exo_live_checkout }}/.venv/bin/python"
-studio_llm_exo_dashboard_dir: "repos/exo-next/dashboard/build"         # EXO_DASHBOARD_DIR (relative to the Studio home)
+studio_llm_exo_dashboard_dir: "repos/exo-one/dashboard/build"          # EXO_DASHBOARD_DIR (relative to the Studio home)
 # The model is the ORIGINAL weights directory (.REAL), not the fork's ple-view symlink:
 # ModelId("mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL").normalize() == mlx-community--Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL.
 # Since 2026-12-22 the served folder is the abliterated (refusals removed) weights of
@@ -91,6 +88,13 @@ studio_llm_exo_max_concurrent: 6
 # 2026-12-22): every cached prompt takes at least 0.34 GB, about 3 GB in real use, and exo counts almost none of that, so a limit in bytes never fires.
 # A running instance keeps the limit it was placed with; a new value needs a restart.
 studio_llm_exo_max_prefix_sessions: 8
+# --- DeepSeek V4.1, in turn with Qwen4 in this same cluster (dsv-mode swaps it in for a window; they don't fit side by side) ---
+studio_llm_swap_model_id: "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw"
+studio_llm_exo_runner_env_dir: "{{ studio_llm_dir }}/runner-env"              # one environment file per model, for its runners only (templates/runner-env)
+studio_llm_exo_thunderbolt_prefix: "192.168.201."                             # its two halves talk over the Thunderbolt cable: 0.1 ms, 70 ms over Tailscale
+# When a game needs the GPU: a DeepSeek runner that is told to stop has 15 s of work left (parks its conversations, closes its RDMA connection)
+studio_llm_exo_runner_stop_secs: 17
+
 # Serving env defaults (exo's equivalents of the fork's studio_llm_env; the launcher documents every one):
 studio_llm_exo_env_base:
   EXO_OFFLINE: "true"                      # air-gapped: only pre-staged local models, no internet checks/fetches
@@ -108,6 +112,12 @@ studio_llm_exo_env_base:
   EXO_UNLABELED_CLASS: "stream"            # unlabelled request: stream=True -> interactive, else background
   EXO_QWEN4_TOOL_PARSER: "qwen3_coder"     # structured tool_calls; "none" = raw text
   EXO_JIT_ENABLED: "0"                     # pinned model only: an unknown model id is 404, never auto-placed
+  EXO_MODELS_BY_TURNS: "{{ studio_llm_exo_model_id }},{{ studio_llm_swap_model_id }}"   # the one that is away is a 503 (Hermes turns to the cloud), not a 404 (it doesn't)
+  EXO_GUEST_MODELS: "{{ studio_llm_swap_model_id }}"                                    # only swapped in; the cluster never places it again by itself
+  EXO_RUNNER_ENV_DIR: "{{ studio_llm_exo_runner_env_dir }}"
+  EXO_RUNNER_ENV_REQUIRED: "{{ studio_llm_swap_model_id }}"                             # without its file it doesn't start, rather than run on Qwen4's settings
+  EXO_STABLE_RANK_ORDER: "1"               # Studio 1 is the one called: macOS lets Studio 2 call it over Thunderbolt, not the reverse
+  EXO_JACCL_COORD_IP_PREFIX: "{{ studio_llm_exo_thunderbolt_prefix }}"                  # ... at this address
 studio_llm_exo_env_all: "{{ studio_llm_exo_env_base | combine({'EXO_MAX_CONCURRENT_REQUESTS': (studio_llm_exo_max_concurrent | string)}) }}"
 
 # --- n-gram table on SSD (fork patch 14) ---

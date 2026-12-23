@@ -15,6 +15,11 @@
 #   studio-exo-llm.sh --health     exit 0 iff the cluster is ready (master API: model listed + 2 ready instances on 2 distinct
 #                                  nodes) AND, on the worker, this node's exo process is alive
 #   studio-exo-llm.sh --status     print lane state (role, cluster, peers, processes, health)
+#   studio-exo-llm.sh --home       end a DeepSeek window on this node, whatever state it is in, and serve Qwen4 again: lift the window's hold, unload
+#                                  every other model (DeepSeek parks its conversations), give the GPU memory setting back, then start as without
+#                                  arguments. Run it on both nodes. With a game on Studio 2 the master serves alone. Nothing else brings Qwen4 back.
+#   studio-exo-llm.sh --cluster-only
+#                                  start this node's exo during a window, without placing a model
 #   DRY_RUN=1 studio-exo-llm.sh    preflight + print the plan; touches nothing, makes no network call
 #
 # Cold start works in EITHER order (worker first then master, or both concurrently): the master launcher waits for 2 nodes and
@@ -25,7 +30,8 @@
 # Env overrides (for tests; production uses the rendered defaults):
 #   API_PORT, ZENOH_PORT, DISCOVERY_PORT, EXO_NAMESPACE, EXO_ROLE, EXO_DISCOVERY_UNICAST_PEERS, EXO_MASTER_API,
 #   EXO_CLUSTER, EXO_EXPECTED_INSTANCES, EXO_EXPECTED_NODES, EXO_MAX_PREFIX_SESSIONS, EXO_DIR, LIVE_EXO_DIR, EXO_PY, EXO_MODEL_DIR,
-#   QWEN4_MODEL_ID, EXO_CARD, EXO_DASHBOARD_DIR, EXO_LOG, EXO_PID_FILE, READY_TIMEOUT, DRY_RUN, DRY_RUN_VERIFY_IMPORT
+#   QWEN4_MODEL_ID, EXO_CARD, EXO_DASHBOARD_DIR, EXO_LOG, EXO_PID_FILE, READY_TIMEOUT, DRY_RUN, DRY_RUN_VERIFY_IMPORT, and in seconds, for --home:
+#   HOME_UNLOAD_TIMEOUT, HOME_API_PATIENCE, HOME_RUNNER_TIMEOUT, HOME_WAIT_FOR_OTHER, HOME_ALONE_AFTER
 #
 # Serving env exported to the exo process (rendered from studio_llm_exo_env_all; defaults in roles/studio_llm/defaults):
 #   EXO_OFFLINE=true                 air-gapped: only pre-staged local models, no internet checks/fetches
@@ -44,6 +50,10 @@
 #   EXO_UNLABELED_CLASS=stream       unlabelled: stream=True -> interactive, else background
 #   EXO_QWEN4_TOOL_PARSER=qwen3_coder structured tool_calls (never raw text)
 #   EXO_JIT_ENABLED=0                pinned model only: an unknown model id is a 404, never auto-placed
+#   EXO_MODELS_BY_TURNS              Qwen4 and DeepSeek: the one that isn't loaded is a 503, on which Hermes turns to the cloud
+#   EXO_GUEST_MODELS                 DeepSeek: never placed again by the cluster itself, a window that lost a Studio is over
+#   EXO_RUNNER_ENV_DIR, _REQUIRED    where DeepSeek's own environment is ({{ studio_llm_exo_runner_env_dir }}); it doesn't start without
+#   EXO_STABLE_RANK_ORDER=1, EXO_JACCL_COORD_IP_PREFIX={{ studio_llm_exo_thunderbolt_prefix }}     for a model on both Studios, see below
 #   EXO_MAX_CONCURRENT_REQUESTS={{ studio_llm_exo_max_concurrent }}  slots (measured: 3 streams 101 tok/s, 6 streams 143 tok/s)
 #   PYTHONPATH={{ studio_llm_exo_checkout }}/src:{{ studio_llm_exo_checkout }}/mlx-lm
 #   EXO_DASHBOARD_DIR={{ studio_llm_exo_dashboard_dir }}
@@ -51,10 +61,17 @@
 # Set on every instance the master places (it is not an environment variable of exo's):
 #   maxPrefixSessions={{ studio_llm_exo_max_prefix_sessions }}            finished prompts each runner keeps in its prefix cache (0 = no limit)
 #
-# Guards (same conventions as studio-llm.sh so the watchdog, dsv-mode quiesce/restore and the broker keep working):
+# DeepSeek V4.1 ({{ studio_llm_swap_model_id }}) takes turns with Qwen4 in this same cluster: dsv-mode (workstation) swaps it in through
+# the API, for a window. It needs all of both Studios. What it needs from its runners' environment is in EXO_RUNNER_ENV_DIR and reaches no other
+# model's runner. Its two halves talk over the Thunderbolt cable, where macOS lets a background process on Studio 2 call Studio 1 but not the
+# other way round: EXO_STABLE_RANK_ORDER=1 makes Studio 1 the one that is called.
+#
+# Guards (same conventions as studio-llm.sh so the watchdog, dsv-mode and the broker keep working):
 #  * single-flight lock: {{ studio_llm_state_dir }}/studio-llm.lock (a lock whose owner pid is gone is stale)
-#  * hold file: {{ studio_llm_state_dir }}/hold-local-llm stops the lane (dsv-mode, rig guard)
-#  * other-lane guard: refuses to start while the DeepSeek cluster lane (:52415) has a resident instance
+#  * hold file: {{ studio_llm_state_dir }}/hold-local-llm: Qwen4 isn't started. A window's hold has a line window=<id> and says until when;
+#    studio-llm-window-guard.py (cron) ends the window by itself when it is over. A hold without that line is somebody's own: --home respects it
+#  * other-lane guard: refuses to start while the old DeepSeek cluster lane (:52415) has a resident instance
+#  * other-model guard: a plain start refuses while this cluster has another model loaded, hold file or not (--home ends that)
 #  * stamp: {{ studio_llm_dir }}/run/stamp.json records role, namespace, cluster, peers (verify-exo checks them)
 set -u
 export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -260,6 +277,130 @@ cmd_status() {
   return 0
 }
 
+# 1: GPU memory that isn't used for a moment stays wired. DeepSeek needs that: macOS otherwise unwires its 107 GiB after 1-2 s and wires them again for
+# every step, and never catches up. 0: macOS's own way, what Qwen4 runs with.
+memory_setting() {
+  [ "$(/usr/sbin/sysctl -n iogpu.disable_wired_collector 2>/dev/null)" = "$1" ] && return 0
+  sudo -n /usr/sbin/sysctl "iogpu.disable_wired_collector=$1" >/dev/null 2>&1
+  [ "$(/usr/sbin/sysctl -n iogpu.disable_wired_collector 2>/dev/null)" = "$1" ]
+}
+
+exo_here() { pgrep -f "[-]m exo .*--api-port $PORT" 2>/dev/null | head -1; }
+
+# What the cluster holds besides Qwen4 instances, one "<id> <what> <model>" per line: instances of other models, and every deployment without an
+# instance (waiting or held: the cluster could place it later, next to what is placed now). Exit 1: no answer.
+not_home() {
+  curl -s -m 10 "$1/state" 2>/dev/null | "$PY_STD" -c '
+import json, sys
+home = sys.argv[1]
+try:
+    state = json.load(sys.stdin)
+    instances, deployments = state["instances"], state.get("deployments") or {}
+except Exception:
+    sys.exit(1)
+placed = set()
+for iid, tagged in instances.items():
+    body = next((v for k, v in tagged.items() if k.startswith("Mlx")), tagged)
+    model = (body.get("shardAssignments") or {}).get("modelId")
+    placed.add(body.get("deploymentId"))
+    if model != home:
+        print(iid, "instance", model)
+for did, deployment in deployments.items():
+    if did not in placed:
+        print(did, "deployment", (deployment.get("spec") or {}).get("modelId"))
+' "$MODEL_ID"
+}
+
+# This node's runner processes: the children of its exo, and what an exo that is gone left behind
+runners_here() {
+  local exo p parent
+  exo=$(exo_here)
+  for p in $(pgrep -f "${PY}.*multiprocessing[.]spawn" 2>/dev/null); do
+    parent=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+    if [ "$parent" = "${exo:-none}" ] || [ "$parent" = 1 ]; then printf '%s ' "$p"; fi
+  done
+}
+
+# cmd_stop clears the lock, which this start still needs
+stop_and_keep_lock() {
+  cmd_stop >>"$LOG" 2>&1
+  mkdir -p "$LOCK" && echo $$ >"$LOCK/pid"
+}
+
+go_home() {
+  local out ids id left started said="" api=$API answered=0
+  [ "$ROLE" = worker ] && api=$MASTER_API
+  # First: whoever opened the window looks at its hold before it does anything more
+  if grep -q '^window=' "$HOLD" 2>/dev/null; then
+    log "home: ending the window ($(tr '\n' ' ' <"$HOLD" | cut -c1-160))"
+    rm -f "$HOLD"
+  fi
+
+  # The master unloads, for both nodes. The other model leaves the cluster's list at once; its runners finish their step, park its conversations, and go
+  started=$SECONDS
+  while [ -n "$(exo_here)" ] && [ $((SECONDS - started)) -lt "${HOME_UNLOAD_TIMEOUT:-150}" ]; do
+    if out=$(not_home "$api"); then
+      answered=1
+      ids=$(printf '%s\n' "$out" | awk 'NF {print $1}')
+      [ -n "$ids" ] || break
+      if [ "$ROLE" != worker ]; then
+        [ "$out" = "$said" ] || printf '%s\n' "$out" | while read -r id; do log "home: unloading $id"; done
+        said=$out
+        for id in $ids; do curl -s -m 30 -X DELETE "$api/instance/$id" >/dev/null 2>&1 || true; done
+      fi
+    elif [ $((SECONDS - started)) -ge "${HOME_API_PATIENCE:-30}" ]; then
+      break
+    fi
+    sleep 2
+  done
+  if [ "$ROLE" != worker ] && [ "$answered" = 0 ] && [ -n "$(exo_here)" ]; then
+    log "home: this node's exo doesn't answer - stopping it"
+    stop_and_keep_lock
+  fi
+
+  # Its memory is free once its runner is gone, here too on the node that didn't ask for it. Qwen4's own runner stays
+  started=$SECONDS
+  while [ "$(runners_here | wc -w | tr -d ' ')" -gt "$(home_instances_here "$api")" ]; do
+    if [ $((SECONDS - started)) -ge "${HOME_RUNNER_TIMEOUT:-90}" ]; then
+      log "home: runner processes still here after $((SECONDS - started))s ($(runners_here)) - stopping this node's exo and ending them"
+      stop_and_keep_lock
+      left=$(runners_here)
+      if [ -n "$left" ]; then
+        kill -TERM $left 2>/dev/null
+        # DeepSeek's may take 15 s to write its conversations and close its RDMA connection. Killed, it leaves that open, and enough of those
+        # stop macOS from opening any until a reboot
+        for _ in $(seq 1 17); do [ -n "$(runners_here)" ] || break; sleep 1; done
+        left=$(runners_here)
+        [ -z "$left" ] || { log "home: they ignore SIGTERM - SIGKILL $left"; kill -KILL $left 2>/dev/null; }
+      fi
+      break
+    fi
+    sleep 1
+  done
+  memory_setting 0 || log "home: WARNING: iogpu.disable_wired_collector could not be set back to 0"
+}
+
+# How many of this node's runner processes are Qwen4's (0 or 1): one if the cluster lists an instance of it on this node
+home_instances_here() {
+  curl -s -m 10 "$1/state" 2>/dev/null | "$PY_STD" -c '
+import json, sys
+home, addresses = sys.argv[1], set(sys.argv[2].split())
+try:
+    state = json.load(sys.stdin)
+except Exception:
+    print(0); sys.exit(0)
+here = {n for n, network in (state.get("nodeNetwork") or {}).items()
+        if addresses & {i.get("ipAddress") for i in network.get("interfaces") or []}}
+count = 0
+for tagged in (state.get("instances") or {}).values():
+    body = next((v for k, v in tagged.items() if k.startswith("Mlx")), tagged)
+    assignments = body.get("shardAssignments") or {}
+    if assignments.get("modelId") == home and here & set(assignments.get("nodeToRunner") or {}):
+        count += 1
+print(count)
+' "$MODEL_ID" "$SELF_IP"
+}
+
 cmd_stop() {
   local ids iid n i pids kids alive p fpid
   ids=$(curl -s -m 5 "$API/state" 2>/dev/null | "$PY_STD" -c 'import json,sys
@@ -279,6 +420,9 @@ except Exception: print("x")' 2>/dev/null || echo x)
       [ "$n" = 0 ] && break
       sleep 1
     done
+    # The cluster's list is empty before the runner is gone: DeepSeek's writes its conversations to the SSD first, a minute at most
+    i=0
+    while [ -n "$(runners_here)" ] && [ "$i" -lt 70 ]; do sleep 1; i=$((i + 1)); done
   fi
   # Also stop a leftover previous-backend (fork mlx_vlm.server) lane on this port: a cutover
   # must be able to free the port even when only the fork server is running.
@@ -406,9 +550,13 @@ case "${1:-}" in
   --stop|stop) cmd_stop; exit $? ;;
   --health|health) cmd_health; exit $? ;;
   --status|status) cmd_status; exit 0 ;;
+  --home|home) GO_HOME=1 ;;
+  --cluster-only|cluster-only) CLUSTER_ONLY=1 ;;
   "") ;;
-  *) echo "usage: $(basename "$0") [--stop|--health|--status|--help]" >&2; exit 2 ;;
+  *) echo "usage: $(basename "$0") [--home|--cluster-only|--stop|--health|--status|--help]" >&2; exit 2 ;;
 esac
+GO_HOME="${GO_HOME:-0}"
+CLUSTER_ONLY="${CLUSTER_ONLY:-0}"
 
 if [ "$DRY_RUN" = 1 ]; then
   preflight
@@ -420,7 +568,35 @@ fi
 mkdir -p "$STATE" 2>/dev/null || true
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
 
+# Whether a start script that is alive has the lock. Sets owner, its pid, and doing, its command line
+in_flight() {
+  owner=$(cat "$LOCK/pid" 2>/dev/null || true)
+  doing=""
+  [ -z "$owner" ] || doing=$(ps -o command= -p "$owner" 2>/dev/null | grep -E 'studio-llm\.sh|studio-exo-llm\.sh')
+  [ -n "$doing" ]
+}
+if [ "$GO_HOME$CLUSTER_ONLY" != 00 ]; then
+  # Two guards, dsv-mode and the broker can all end the same window: the second one waits, then looks whether anything is left to do
+  said=0
+  while [ "$GO_HOME" = 1 ] && in_flight && [ "${doing#*--home}" != "$doing" ] && [ "$SECONDS" -lt "${HOME_WAIT_FOR_OTHER:-600}" ]; do
+    [ "$said" = 1 ] || log "another --home is at it (pid $owner) - waiting for it"
+    said=1
+    sleep 1
+  done
+  # Neither waits for any other start in flight (the watchdog's, say, which gives the other Studio 15 minutes): that one gives way. The exo it
+  # started is its child, and runs on
+  if in_flight; then
+    log "taking over from the start in flight (pid $owner)"
+    for p in $(pgrep -P "$owner" 2>/dev/null); do
+      ps -o command= -p "$p" 2>/dev/null | grep -q -- '-m exo ' || kill -TERM "$p" 2>/dev/null
+    done
+    kill -TERM "$owner" 2>/dev/null
+    for _ in $(seq 1 20); do kill -0 "$owner" 2>/dev/null || break; sleep 0.5; done
+    rm -rf "$LOCK"
+  fi
+fi
 if ! mkdir "$LOCK" 2>/dev/null; then
+  [ -s "$LOCK/pid" ] || sleep 1      # taken this very moment: its owner is about to say who it is
   owner=$(cat "$LOCK/pid" 2>/dev/null || true)
   if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null && ps -o command= -p "$owner" 2>/dev/null | grep -qE 'mlx_vlm\.server|studio-llm\.sh|studio-exo-llm\.sh'; then
     log "another start is in flight - exiting"
@@ -431,11 +607,23 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   mkdir "$LOCK" 2>/dev/null || { log "another start is in flight - exiting"; exit 0; }
 fi
 echo $$ >"$LOCK/pid"
-trap 'rm -rf "$LOCK"' EXIT INT TERM
+trap '[ "$(cat "$LOCK/pid" 2>/dev/null)" != $$ ] || rm -rf "$LOCK"' EXIT
+trap 'exit 143' INT TERM
 
-if [ -f "$HOLD" ]; then
+[ "$GO_HOME" = 1 ] && go_home
+if [ -f "$HOLD" ] && [ "$CLUSTER_ONLY" = 0 ]; then
   log "hold file present - not starting"
   exit 0
+fi
+if [ "$GO_HOME$CLUSTER_ONLY" = 00 ]; then
+  # Qwen4 never goes next to another model (a window whose hold file is gone, a swap made by hand): they don't fit on a Studio together
+  seen_at=$API
+  [ "$ROLE" = worker ] && seen_at=$MASTER_API
+  others=$(not_home "$seen_at" | awk -v m="$MODEL_ID" '$3 != m {print $3}' | sort -u | tr '\n' ' ')
+  if [ -n "$others" ]; then
+    log "another model is loaded ($others) - not starting; $(basename "$0") --home ends that"
+    exit 0
+  fi
 fi
 
 {% if studio_llm_rig_guard | bool %}
@@ -456,8 +644,9 @@ fi
 
 {% endif %}
 # Already serving with the ready cluster? (exo's /v1/models answers before the model is loaded.)
-if _h=$(health_check 2>&1); then
+if [ "$CLUSTER_ONLY" = 0 ] && _h=$(health_check 2>&1); then
   log "already serving ($_h)"
+  [ "$GO_HOME" = 1 ] && say "home: $_h"
   exit 0
 fi
 
@@ -501,6 +690,7 @@ fi
 if [ "$(/usr/sbin/sysctl -n iogpu.wired_limit_mb)" != "{{ studio_llm_wired_limit_mb }}" ]; then
   sudo -n /usr/sbin/sysctl iogpu.wired_limit_mb={{ studio_llm_wired_limit_mb }} || echo "WARN: could not set wired limit" >&2
 fi
+[ "$CLUSTER_ONLY" = 1 ] || memory_setting 0 || log "WARNING: iogpu.disable_wired_collector could not be set to 0"
 
 preflight
 
@@ -538,6 +728,8 @@ fi
 
 if [ "$ROLE" = worker ]; then
   # Worker: no local API; wait for the process to stay up and the master API to show the ready 2-node / 2-instance cluster.
+  # During a window (--cluster-only) no Qwen4 instance is expected: being in the cluster is enough.
+  [ "$CLUSTER_ONLY" = 1 ] && EXPECTED_INSTANCES=0
   "$PY_STD" - "$MASTER_API" "$MODEL_ID" "$READY_TIMEOUT" "$EXO_PID" "$EXPECTED_INSTANCES" "$EXPECTED_NODES" <<'PY' 2>&1 | while IFS= read -r _line; do log "$_line"; done
 import json
 import os
@@ -630,7 +822,7 @@ while time.time() < deadline:
         listed = bool(models and any(isinstance(m, dict) and m.get("id") == model_id for m in (models.get("data") or [])))
         last = "ready_instances=%d distinct_nodes=%d cluster_nodes=%d instances=%d model_listed=%s" % (
             ready_n, distinct_n, cluster_n, total_n, listed)
-        if ready_n >= expect_instances and distinct_n >= expect_nodes and cluster_n >= expect_nodes and listed:
+        if ready_n >= expect_instances and (distinct_n >= expect_nodes or not expect_instances) and cluster_n >= expect_nodes and listed:
             out("worker joined cluster: cluster_nodes=%d ready_instances=%d distinct_nodes=%d"
                 % (cluster_n, ready_n, distinct_n))
             break
@@ -647,7 +839,12 @@ else:
 PY
 else
   # Master (or legacy single-node): wait for the cluster nodes, place one instance per distinct node, wait Ready.
-  "$PY_STD" - "$PORT" "$MODEL_ID" "$READY_TIMEOUT" "$EXO_PID" "$EXPECTED_INSTANCES" "$EXPECTED_NODES" "$PEERS" "$MAX_PREFIX_SESSIONS" <<'PY' 2>&1 | while IFS= read -r _line; do log "$_line"; done
+  # --home doesn't wait for a Studio 2 that is away (a game has it): after HOME_ALONE_AFTER s this Studio serves alone, and the watchdog's next
+  # start adds the other one when it is back.
+  HOW=start
+  [ "$GO_HOME" = 1 ] && HOW=home
+  [ "$CLUSTER_ONLY" = 1 ] && HOW=cluster-only
+  "$PY_STD" - "$PORT" "$MODEL_ID" "$READY_TIMEOUT" "$EXO_PID" "$EXPECTED_INSTANCES" "$EXPECTED_NODES" "$PEERS" "$MAX_PREFIX_SESSIONS" "$HOW" "${HOME_ALONE_AFTER:-60}" <<'PY' 2>&1 | while IFS= read -r _line; do log "$_line"; done
 import json
 import os
 import sys
@@ -655,10 +852,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 port, model_id, timeout, exo_pid, expect_instances, expect_nodes, peers, max_prefix_sessions = (
     sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]), sys.argv[7],
     int(sys.argv[8]))
+how, alone_after = (sys.argv[9:] + ["start"])[0], float((sys.argv[10:] or [0])[0])  # start, home or cluster-only
 base = "http://127.0.0.1:%s" % port
 deadline = time.time() + timeout
 
@@ -742,6 +941,17 @@ def cluster_node_count(st):
     return max(counts) if counts else 0
 
 
+def seen_nodes(st):
+    """How many nodes the master has heard from in the last 30 s: one that died without a word stays in the state for minutes."""
+    now, count = datetime.now(timezone.utc), 0
+    for at in (st.get("lastSeen") or {}).values():
+        try:
+            count += (now - datetime.fromisoformat(at.replace("Z", "+00:00"))).total_seconds() <= 30
+        except (AttributeError, ValueError):
+            count += 1
+    return count
+
+
 def model_rows(st):
     rows = []
     runners = st.get("runners") or {}
@@ -776,12 +986,19 @@ out("waiting for cluster: role=master namespace=%s expected_nodes=%d expected_in
     % (os.environ.get("EXO_ZENOH_NAMESPACE", ""), expect_nodes, expect_instances, peers))
 last = "no /state"
 next_log = 0.0
+alone_at = time.time() + alone_after
 while time.time() < deadline:
     if not child_alive():
         raise SystemExit("exo process exited before the cluster formed")
     st = get_json("/state")
     if st is not None:
         last = diag(st)
+        if how == "home" and expect_nodes > 1 and seen_nodes(st) < expect_nodes:
+            if time.time() < alone_at:
+                time.sleep(2)
+                continue
+            out("the other Studio is away: serving on this one alone")
+            expect_instances = expect_nodes = 1
         if cluster_node_count(st) >= expect_nodes:
             out("cluster healthy: nodes=%d identities=%d"
                 % (cluster_node_count(st), len(st.get("nodeIdentities") or {})))
@@ -796,12 +1013,25 @@ else:
         "blocks LAN discovery from detached processes; LAN IPs split-brain both nodes as master) - check the worker "
         "process and EXO_DISCOVERY_UNICAST_PEERS" % (timeout, last, peers))
 
+if how == "cluster-only":
+    out("cluster ready, no model placed (--cluster-only)")
+    raise SystemExit(0)
+
 deleted = set()
 while time.time() < deadline:
     if not child_alive():
         raise SystemExit("exo process exited while placing instances")
     st = get_json("/state")
     if st is None:
+        time.sleep(2)
+        continue
+    # A swap that was under way when the window ended can still place the other model after everything was unloaded
+    others = {str(iid): inst_info(inst)[0] for iid, inst in (st.get("instances") or {}).items()
+              if inst_info(inst)[0] not in (None, model_id)}
+    if how == "home" and others:
+        for iid, other in others.items():
+            code, _ = request("DELETE", "/instance/%s" % iid, req_timeout=30)
+            out("the window is over: unloading %s, DELETE /instance/%s -> HTTP %s" % (other, iid, code))
         time.sleep(2)
         continue
     rows = model_rows(st)
@@ -858,7 +1088,9 @@ while time.time() < deadline:
         except Exception:  # noqa: BLE001
             pass
         detail_s = str(detail)
-        if "Waiting for the nodes to report their memory" in detail_s or code in (500, 502, 503):
+        # After a window: macOS gives a big model's memory back some seconds after its process is gone
+        returning = how == "home" and "Not enough memory" in detail_s
+        if "Waiting for the nodes to report their memory" in detail_s or returning or code in (500, 502, 503):
             out("placement not ready yet (HTTP %s): %s" % (code, detail_s[:160]))
             time.sleep(2)
             continue
@@ -916,6 +1148,11 @@ if [ "$rc" != 0 ]; then
   exit 1
 fi
 
+if [ "$CLUSTER_ONLY" = 1 ]; then
+  log "exo is up without a model: role=$ROLE cluster=$CLUSTER namespace=$NS on $API"
+  say "exo up, no model placed: role=$ROLE at $API"
+  exit 0
+fi
 log "ready: model $MODEL_ID role=$ROLE cluster=$CLUSTER namespace=$NS peers=${PEERS:-none} on $API (exo cluster, no MTP)"
 say "exo home lane ready: model $MODEL_ID role=$ROLE cluster=$CLUSTER at $API"
 exit 0

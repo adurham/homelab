@@ -3,23 +3,19 @@
 # Dead-man for the rig-first guard (backend=exo). The guard is what keeps the LLM server off the game rigs; if its cron stops, nothing else would, and a
 # healthy server would sit next to a rig until a human noticed. So: when the guard's heartbeat (rig-guard-tick) is older than
 # {{ studio_llm_rig_guard_max_tick_age }}s, or missing, stop the home exo lane. Fail closed: the lane is off until the guard is back.
-# Only ever stops the home lane on :{{ studio_llm_port }}; never touches a rig process, the DeepSeek cluster lane, and never writes rig-hold.
+# Only ever stops the home lane on :{{ studio_llm_port }} (a DeepSeek window too, which then is that lane); never touches a rig process and never
+# writes rig-hold.
 # Once the guard ticks again the watchdog starts the lane (the launcher refuses to start while the tick is stale, so the two cannot flap).
 # Test overrides (never set in production): RIG_STATE_DIR, RIG_MAX_TICK_AGE.
 set -u
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 STATE="${RIG_STATE_DIR:-{{ studio_llm_state_dir }}}"
 LOG="{{ studio_llm_log }}"
-PORT={{ studio_llm_port }}
 MAX="${RIG_MAX_TICK_AGE-{{ studio_llm_rig_guard_max_tick_age }}}"
 TICK="$STATE/rig-guard-tick"
 
 age=$(( $(date +%s) - $(stat -f %m "$TICK" 2>/dev/null || echo 0) ))
 [ "$age" -gt "$MAX" ] || exit 0
-pgrep -f "[-]m exo .*--api-port $PORT" >/dev/null 2>&1 || exit 0
-echo "$(date '+%F %T') guard-deadman: rig guard has not ticked for ${age}s - stopping the server (fail closed)" >>"$LOG"
-pkill -TERM -f "[-]m exo .*--api-port $PORT" 2>/dev/null
-sleep 3
-pkill -KILL -f "[-]m exo .*--api-port $PORT" 2>/dev/null
-rm -f "$STATE/studio-exo-llm.pid" 2>/dev/null || true
+did=$(/bin/bash "{{ studio_llm_bin_dir }}/studio-llm-stop-now.sh" 2>&1)
+[ -z "$did" ] || echo "$(date '+%F %T') guard-deadman: rig guard has not ticked for ${age}s - $did (fail closed)" >>"$LOG"
 exit 0

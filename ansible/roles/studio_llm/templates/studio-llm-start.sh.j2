@@ -11,12 +11,14 @@
 # Never leaves the lane down because of this: when the self-ssh does not work (sshd not up yet at boot, key missing) it starts the lane directly after a few
 # tries: slower, but serving.
 #
+# Arguments go to the start script: the window guard ends a DeepSeek window with `studio-llm-start.sh --home`.
+#
 # Test overrides (never set in production): STUDIO_LLM_START_CMD, STUDIO_LLM_START_LOG, STUDIO_LLM_SELFSSH_KEY, STUDIO_LLM_SELFSSH_TRIES.
 set -u
 export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 LOG="${STUDIO_LLM_START_LOG:-{{ studio_llm_user_home }}/Library/Logs/studio-llm.cron.log}"
 KEY="${STUDIO_LLM_SELFSSH_KEY:-{{ studio_llm_selfssh_key }}}"
-START="${STUDIO_LLM_START_CMD:-/bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh}"
+START="${STUDIO_LLM_START_CMD:-/bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh}${*:+ $*}"
 TRIES="${STUDIO_LLM_SELFSSH_TRIES:-{{ studio_llm_selfssh_tries }}}"
 log() { echo "$(date '+%F %T') studio-llm-start: $*" >>"$LOG"; }
 

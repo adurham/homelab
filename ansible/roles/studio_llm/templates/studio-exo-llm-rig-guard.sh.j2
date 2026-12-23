@@ -1,16 +1,16 @@
 #!/bin/bash
 # {{ ansible_managed }}
 # Rig-first guard (backend=exo). Cron starts this every minute; one run polls every 5 s for ~55 s, so a rig signal is acted on within ~8 s.
-#   rig signal (see studio-llm-rig-check.sh) -> touch rig-hold, stop the home exo lane on :{{ studio_llm_port }} NOW (SIGTERM, SIGKILL 3 s later;
+#   rig signal (see studio-llm-rig-check.sh) -> touch rig-hold, stop the home exo lane on :{{ studio_llm_port }} NOW (studio-llm-stop-now.sh;
 #                                                in-flight requests lose, which is what "rigs always win" means; Hermes falls back to cloud)
 #   quiet for RIG_QUIET_SECS                  -> remove rig-hold; the watchdog cron then restarts the lane (the launcher re-checks first)
-# The DeepSeek cluster lane on :52415 has no --api-port 52600, so the pattern never touches it.
+# During a DeepSeek window the lane is that window: it ends too. The window guard sees rig-hold here, and on Studio 1 that DeepSeek is gone, and
+# Studio 1 serves Qwen4 alone until the game is over.
 # Test overrides (never set in production): RIG_QUIET_SECS, RIG_ITERATIONS, RIG_STATE_DIR plus the check script's own.
 set -u
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 STATE="${RIG_STATE_DIR:-{{ studio_llm_state_dir }}}"
 LOG="{{ studio_llm_log }}"
-PORT={{ studio_llm_port }}
 CHECK="{{ studio_llm_bin_dir }}/studio-llm-rig-check.sh"
 QUIET="${RIG_QUIET_SECS-{{ studio_llm_rig_quiet_secs }}}"
 ITER="${RIG_ITERATIONS-11}"
@@ -30,12 +30,9 @@ fi
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
 stop_server() {
-  pgrep -f "[-]m exo .*--api-port $PORT" >/dev/null 2>&1 || return 0
-  pkill -TERM -f "[-]m exo .*--api-port $PORT" 2>/dev/null
-  sleep 3
-  pkill -KILL -f "[-]m exo .*--api-port $PORT" 2>/dev/null
-  rm -f "$STATE/studio-exo-llm.pid" 2>/dev/null || true
-  say "server stopped"
+  local did
+  did=$(/bin/bash "{{ studio_llm_bin_dir }}/studio-llm-stop-now.sh" 2>&1)
+  [ -z "$did" ] || say "$did"
 }
 
 i=0

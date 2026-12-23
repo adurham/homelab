@@ -84,7 +84,11 @@
         for i in $(seq 1 60); do pgrep -f "[-]m exo .*--api-port {{ studio_llm_port }}" >/dev/null || break; sleep 1; done
         pgrep -f "[-]m exo .*--api-port {{ studio_llm_port }}" >/dev/null && { pkill -9 -f "[-]m exo .*--api-port {{ studio_llm_port }}"; sleep 3; }
         rm -f {{ studio_llm_state_dir }}/studio-exo-llm.pid
-        [ -f {{ studio_llm_bin_dir }}/studio-llm.sh.prev ] && cp -p {{ studio_llm_bin_dir }}/studio-llm.sh.prev {{ studio_llm_bin_dir }}/studio-llm.sh
+        if [ -f {{ studio_llm_bin_dir }}/studio-exo-llm.sh.prev ]; then
+          cp -p {{ studio_llm_bin_dir }}/studio-exo-llm.sh.prev {{ studio_llm_bin_dir }}/studio-exo-llm.sh      # it ran on exo before, too
+        elif [ -f {{ studio_llm_bin_dir }}/studio-llm.sh.prev ]; then
+          cp -p {{ studio_llm_bin_dir }}/studio-llm.sh.prev {{ studio_llm_bin_dir }}/studio-llm.sh
+        fi
         [ -f {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev ] && cp -p {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev {{ studio_llm_bin_dir }}/studio-llm-canary.sh
         {% if studio_llm_prev_release.stdout | length > 0 %}ln -sfn {{ studio_llm_prev_release.stdout }} {{ studio_llm_dir }}/current{% endif %}
 

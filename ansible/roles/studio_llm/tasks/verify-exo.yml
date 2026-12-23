@@ -152,6 +152,18 @@
       changed_when: false
       failed_when: studio_llm_wired.stdout | int != studio_llm_wired_limit_mb | int
 
+    - name: A DeepSeek window can set its memory setting without a password, and Qwen4 runs without it
+      ansible.builtin.shell: |
+        rules=$(sudo -n -l)
+        for v in 0 1; do
+          [[ "$rules" == *'iogpu.disable_wired_collector\='$v* ]] || { echo "no NOPASSWD rule for iogpu.disable_wired_collector=$v"; exit 1; }
+        done
+        [ "$(/usr/sbin/sysctl -n iogpu.disable_wired_collector)" = 0 ] || { echo "iogpu.disable_wired_collector is not 0"; exit 1; }
+      args:
+        executable: /bin/bash
+      check_mode: false
+      changed_when: false
+
     - name: A request naming any other model is refused and does not unload the live model
       ansible.builtin.uri:
         url: "{{ studio_llm_exo_verify_api }}/v1/chat/completions"

@@ -1,0 +1,42 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Give this Mac's GPU back within seconds (backend=exo): the game guard and its dead-man call this. Prints what it did, nothing if nothing ran.
+#
+# exo is told to stop, which it tells the cluster at once, and is killed 3 s later. Its runner, the process that holds the model's memory, is told at
+# the same time. Qwen4's ends within a second or two. DeepSeek's (a window, about 107 GiB) may take 15 s: it writes its conversations to the SSD and
+# closes its RDMA connection to the other Studio. A killed process leaves that open, and enough of those stop macOS from opening any until a reboot.
+# So runners are killed after {{ studio_llm_exo_runner_stop_secs }} s, not before.
+# Requests in flight lose, and Hermes falls back to the cloud. Only the home lane's processes are touched, by the lane's port and its own Python.
+set -u
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+STATE="${RIG_STATE_DIR:-{{ studio_llm_state_dir }}}"
+exos() { pgrep -f "[-]m exo .*--api-port {{ studio_llm_port }}" 2>/dev/null; }
+runners() { pgrep -f "{{ studio_llm_exo_python }}.*multiprocessing[.]spawn" 2>/dev/null; }
+
+exo=$(exos)
+runner=$(runners)
+[ -n "$exo$runner" ] || exit 0
+started=$SECONDS
+# shellcheck disable=SC2086
+[ -z "$exo" ] || kill -TERM $exo 2>/dev/null
+# shellcheck disable=SC2086
+[ -z "$runner" ] || kill -TERM $runner 2>/dev/null
+killed=""
+while [ -n "$(exos)$(runners)" ]; do
+  if [ $((SECONDS - started)) -ge 3 ] && [ -n "$(exos)" ]; then
+    # shellcheck disable=SC2046
+    kill -KILL $(exos) 2>/dev/null
+  fi
+  if [ $((SECONDS - started)) -ge {{ studio_llm_exo_runner_stop_secs }} ] && [ -n "$(runners)" ]; then
+    # shellcheck disable=SC2046
+    kill -KILL $(runners) 2>/dev/null
+    killed=", its runner had to be killed"
+  fi
+  [ $((SECONDS - started)) -lt {{ studio_llm_exo_runner_stop_secs + 10 }} ] || break
+  sleep 0.5
+done
+rm -f "$STATE/studio-exo-llm.pid"
+# DeepSeek's setting for GPU memory: 0 is macOS's own way
+[ "$(sysctl -n iogpu.disable_wired_collector 2>/dev/null)" != 1 ] || sudo -n /usr/sbin/sysctl iogpu.disable_wired_collector=0 >/dev/null 2>&1
+left=$(exos; runners)
+echo "server stopped in $((SECONDS - started)) s$killed${left:+, STILL RUNNING: $(echo "$left" | tr '\n' ' ')}"

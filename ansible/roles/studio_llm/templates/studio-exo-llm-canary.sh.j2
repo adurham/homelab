@@ -26,6 +26,8 @@ fi
 # held for a rig: not an outage, and exiting 0 keeps the watchdog from launching anything (the guard clears the hold)
 [ -f "{{ studio_llm_state_dir }}/rig-hold" ] && exit 0
 {% endif %}
+# held (a DeepSeek window, or somebody's own hold): Qwen4 is away on purpose, and nothing may start it. The window guard ends a window
+[ -f "{{ studio_llm_state_dir }}/hold-local-llm" ] && exit 0
 if ! hout=$(/bin/bash "$LAUNCHER" --health 2>&1); then
   echo "$(date '+%F %T') canary: lane not healthy: $hout" >>"$LOG"
   exit 1
