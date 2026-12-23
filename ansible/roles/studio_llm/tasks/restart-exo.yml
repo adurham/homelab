@@ -38,9 +38,10 @@
     nohup /bin/bash {{ studio_llm_bin_dir }}/studio-llm.sh >> {{ studio_llm_user_home }}/Library/Logs/studio-llm.cron.log 2>&1 &
   changed_when: true
 
+# 5 minutes. The lane's starts have taken 22 to 37 s
 - name: Wait for ready
   ansible.builtin.shell: |
-    for i in $(seq 1 100); do       # 5 minutes; the lane's starts have taken 22 to 37 s
+    for i in $(seq 1 100); do
       if out=$(/bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --health 2>&1); then echo "$out"; exit 0; fi
       sleep 3
     done

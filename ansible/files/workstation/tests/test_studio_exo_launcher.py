@@ -378,6 +378,18 @@ def test_a_dry_run_touches_nothing(studio):
     assert studio.exo() == [] and studio.sysctl(COLLECTOR) == "0"
 
 
+@pytest.mark.parametrize("tasks", ["main.yml", "restart-exo.yml", "verify-exo.yml"])
+def test_the_roles_tasks_can_be_loaded(tmp_path, tasks):
+    """A restart's tasks are only loaded when there is one, so the playbook's own syntax check says nothing about them"""
+    file = ANSIBLE / "roles/studio_llm/tasks" / tasks
+    (tmp_path / "ansible.cfg").write_text("[defaults]\n")
+    (tmp_path / "play.yml").write_text(f"- hosts: all\n  tasks:\n    - ansible.builtin.import_tasks: {file}\n")
+    environment = {**os.environ, "ANSIBLE_CONFIG": str(tmp_path / "ansible.cfg")}
+    command = ["ansible-playbook", "-i", "studio,", str(tmp_path / "play.yml"), "--syntax-check"]
+    run = subprocess.run(command, capture_output=True, text=True, env=environment, timeout=120, check=False)
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
 def test_the_role_goes_back_to_the_launcher_that_runs(tmp_path):
     """The role's own shell. It puts a new launcher in place in one run and restarts in a later one: that one must not take the new one for the old"""
     tasks = (ANSIBLE / "roles/studio_llm/tasks/main.yml").read_text(encoding="utf-8")
