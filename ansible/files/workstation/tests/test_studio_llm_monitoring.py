@@ -231,7 +231,8 @@ def test_probe_read_lane_tries_state_after_fork_404(monkeypatch):
     monkeypatch.setattr(mod, "http_get", fake)
     lane = mod.read_lane("100.91.246.26")
     assert lane["backend"] == "exo"
-    assert [c[2] for c in fake.calls] == ["/health", "/state", "/v1/models", "/metrics"]
+    # The last one is a 404 from an exo that doesn't load its models on request
+    assert [c[2] for c in fake.calls] == ["/health", "/state", "/v1/models", "/metrics", "/residency"]
 
 
 # ---------------------------------------------------------------- probe: metrics + cache + quiesce
@@ -871,45 +872,104 @@ def test_probe_does_not_count_the_lane_of_a_node_unseen_for_30s(monkeypatch):
 LAUNCHER = pathlib.Path(__file__).resolve().parents[3] / "roles/studio_llm/templates/studio-exo-llm.sh.j2"
 
 
-@pytest.mark.parametrize(
-    ("n2_seen", "code", "said"),
-    [(seen(1), 0, "ready: model=%s instances=2 runners=2 cluster_nodes=2"), (seen(45), 1, "not-ready: model=%s ready_instances=1"), (None, 0, "ready: model=%s")],
-)
-def test_launcher_health_does_not_count_the_lane_of_an_unseen_node(n2_seen, code, said):
-    """The launcher's own health check, run against a small API."""
-    blocks = re.findall(r"<<'PY'[^\n]*\n(.*?)\nPY\n", LAUNCHER.read_text(encoding="utf-8"), re.S)
-    (health,) = [b for b in blocks if "not-ready: model=" in b]
-    state = exo_state()
-    if n2_seen:
-        state["lastSeen"] = {"n1": seen(1), "n2": n2_seen}
-    bodies = {"/state": state, "/v1/models": {"data": [{"id": MODEL_ID}]}}
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            body = json.dumps(bodies[self.path]).encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args):
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        base = "http://127.0.0.1:%d" % server.server_port
-        run = subprocess.run([sys.executable, "-", base, MODEL_ID, "master", "2", "2"], input=health, capture_output=True, text=True, timeout=30)
-    finally:
-        server.shutdown()
-        server.server_close()
-    assert run.returncode == code, run.stdout + run.stderr
-    assert said % MODEL_ID in run.stdout
-
-
 def test_launcher_worker_adopts_its_own_exo_before_it_looks_for_a_listener():
     """A --no-api node listens on the API port too, so the port check alone would take the lane's own exo for a stranger."""
     text = LAUNCHER.read_text(encoding="utf-8")
     worker = text[text.index('ATTACH=0\nif [ "$ROLE" = worker ]; then') :]
     worker = worker[: worker.index('elif curl -sf -m 5 "$API/state"')]
     assert worker.index("pgrep -f") < worker.index("lsof -nP")
+
+
+# ---------------------------------------------------------------- an exo that loads its models on request (GET /residency)
+
+GUEST_ID = "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw"
+
+
+def residency(resident="home", state="steady", beat=0.4, alerts=0, refusals=None):
+    return {
+        "state": state,
+        "resident": resident,
+        "beatSecondsAgo": beat,
+        "alerts": alerts,
+        "refusals": refusals or {},
+        "models": {"home": {"modelId": MODEL_ID}, "guest": {"modelId": GUEST_ID}},
+    }
+
+
+def on_request_routes(said, nodes=("n1", "n2"), instances=None):
+    state = {"instances": instances or {}, "runners": {}, "lastSeen": {n: seen(1) for n in nodes}}
+    return {
+        "/health": (404, "no"),
+        "/state": (200, json.dumps(state).encode()),
+        "/v1/models": (200, json.dumps({"data": [{"id": MODEL_ID}, {"id": "qwen4-if-loaded"}]}).encode()),
+        "/metrics": (200, EXO_METRICS.encode()),
+        "/residency": (200, json.dumps(said).encode()),
+    }
+
+
+def probe_both(monkeypatch, said, nodes=("n1", "n2"), procs=(1, 1)):
+    """The probe's rows for each Studio, from one read of the master's API"""
+    mod = load_probe()
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mod, "http_get", FakeHTTP(on_request_routes(said, nodes)))
+    by_host = dict(zip(("macstudio-m4-1", "macstudio-m4-2"), procs, strict=True))
+    monkeypatch.setattr(mod, "read_state", lambda host: exo_remote_state(procs=by_host[host]))
+    lane = dict(mod.read_lane("100.91.246.26"), master_node="studio-1")
+    return [dict(mod.probe(node, {}, lane)[1]) for node in mod.NODES]
+
+
+@pytest.mark.parametrize(
+    ("said", "up", "resident"),
+    [
+        (residency("home"), 1, 1),  # one Qwen4 instance is its state of rest: no outage
+        (residency("guest"), 1, 2),
+        (residency(None, "moving"), 1, 0),
+        (residency(None, "paused"), 1, 0),
+        (residency(None, "steady"), 0, 0),
+        (residency("home", beat=90), 0, 1),  # its controller has stopped
+    ],
+)
+def test_probe_an_exo_that_loads_on_request_says_itself_whether_it_is_well(monkeypatch, said, up, resident):
+    one, two = probe_both(monkeypatch, said)
+    assert (one["up"], two["up"]) == (up, up)
+    assert (one["exo_resident"], one["exo_guest_loaded"]) == (resident, int(resident == 2))
+
+
+def test_probe_the_other_studio_needs_its_exo_and_the_cluster_but_no_model(monkeypatch):
+    assert [row["up"] for row in probe_both(monkeypatch, residency("home"), procs=(1, 0))] == [1, 0]
+    assert [row["up"] for row in probe_both(monkeypatch, residency("home"), nodes=("n1",))] == [1, 0]
+
+
+def test_probe_tells_faults_from_the_rules_at_work(monkeypatch):
+    refusals = {"home:other_model_in_use": 40, "home:not_loaded": 900, "guest:device_away": 2, "guest:load_failed": 3}
+    one, _ = probe_both(monkeypatch, residency("guest", alerts=1, refusals=refusals))
+    assert (one["exo_residency_faults_total"], one["exo_residency_alerts_total"], one["exo_residency_paused"]) == (5, 1, 0)
+
+
+def test_probe_writes_help_for_every_new_metric(monkeypatch):
+    mod = load_probe()
+    rows = [("studio-1", [(key, 1) for key in mod.residency_result(residency())])]
+    text = mod.render(rows)
+    for key in mod.residency_result(residency()):
+        assert f"# HELP hermes_lane_probe_{key} " in text
+
+
+@pytest.mark.parametrize(("resident", "loaded"), [("home", MODEL_ID), ("guest", GUEST_ID), (None, "none (moving)")])
+def test_report_health_of_an_exo_that_loads_on_request(monkeypatch, resident, loaded):
+    mod = load_report()
+    said = residency(resident, "steady" if resident else "moving")
+    monkeypatch.setattr(mod, "http_get", FakeHTTP({k: (s, b.decode() if isinstance(b, bytes) else b) for k, (s, b) in on_request_routes(said).items()}))
+    health = mod.exo_health({"instances": {}, "runners": {}}, "100.91.246.26")
+    assert (health["model_ready"], health["loaded_model"], health["on_request"]) == (True, loaded, True)
+
+
+def test_report_speeds_and_cache_hits_are_qwen4s_alone():
+    """DeepSeek in the same exo decodes at 21-31 tok/s: that isn't a slow Qwen4"""
+    mod = load_report()
+    ours = EXO_METRICS
+    both = ours + ours.replace(MODEL_ID, GUEST_ID).replace('instance_id="i1"', 'instance_id="i2"')
+    alone, mixed = (mod.exo_make_snapshot(mod.parse_prom_text(text), 0) for text in (ours, both))
+    assert mixed["hists"] == alone["hists"]
+    for key in ("cache_none", "cache_partial", "cache_exact"):
+        assert mixed["scalars"][key] == alone["scalars"][key]
+    assert mixed["scalars"]["requests_total"] == 2 * alone["scalars"]["requests_total"]

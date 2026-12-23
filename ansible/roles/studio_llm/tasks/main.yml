@@ -31,21 +31,6 @@
       (cluster roles master/worker need the PEER'S Tailscale IP, not LAN IPs and not self)
   when: studio_llm_backend == 'exo'
 
-- name: Is a DeepSeek window open here? (its hold file says so; Qwen4 is then away on purpose)
-  tags: [always]
-  ansible.builtin.command:
-    argv: [grep, -q, "^window=", "{{ studio_llm_state_dir }}/hold-local-llm"]
-  register: studio_llm_window
-  changed_when: false
-  failed_when: false
-  check_mode: false
-
-- name: No restart during a DeepSeek window
-  ansible.builtin.assert:
-    that: studio_llm_window.rc != 0
-    fail_msg: "A DeepSeek window is open: it would be cut off. End it first with `dsv-mode off` on the workstation."
-  when: (studio_llm_backend == 'exo') and (studio_llm_do_restart | default(false) | bool)
-
 # An unmanaged launcher guards on `pgrep -f "<name of the other lane>|mlx_lm.server"`, a text match on ANY command line. The
 # thermalforge fan daemon runs with that name in its argv on both Studios, so that launcher refuses to start the lane whenever the
 # daemon is up: a crash is never recovered by the watchdog, and a rollback that relaunches it leaves the lane down (found by
@@ -70,22 +55,34 @@
   ansible.builtin.shell: |
     set -u
     if [ -f {{ studio_llm_bin_dir }}/studio-llm.sh ] && ! grep -q 'studio-exo-llm.sh' {{ studio_llm_bin_dir }}/studio-llm.sh; then cp -p {{ studio_llm_bin_dir }}/studio-llm.sh {{ studio_llm_bin_dir }}/studio-llm.sh.prev; fi
+    {% if studio_llm_backend == 'fork' %}
     if [ -f {{ studio_llm_bin_dir }}/studio-llm-canary.sh ]; then cp -p {{ studio_llm_bin_dir }}/studio-llm-canary.sh {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev; fi
+    {% endif %}
     readlink {{ studio_llm_dir }}/current 2>/dev/null || true
   register: studio_llm_prev_release
   changed_when: false
   check_mode: false
   when: (studio_llm_do_restart | default(false) | bool)
 
-# Without this a failed restart of an exo lane rolled back to the launcher of the server before exo, whose .prev is still there
-- name: Capture the exo launcher that is installed NOW (the rollback target when the lane runs on exo already)
+# Without this a failed restart of an exo lane rolled back to the launcher of the server before exo, whose .prev is still there. In every run, not
+# only in one that restarts: a run without a restart puts the new launcher in place, and the one that restarts later would find nothing else to keep.
+# So a launcher that is installed and was never started (its hash isn't in the stamp of what runs) doesn't replace the one that is kept. One from
+# before launchers noted their hash is the one that runs.
+- name: Keep the launcher and the canary of the exo that runs NOW (the rollback target when the lane runs on exo already)
   ansible.builtin.shell: |
     set -u
     cd {{ studio_llm_bin_dir }} || exit 0
-    rm -f studio-exo-llm.sh.prev
-    if grep -q 'studio-exo-llm.sh' studio-llm.sh 2>/dev/null && [ -f studio-exo-llm.sh ]; then cp -p studio-exo-llm.sh studio-exo-llm.sh.prev; fi
+    grep -q 'studio-exo-llm.sh' studio-llm.sh 2>/dev/null && [ -f studio-exo-llm.sh ] || exit 0
+    started=$(sed -n 's/.*"launcher_sha":"\([0-9a-f]*\)".*/\1/p' {{ studio_llm_dir }}/run/stamp.json 2>/dev/null)
+    installed=$(shasum -a 256 studio-exo-llm.sh | cut -c1-12)
+    if [ ! -f studio-exo-llm.sh.prev ] || [ "$started" = "$installed" ] || ! grep -q launcher_sha studio-exo-llm.sh; then
+      cp -p studio-exo-llm.sh studio-exo-llm.sh.prev
+      cp -p studio-llm-canary.sh studio-llm-canary.sh.prev
+    fi
+  args:
+    executable: /bin/bash
   changed_when: false
-  when: (studio_llm_backend == 'exo') and (studio_llm_do_restart | default(false) | bool)
+  when: studio_llm_backend == 'exo'
 
 - name: Directories
   tags: [build]
@@ -341,7 +338,7 @@
   register: studio_llm_exo_launcher
   when: studio_llm_backend == 'exo'
 
-# ---------- DeepSeek V4.1 in the same cluster, for a window (dsv-mode on the workstation opens it; files/workstation/dsv41) ----------
+# ---------- models loaded and unloaded on request ----------
 - name: Directory for the environment of single models' runners
   ansible.builtin.file:
     path: "{{ studio_llm_exo_runner_env_dir }}"
@@ -349,29 +346,44 @@
     mode: "0755"
   when: studio_llm_backend == 'exo'
 
-# exo reads it when it starts a runner of this model: a change counts from the next window, without a restart
-- name: DeepSeek's runner environment
-  ansible.builtin.template:
-    src: "runner-env/{{ studio_llm_swap_model_id | replace('/', '--') }}.env.j2"
-    dest: "{{ studio_llm_exo_runner_env_dir }}/{{ studio_llm_swap_model_id | replace('/', '--') }}.env"
-    mode: "0644"
-  when: studio_llm_backend == 'exo'
-
-- name: Window guard (ends a DeepSeek window when it is over, also without the workstation)
-  ansible.builtin.copy:
-    src: studio-llm-window-guard.py
-    dest: "{{ studio_llm_bin_dir }}/studio-llm-window-guard.py"
+# What DeepSeek's environment below names: without it (or with another one on the other Studio) the model would answer differently
+- name: Directory of DeepSeek's edit and traces
+  ansible.builtin.file:
+    path: "{{ studio_llm_user_home }}/exo-r1-traces"
+    state: directory
     mode: "0755"
   when: studio_llm_backend == 'exo'
 
-- name: Window guard cron (every minute; without a window it ends at once)
-  ansible.builtin.cron:
-    name: studio-llm window guard
-    job: >-
-      /usr/bin/python3 {{ studio_llm_bin_dir }}/studio-llm-window-guard.py --model {{ studio_llm_swap_model_id }}
-      --api {{ studio_llm_exo_master_api if studio_llm_exo_role == 'worker' else ('http://127.0.0.1:' ~ studio_llm_port ~ ' --master') }}
-      >/dev/null 2>&1
-    state: "{{ 'present' if (studio_llm_backend == 'exo' and (studio_llm_enabled | bool)) else 'absent' }}"
+- name: DeepSeek's edit (the one it has been served with since 2026-12-16)
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/files/workstation/dsv41/m0/piecrust_edit.npz"
+    dest: "{{ studio_llm_user_home }}/exo-r1-traces/abliteration-edit.npz"
+    mode: "0644"
+  when: studio_llm_backend == 'exo'
+
+# exo reads it when it starts a runner of this model: a change counts from its next load, without a restart
+- name: DeepSeek's runner environment
+  ansible.builtin.template:
+    src: "runner-env/{{ studio_llm_guest_model_id | replace('/', '--') }}.env.j2"
+    dest: "{{ studio_llm_exo_runner_env_dir }}/{{ studio_llm_guest_model_id | replace('/', '--') }}.env"
+    mode: "0644"
+  when: studio_llm_backend == 'exo'
+
+# exo reads it once, as it starts, and stops at a mistake in it: so exo's own check comes before the file is put in place
+- name: Residency file (which models are loaded on request, where, and by what rules)
+  ansible.builtin.template:
+    src: residency.json.j2
+    dest: "{{ studio_llm_exo_residency_file }}"
+    mode: "0644"
+    validate: "/usr/bin/env PYTHONPATH={{ studio_llm_exo_checkout }}/src:{{ studio_llm_exo_checkout }}/mlx-lm {{ studio_llm_exo_python }} -m exo.shared.residency_config %s"
+  when: studio_llm_backend == 'exo'
+
+- name: What its hash is (for the restart-needed stamp)
+  ansible.builtin.stat:
+    path: "{{ studio_llm_exo_residency_file }}"
+    checksum_algorithm: sha256
+  register: studio_llm_exo_residency_stat
+  when: studio_llm_backend == 'exo'
 
 - name: Stop script (gives the GPU back within seconds; the game guard's)
   ansible.builtin.template:
@@ -450,7 +462,6 @@
     job: "{{ studio_llm_bin_dir }}/studio-llm-guard-deadman.sh >/dev/null 2>&1"
     state: "{{ 'present' if (studio_llm_rig_guard | bool) else 'absent' }}"
 
-# A window's hold stays: without it the watchdog would start Qwen4 beside DeepSeek, and nothing would end the window
 - name: Hold file (present when the lane is disabled on this host)
   ansible.builtin.file:
     path: "{{ studio_llm_state_dir }}/hold-local-llm"
@@ -458,7 +469,6 @@
     mode: "0644"
     modification_time: preserve
     access_time: preserve
-  when: studio_llm_window.rc != 0
 
 - name: Start at boot
   ansible.builtin.cron:
@@ -509,6 +519,7 @@
             "namespace": "{{ studio_llm_exo_namespace }}", "peers": "{{ studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] }}",
             "model_id": "{{ studio_llm_exo_model_id }}", "env_sha": "{{ studio_llm_exo_env_sha }}",
             "max_concurrent": {{ studio_llm_exo_max_concurrent }}, "max_prefix_sessions": {{ studio_llm_exo_max_prefix_sessions | int }},
+            "residency_sha": "{{ (studio_llm_exo_residency_stat.stat.checksum | default(''))[:12] }}",
             "exo_git": "{{ studio_llm_exo_git.stdout | default('') | trim }}"}
     bad = [k for k, v in want.items() if s.get(k) != v]
     print("match" if not bad else "drift:" + ",".join(bad))
@@ -538,11 +549,6 @@
   ansible.builtin.include_tasks: verify.yml
   when: (studio_llm_backend == 'fork') and (studio_llm_enabled | bool)
 
-- name: Say why there is no verify
-  ansible.builtin.debug:
-    msg: "A DeepSeek window is open: Qwen4 is away on purpose, so the lane is not verified. Run this again when it is over."
-  when: (studio_llm_backend == 'exo') and studio_llm_window.rc == 0
-
 - name: Verify (exo backend)
   ansible.builtin.include_tasks: verify-exo.yml
-  when: (studio_llm_backend == 'exo') and (studio_llm_enabled | bool) and studio_llm_window.rc != 0
+  when: (studio_llm_backend == 'exo') and (studio_llm_enabled | bool)

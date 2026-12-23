@@ -355,6 +355,17 @@ cmd_renew() {
   renew_body
 }
 
+# Since exo loads DeepSeek itself (its residency controller, 2026-12-23) a window would tear down a lane that needs none: `on` stops Qwen4 on both Studios, and
+# the restore waits for two Qwen4 instances where one is the state of rest. With the old build nothing answers there, and everything works as before.
+exo_decides() { [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$S1_IP:52600/residency" 2>/dev/null)" = 200 ]; }
+case "${1:-}" in
+  on|off|keep|rearm|renew)
+    if [ "${DSV_MODE_FORCE:-0}" != 1 ] && exo_decides; then
+      case "$1" in renew|rearm) echo "$1: exo loads DeepSeek itself; nothing to do"; exit 0;; esac      # the daily timer
+      die "exo on :52600 loads and unloads DeepSeek itself, on request: nothing to do here (now: curl -X POST http://$S1_IP:52600/residency/load/guest, back: .../load/home, see: .../residency)"
+    fi;;
+esac
+
 case "${1:-}" in
   status) cmd_status;;
   on) shift; cmd_on "$@";;

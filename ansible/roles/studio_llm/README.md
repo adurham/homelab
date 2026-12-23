@@ -9,7 +9,7 @@ plus the watchdog canary, the rig-first guard (Studio 2), the LAN route guard an
 | value | server | model id | notes |
 |---|---|---|---|
 | `fork` (default) | `mlx_vlm.server` from the pinned `adurham/mlx-vlm` release (`v0.8.3+adurham.9`) + MTP drafter | `/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` | existing path; all fork templates render byte-for-byte as before |
-| `exo` | ONE 2-node exo **cluster** from `~/repos/exo-next` (no MTP), with that directory's own venv + `PYTHONPATH=<checkout>/src:<checkout>/mlx-lm` | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL` (weights dir `~/.exo/models/mlx-community--Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`) | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
+| `exo` | ONE 2-node exo **cluster** that loads Qwen4 and DeepSeek V4.1 on request: sources in `~/repos/exo-residency` (`PYTHONPATH=<checkout>/src:<checkout>/mlx-lm`), venv and dashboard of `~/repos/exo-next`, the build before it (it differs in Python files only) | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`, `LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw`; `qwen4-if-loaded` for helpers | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
 
 Common to both: `~/bin/studio-llm-start.sh` (cron self-ssh start), lock `~/.exo/studio-llm.lock`, hold
 `~/.exo/hold-local-llm`, log `~/Library/Logs/studio-llm.log`, other-lane guard on ports 52415/52416, wired limit,
@@ -32,43 +32,66 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
 * **Discovery MUST use the Tailscale IPs, not the LAN IPs.** macOS 26/27 TCC blocks local-subnet traffic from
   nohup/detached processes; LAN discovery produced split-brain (both nodes elected themselves master,
   `nodeIdentities=1`). With Tailscale IPs `/state` shows `nodeIdentities=2` within ~15 s.
-* The master launcher waits for 2 nodes, then places **2 instances of the pinned model on DISTINCT nodes** (`GET
-  /instance/placement` min_nodes=1 -> `POST /instance`, retrying "Waiting for the nodes to report their memory"; a
-  placement that lands on an already-used node is refused and retried; failed/duplicate/extra instances are deleted
-  and re-placed), waits until both instances' runners are `RunnerReady`/`RunnerRunning`, verifies `/v1/models`, and only
-  then exits 0. `--health` prints `ready: model=<id> instances=2 runners=2 cluster_nodes=2` only when the master API
-  has the model listed and 2 ready instances on 2 distinct nodes; on the worker `--health` also requires the local
-  exo process to be alive and queries the master API (`studio_llm_exo_master_api`, default
-  `http://192.168.86.77:52600`).
-* Cold start works in EITHER order (worker first then master, or both concurrently): the worker beacon retries forever;
-  the worker launcher waits (bounded by `studio_llm_exo_ready_timeout`) for the master API to show the ready cluster,
-  and if that wait times out its exo process stays up so the watchdog re-attaches once the master is ready.
-* Prefix cache: the master places every instance with `maxPrefixSessions` = `studio_llm_exo_max_prefix_sessions`
-  (default 8 finished prompts per Studio, 0 = no limit). The least recently used goes first, and before all others the
-  watchdog's health check, which asks for `service_tier: flex`. An instance keeps the limit it was placed with until it
-  is placed again. Read it with
-  `curl -s http://192.168.86.77:52600/state | jq '.instances[][].maxPrefixSessions'`; the master's launcher logs it too
-  (`instances READY: ... max_prefix_sessions=8,8`).
+* **What is loaded is exo's own business** (its residency controller, `src/exo/api/residency`): Qwen4 on Studio 1 when
+  nothing else is asked for, a second one on Studio 2 while the first is full, and DeepSeek on both Studios for as long as
+  it is used. The launcher only starts and stops exo. See "Models on request" below.
+* `--health` is 0 when the controller works and a model serves, is being loaded, or loading is paused by hand; on the
+  worker, when its exo runs and is in the cluster. Studio 2 needs no model of its own.
+* Cold start works in EITHER order: the master serves Qwen4 alone until the worker joins; the worker's beacon retries
+  forever.
+* Prefix cache: every Qwen4 instance is launched with `maxPrefixSessions` = `studio_llm_exo_max_prefix_sessions`
+  (default 8 finished prompts), from the residency file. exo refuses a file without it and replaces an instance that has
+  another value. The least recently used prompt goes first, and before all others the watchdog's health check, which asks
+  for `service_tier: flex`.
+* GPU memory: `iogpu.disable_wired_collector` is 1 while exo runs and 0 without it (the launcher and the game's stop
+  script set it). With 0 a DeepSeek load crawls or never ends; the loader refuses to start one then.
 * Stamp `~/llm/run/stamp.json` records `role`, `cluster`, `namespace`, `peers` (verify-exo checks them plus the env
   and command-line flags per role).
 
-### Switching to exo cluster (prepared, not applied by default)
+### Models on request
 
-1. Preflight on each Studio (the role checks these before templating): `~/repos/exo-next` checkout with `src/exo`,
-   `mlx-lm/mlx_lm` and the Qwen4 card; weights at
-   `~/.exo/models/mlx-community--Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`; `~/repos/exo-next/.venv/bin/python`;
-   `~/repos/exo-next/dashboard/build/index.html`.
-2. Converge (never restarts by itself): `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_backend=exo`
-   (the read-only verify fails on drift while the old lane is live: that is the "restart needed" signal).
-3. Restart in a quiet window: `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_backend=exo
-   -e studio_llm_do_restart=true -e studio_llm_serial=2`. **`serial=2` matters on the first cluster cutover** (from two
-   separate single-node lanes): master and worker stop and start in the same batch so the master launcher finds its
-   worker instead of waiting on the old namespace. The restart stops both nodes, starts `~/bin/studio-llm.sh` on each
-   (order-independent), waits for the master health, warms up, verifies, and rolls back to `.prev` on failure.
-4. Wire Hermes: `/usr/bin/python3 ~/.hermes/scripts/dsv41/ops/wire_exo_cluster.py` (backup + parse check; collapses
-   `studio-mlx` + `studio-mlx-2` to ONE `studio-mlx` pointing at `http://192.168.86.77:52600/v1` with
-   `request_class_header: X-MLX-Class` and the exo model id). Use `--check` first; reload Hermes afterwards.
-   `wire_exo_home.py` is kept for the intermediate single-node exo step; `wire_exo_cluster.py` supersedes it.
+`~/llm/residency.json` (`templates/residency.json.j2`, the same on both Studios) says which two models, where each goes,
+its settings, how much memory must be free, and how many requests at once make a Qwen4 instance full. exo reads it as it
+starts and stops at a mistake in it; the role has exo check it before it is put in place. The timers are exo's defaults
+(`src/exo/shared/residency_config.py`); one can be changed with a `"timers"` entry.
+
+| | |
+|---|---|
+| a DeepSeek call while Qwen4 is idle (30 s without a request) | held about 2 min while both Studios load it, with keep-alives for a streaming client |
+| ... while Qwen4 is in use | held; after 3 min Qwen4 takes no new requests, and goes when its last one has ended |
+| a Qwen4 call while DeepSeek is in use (or was within 5 min) | 503 at once: the caller goes to the cloud |
+| ... later than that | held about 40 s while Qwen4 is loaded again |
+| nobody uses DeepSeek for 30 min | Qwen4 comes back by itself |
+| more than 6 swaps within an hour | DeepSeek calls get a 503 for 15 min, and an alert; Qwen4 stays |
+| a call for `qwen4-if-loaded`, or with `service_tier: flex` | served if Qwen4 is loaded, 503 at once if not; loads, unloads and keeps nothing |
+| a game on Studio 2 | DeepSeek ends, Qwen4 is loaded on Studio 1, DeepSeek calls are 503 until the Studio is back |
+
+    curl -s http://192.168.86.77:52600/residency | jq     # what is loaded, what is happening and why, the last transitions
+    curl -X POST http://192.168.86.77:52600/residency/load/guest      # DeepSeek now (load/home: Qwen4). Waits for the requests in flight
+    curl -X POST http://192.168.86.77:52600/residency/pause           # work on the cluster by hand; .../resume afterwards
+    ssh macstudio-m4-1 tail -f .exo/exo_log/residency.jsonl           # every transition, with the memory before and after
+
+`POST /instance` and `/place_instance` answer 409 unless it is paused. DeepSeek's own environment is one file,
+`~/llm/runner-env/<org>--<model>.env`, read at each of its loads; no other model's runner sees it. Its conversations are
+written to the SSD (`~/.exo/dsv41_park`) when it is unloaded and taken up again by the next load.
+
+`dsv-mode` and the broker (`ansible/files/workstation/dsv41`) are not needed with this build, and `dsv-mode` refuses to
+open a window beside it.
+
+### Changing the build
+
+Both Studios have to run the same build (nodes of different builds don't form a cluster), so they are restarted together:
+
+1. The sources on each Studio in `studio_llm_exo_checkout`; the role checks them, the weights, the venv and the dashboard
+   before templating. A git worktree of `~/repos/exo-next` will do, with that one's `mlx-lm` copied into it (the same commit):
+   `git -C ~/repos/exo-next worktree add --detach ~/repos/exo-residency <commit>`, then
+   `rsync -a --exclude .git ~/repos/exo-next/mlx-lm/ ~/repos/exo-residency/mlx-lm/`.
+2. Converge (never restarts by itself): `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_serial=2`. The read-only
+   verify fails while the old build runs: that is the "restart needed" signal. (One host at a time, the first one's failure would
+   end the run before the second.) The scripts put in place leave the old build alone until somebody restarts it.
+3. Restart both in a quiet moment: `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_do_restart=true
+   -e studio_llm_serial=2`. It verifies, and on failure goes back to the launcher and canary that the exo before was started with
+   (`.prev`: kept in every run, so step 2 doesn't replace them).
 
 Fork-only settings (`studio_llm_ple_offload`, `studio_llm_env` / `MLX_VLM_*`, `studio_llm_admission_max_inflight`,
 `studio_llm_max_seqs`, drafter, fork release) are ignored when `studio_llm_backend=exo`; exo uses
@@ -77,22 +100,21 @@ Legacy single-node mode is still available with `-e studio_llm_exo_role=single` 
 
 ### Operating the exo launcher
 
-    ~/bin/studio-exo-llm.sh            # start/adopt this node (master waits for 2 nodes + places 2 instances; worker --no-api)
-    ~/bin/studio-exo-llm.sh --health   # 0 iff master API has the pinned model + 2 ready instances on 2 distinct nodes (worker: local pid alive too)
+    ~/bin/studio-exo-llm.sh            # start this node's exo if it isn't running, and wait until the lane is well
+    ~/bin/studio-exo-llm.sh --health   # see above
     ~/bin/studio-exo-llm.sh --status   # role, cluster, namespace, peers, processes, health
-    ~/bin/studio-exo-llm.sh --stop     # master API DELETE /instance, then SIGTERM/Wait/SIGKILL on --api-port 52600 only
+    ~/bin/studio-exo-llm.sh --stop     # no more loading, the models go (DeepSeek writes its conversations to the SSD), then exo; --api-port 52600 only
     DRY_RUN=1 ~/bin/studio-exo-llm.sh  # preflight + plan (role-specific command), no network, no files touched
 
-`~/bin/studio-llm.sh` is a shim to `studio-exo-llm.sh`, so the cron watchdog, `dsv-mode`/`dsv41` quiesce-restore
-and the broker keep working unchanged. `--stop` stops only this node; quiesce/restore stops/starts both nodes.
+`~/bin/studio-llm.sh` is a shim to `studio-exo-llm.sh`, for the cron watchdog. `--stop` stops only this node.
 
 ### Known gaps when on exo
 
 * Monitoring collectors (`ansible/files/workstation/studio-llm-probe.py`, `local_lane_report.py`) and the alert rules
   are dual-backend: fork `/health` + log lines; exo cluster single master API `/state` + `/v1/models` + `/metrics`
-  + `warming up`/`deferring task` log lines. Per-node `up` = cluster ready (2 ready instances on 2 distinct nodes from
-  the master `/state`) AND the node's ssh probe shows its exo process; worker `studio-2` has no local API but stays
-  `up=1` in a healthy cluster. Exo has no HTTP-404 counter, per-request queue wait / interactive-background split,
+  + `/residency` + `deferring task` log lines. Per-node `up` = the residency controller works and a model serves or is being
+  loaded AND the node's exo runs, in the cluster. (An exo without `/residency`, the build before, is judged as before: 2 ready
+  Qwen4 instances on 2 nodes.) Exo has no HTTP-404 counter, per-request queue wait / interactive-background split,
   TTFT histogram or admission-refusal middleware, so `http_404*`, `interactive_*`, `background_requests_6h`,
   `prefill_big_seconds` are omitted on exo and `admission_refused*` is 0; see `docs/studio-llm-lanes.md` for the full
   field mapping and the snapshot-based 6 h windows. A live verification pass against the running cluster is still

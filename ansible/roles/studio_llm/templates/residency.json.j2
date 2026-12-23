@@ -1,0 +1,31 @@
+{
+  "home": {
+    "model_id": {{ studio_llm_exo_model_id | to_json }},
+    "if_loaded_aliases": [{{ studio_llm_exo_if_loaded_alias | to_json }}],
+    "sharding": "Pipeline",
+    "instance_meta": "MlxRing",
+    "nodes": 1,
+    "max_replicas": 2,
+    "settings": {"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions | int }}},
+    "min_free_gib": 62,
+    "load_max_s": 180
+  },
+  "guest": {
+    "model_id": {{ studio_llm_guest_model_id | to_json }},
+    "sharding": "Tensor",
+    "instance_meta": "MlxJaccl",
+    "nodes": 2,
+    "coordinator_prefix": {{ studio_llm_exo_thunderbolt_prefix | to_json }},
+    "settings": {
+      "maxKvTokens": 1048576,
+      "maxPrefixSessions": 4,
+      "maxPrefixBytes": 12884901888,
+      "kvCacheBits": 0,
+      "defaultRepetitionPenalty": 1.0
+    },
+    "min_free_gib": 110,
+    "no_progress_s": 120,
+    "load_max_s": 420
+  },
+  "home_full_at": {{ studio_llm_exo_full_at | int }}
+}

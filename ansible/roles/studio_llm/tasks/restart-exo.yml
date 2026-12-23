@@ -1,6 +1,11 @@
 ---
 # Restart the exo-backend lane at a quiet moment, and roll back to the previous launcher/canary/release if it does not come up healthy.
 # The rollback target was captured at the top of main.yml, BEFORE this play templated the new launcher and canary.
+- name: Which Studios restart together (one that drops out of the play on the way counts as failed below)
+  ansible.builtin.set_fact:
+    studio_llm_restarted: "{{ ansible_play_batch }}"
+    studio_llm_restart_healthy: false
+
 - name: Keep the previous run stamp
   ansible.builtin.shell: |
     cp -p {{ studio_llm_dir }}/run/stamp.json {{ studio_llm_dir }}/run/stamp.prev.json 2>/dev/null || true
@@ -51,7 +56,7 @@
     method: POST
     body_format: json
     body:
-      model: "{{ studio_llm_exo_model_id }}"
+      model: "{{ studio_llm_exo_if_loaded_alias }}"      # warms Qwen4 up if it is loaded, and never sends DeepSeek away
       max_tokens: 300
       temperature: 0
       reasoning_effort: "none"
@@ -74,8 +79,16 @@
   ansible.builtin.set_fact:
     studio_llm_restart_healthy: "{{ studio_llm_post_summary == 'pass' }}"
 
+# exo nodes of different builds don't form a cluster: with one Studio on the build before and one on this one there would be no DeepSeek, and a Studio
+# that never joins. So if one of them has to go back, all that were restarted do
+- name: Did all of them pass?
+  ansible.builtin.set_fact:
+    studio_llm_restart_failed_on: >-
+      {{ studio_llm_restarted | zip(studio_llm_restarted | map('extract', hostvars, 'studio_llm_restart_healthy') | map('bool'))
+         | rejectattr(1) | map(attribute=0) | list }}
+
 - name: Roll back if the restarted lane is not healthy
-  when: not (studio_llm_restart_healthy | bool)
+  when: studio_llm_restart_failed_on | length > 0
   block:
     - name: Roll back launcher, canary and release
       ansible.builtin.shell: |
@@ -110,4 +123,4 @@
       failed_when: false
     - name: Fail loudly
       ansible.builtin.fail:
-        msg: "The restarted exo lane was not healthy; rolled back to the previous launcher, canary and release (serving again: {{ studio_llm_rb_ready.stdout | default('unknown') }}). Read {{ studio_llm_log }}."
+        msg: "The restarted exo lane was not healthy on {{ studio_llm_restart_failed_on | join(' and ') }}; rolled back to the previous launcher, canary and release (serving again: {{ studio_llm_rb_ready.stdout | default('unknown') }}). Read {{ studio_llm_log }}."

@@ -3,7 +3,7 @@
 # Dead-man for the rig-first guard (backend=exo). The guard is what keeps the LLM server off the game rigs; if its cron stops, nothing else would, and a
 # healthy server would sit next to a rig until a human noticed. So: when the guard's heartbeat (rig-guard-tick) is older than
 # {{ studio_llm_rig_guard_max_tick_age }}s, or missing, stop the home exo lane. Fail closed: the lane is off until the guard is back.
-# Only ever stops the home lane on :{{ studio_llm_port }} (a DeepSeek window too, which then is that lane); never touches a rig process and never
+# Only ever stops the home lane on :{{ studio_llm_port }} (whatever model it has loaded); never touches a rig process and never
 # writes rig-hold.
 # Once the guard ticks again the watchdog starts the lane (the launcher refuses to start while the tick is stale, so the two cannot flap).
 # Test overrides (never set in production): RIG_STATE_DIR, RIG_MAX_TICK_AGE.

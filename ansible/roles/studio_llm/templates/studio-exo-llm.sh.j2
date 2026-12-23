@@ -1,37 +1,29 @@
 #!/bin/bash
 # {{ ansible_managed }}
-# Studio local inference (backend=exo, CLUSTER): Qwen4-35B-A3B oQ8e (NO MTP) served by ONE 2-node exo cluster on :{{ studio_llm_port }}.
-#   studio-1 = master: --force-master + the single OpenAI-compatible API on :{{ studio_llm_port }}, places one Qwen4 instance per node
-#   studio-2 = worker: --no-api (no --force-master), joins the QWEN4_HOME cluster and runs the second Qwen4 instance
+# Studio local inference (backend=exo, CLUSTER): ONE 2-node exo cluster on :{{ studio_llm_port }} that loads and unloads its models itself.
+#   studio-1 = master: --force-master + the single OpenAI-compatible API on :{{ studio_llm_port }}
+#   studio-2 = worker: --no-api (no --force-master), joins the {{ studio_llm_exo_namespace }} cluster
+# This script starts and stops exo. WHICH model is loaded, and where, is decided by the residency controller in exo's API ({{ studio_llm_exo_residency_file }},
+# exo's src/exo/api/residency): Qwen4 when nothing else is asked for, DeepSeek V4.1 on both Studios while it is used. This script places nothing.
 # Role comes from inventory (studio_llm_exo_role); {{ studio_llm_exo_namespace }} is the single cluster namespace and
 # EXO_DISCOVERY_UNICAST_PEERS is the PEER'S Tailscale IP:{{ studio_llm_exo_discovery_port }} on both roles. Discovery MUST use
 # Tailscale IPs: macOS TCC blocks local-subnet traffic from nohup/detached processes and LAN discovery produced split-brain
 # (both nodes elected themselves master, nodeIdentities=1); with Tailscale IPs /state shows nodeIdentities=2 within ~15 s.
-# Model id {{ studio_llm_exo_model_id }}; weights {{ studio_llm_exo_model_path }}.
 #
 # Usage:
-#   studio-exo-llm.sh              start the node if the cluster lane is not ready (idempotent; single-flight lock)
-#   studio-exo-llm.sh --stop       stop this node's lane on :{{ studio_llm_port }} (API DELETE /instance on the master, then pid)
-#   studio-exo-llm.sh --health     exit 0 iff the cluster is ready (master API: model listed + 2 ready instances on 2 distinct
-#                                  nodes) AND, on the worker, this node's exo process is alive
+#   studio-exo-llm.sh              start this node's exo if it isn't running, and wait until the lane serves (idempotent; single-flight lock)
+#   studio-exo-llm.sh --stop       stop this node's exo (on the master: no more loading, then the models go, DeepSeek writing its conversations to the SSD)
+#   studio-exo-llm.sh --health     exit 0 iff the lane is as it should be: a model serves, or one is being loaded, or loading is paused by hand;
+#                                  on the worker: its exo runs and the master has it in the cluster
 #   studio-exo-llm.sh --status     print lane state (role, cluster, peers, processes, health)
-#   studio-exo-llm.sh --home       end a DeepSeek window on this node, whatever state it is in, and serve Qwen4 again: lift the window's hold, unload
-#                                  every other model (DeepSeek parks its conversations), give the GPU memory setting back, then start as without
-#                                  arguments. Run it on both nodes. With a game on Studio 2 the master serves alone. Nothing else brings Qwen4 back.
-#   studio-exo-llm.sh --cluster-only
-#                                  start this node's exo during a window, without placing a model
 #   DRY_RUN=1 studio-exo-llm.sh    preflight + print the plan; touches nothing, makes no network call
 #
-# Cold start works in EITHER order (worker first then master, or both concurrently): the master launcher waits for 2 nodes and
-# then places two instances on distinct nodes; the worker launcher starts --no-api and waits for the master API to show the
-# ready cluster. exo's discovery beacon retries forever, so a worker started first simply joins when the master appears (if
-# the worker launcher's wait times out, its exo process stays up and the watchdog re-attaches when the master is ready).
+# Cold start works in EITHER order: the master serves Qwen4 alone until the worker joins; exo's discovery beacon retries forever.
 #
 # Env overrides (for tests; production uses the rendered defaults):
 #   API_PORT, ZENOH_PORT, DISCOVERY_PORT, EXO_NAMESPACE, EXO_ROLE, EXO_DISCOVERY_UNICAST_PEERS, EXO_MASTER_API,
-#   EXO_CLUSTER, EXO_EXPECTED_INSTANCES, EXO_EXPECTED_NODES, EXO_MAX_PREFIX_SESSIONS, EXO_DIR, LIVE_EXO_DIR, EXO_PY, EXO_MODEL_DIR,
-#   QWEN4_MODEL_ID, EXO_CARD, EXO_DASHBOARD_DIR, EXO_LOG, EXO_PID_FILE, READY_TIMEOUT, DRY_RUN, DRY_RUN_VERIFY_IMPORT, and in seconds, for --home:
-#   HOME_UNLOAD_TIMEOUT, HOME_API_PATIENCE, HOME_RUNNER_TIMEOUT, HOME_WAIT_FOR_OTHER, HOME_ALONE_AFTER
+#   EXO_CLUSTER, EXO_DIR, LIVE_EXO_DIR, EXO_PY, EXO_MODEL_DIR, QWEN4_MODEL_ID, EXO_CARD, EXO_DASHBOARD_DIR, EXO_LOG, EXO_PID_FILE, READY_TIMEOUT,
+#   DRY_RUN, DRY_RUN_VERIFY_IMPORT
 #
 # Serving env exported to the exo process (rendered from studio_llm_exo_env_all; defaults in roles/studio_llm/defaults):
 #   EXO_OFFLINE=true                 air-gapped: only pre-staged local models, no internet checks/fetches
@@ -49,29 +41,28 @@
 #   EXO_BG_DECODE_PER_PREFILL=4      decode steps per prefill chunk while only background rows are decoding
 #   EXO_UNLABELED_CLASS=stream       unlabelled: stream=True -> interactive, else background
 #   EXO_QWEN4_TOOL_PARSER=qwen3_coder structured tool_calls (never raw text)
-#   EXO_JIT_ENABLED=0                pinned model only: an unknown model id is a 404, never auto-placed
-#   EXO_MODELS_BY_TURNS              Qwen4 and DeepSeek: the one that isn't loaded is a 503, on which Hermes turns to the cloud
-#   EXO_GUEST_MODELS                 DeepSeek: never placed again by the cluster itself, a window that lost a Studio is over
+#   EXO_JIT_ENABLED=0                exo's older way of loading on request stays off; the residency controller does it
+#   EXO_RESIDENCY_CONFIG             the two models, where they go, their settings (maxPrefixSessions={{ studio_llm_exo_max_prefix_sessions }} for Qwen4) and the timers.
+#                                    The same file on both Studios
 #   EXO_RUNNER_ENV_DIR, _REQUIRED    where DeepSeek's own environment is ({{ studio_llm_exo_runner_env_dir }}); it doesn't start without
 #   EXO_STABLE_RANK_ORDER=1, EXO_JACCL_COORD_IP_PREFIX={{ studio_llm_exo_thunderbolt_prefix }}     for a model on both Studios, see below
 #   EXO_MAX_CONCURRENT_REQUESTS={{ studio_llm_exo_max_concurrent }}  slots (measured: 3 streams 101 tok/s, 6 streams 143 tok/s)
 #   PYTHONPATH={{ studio_llm_exo_checkout }}/src:{{ studio_llm_exo_checkout }}/mlx-lm
 #   EXO_DASHBOARD_DIR={{ studio_llm_exo_dashboard_dir }}
 #
-# Set on every instance the master places (it is not an environment variable of exo's):
-#   maxPrefixSessions={{ studio_llm_exo_max_prefix_sessions }}            finished prompts each runner keeps in its prefix cache (0 = no limit)
+# What DeepSeek needs from its runners' environment is in EXO_RUNNER_ENV_DIR and reaches no other model's runner. Its two halves talk over the
+# Thunderbolt cable, where macOS lets a background process on Studio 2 call Studio 1 but not the other way round: EXO_STABLE_RANK_ORDER=1 makes
+# Studio 1 the one that is called.
 #
-# DeepSeek V4.1 ({{ studio_llm_swap_model_id }}) takes turns with Qwen4 in this same cluster: dsv-mode (workstation) swaps it in through
-# the API, for a window. It needs all of both Studios. What it needs from its runners' environment is in EXO_RUNNER_ENV_DIR and reaches no other
-# model's runner. Its two halves talk over the Thunderbolt cable, where macOS lets a background process on Studio 2 call Studio 1 but not the
-# other way round: EXO_STABLE_RANK_ORDER=1 makes Studio 1 the one that is called.
+# GPU memory: iogpu.disable_wired_collector is 1 for as long as exo runs here, and 0 without it. With 0, macOS unwires GPU memory that wasn't used for
+# 1-2 s. DeepSeek's 107 GiB are then wired again for every step after any pause, which it never catches up with: 0.11 s become 2 s (measured
+# 2026-09-30), and 7 of the 8 loads made with 0 on 2026-12-21 were slow or never finished, against none of 30 with 1. Not switched around each load
+# instead: it is needed for as long as DeepSeek is loaded, and every bad load came from something having switched it back.
 #
 # Guards (same conventions as studio-llm.sh so the watchdog, dsv-mode and the broker keep working):
 #  * single-flight lock: {{ studio_llm_state_dir }}/studio-llm.lock (a lock whose owner pid is gone is stale)
-#  * hold file: {{ studio_llm_state_dir }}/hold-local-llm: Qwen4 isn't started. A window's hold has a line window=<id> and says until when;
-#    studio-llm-window-guard.py (cron) ends the window by itself when it is over. A hold without that line is somebody's own: --home respects it
+#  * hold file: {{ studio_llm_state_dir }}/hold-local-llm: exo isn't started here
 #  * other-lane guard: refuses to start while the old DeepSeek cluster lane (:52415) has a resident instance
-#  * other-model guard: a plain start refuses while this cluster has another model loaded, hold file or not (--home ends that)
 #  * stamp: {{ studio_llm_dir }}/run/stamp.json records role, namespace, cluster, peers (verify-exo checks them)
 set -u
 export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -103,23 +94,8 @@ STAMP="{{ studio_llm_dir }}/run/stamp.json"
 READY_TIMEOUT="${READY_TIMEOUT:-{{ studio_llm_exo_ready_timeout }}}"
 DRY_RUN="${DRY_RUN:-0}"
 PY_STD=/usr/bin/python3
-case "$ROLE" in
-  master|worker)
-    DEFAULT_INSTANCES={{ studio_llm_exo_cluster_instances }}
-    DEFAULT_NODES={{ studio_llm_exo_cluster_nodes }}
-    ;;
-  single)
-    DEFAULT_INSTANCES=1
-    DEFAULT_NODES=1
-    ;;
-  *)
-    DEFAULT_INSTANCES=1
-    DEFAULT_NODES=1
-    ;;
-esac
-EXPECTED_INSTANCES="${EXO_EXPECTED_INSTANCES:-$DEFAULT_INSTANCES}"
-EXPECTED_NODES="${EXO_EXPECTED_NODES:-$DEFAULT_NODES}"
-MAX_PREFIX_SESSIONS="${EXO_MAX_PREFIX_SESSIONS:-{{ studio_llm_exo_max_prefix_sessions | int }}}"
+MAX_PREFIX_SESSIONS="{{ studio_llm_exo_max_prefix_sessions | int }}"
+RESIDENCY="${EXO_RESIDENCY_CONFIG:-{{ studio_llm_exo_residency_file }}}"
 
 export PYTHONPATH="$EXO_DIR/src:$EXO_DIR/mlx-lm${PYTHONPATH:+:$PYTHONPATH}"
 export EXO_DASHBOARD_DIR="$DASHBOARD_DIR"
@@ -139,122 +115,71 @@ usage() {
   awk 'NR>1 && /^set -u$/{exit} NR>1{sub(/^# ?/,""); print}' "$0"
 }
 
-# Health: master/local API must list the model AND /state must hold EXPECTED_INSTANCES ready instances of it on
-# EXPECTED_NODES distinct nodes with EXPECTED_NODES cluster identities. On the worker, the local exo process must also be
-# alive and the check goes to MASTER_API (the worker has no API: --no-api).
+# What the controller says (GET /residency), and whether both Studios are in the cluster. A Studio that died without a word stays in the state for
+# minutes, so one not heard from for 30 s doesn't count.
 health_check() {
-  local health_base
+  local base=$API
   if [ "$ROLE" = worker ]; then
-    if ! pgrep -f "[-]m exo .*--api-port $PORT" >/dev/null 2>&1; then
-      echo "local-process-down: no exo worker process for :$PORT"
-      return 1
-    fi
-    health_base="$MASTER_API"
-  else
-    health_base="$API"
+    exo_here >/dev/null || { echo "local-process-down: no exo worker process for :$PORT"; return 1; }
+    base=$MASTER_API
   fi
-  "$PY_STD" - "$health_base" "$MODEL_ID" "$ROLE" "$EXPECTED_INSTANCES" "$EXPECTED_NODES" <<'PY'
-import json, sys, urllib.request
+  "$PY_STD" - "$base" "$ROLE" <<'PY'
+import json, sys, urllib.error, urllib.request
 from datetime import datetime, timezone
 
-base, model_id, role, expect_instances, expect_nodes = (
-    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))
+base, role = sys.argv[1:3]
 
 
 def get(path):
     with urllib.request.urlopen(base + path, timeout=8) as r:
-        if r.status != 200:
-            raise RuntimeError("HTTP %s on %s" % (r.status, path))
         return json.loads(r.read())
 
 
-try:
-    models = get("/v1/models")
-    state = get("/state")
-except Exception as e:  # noqa: BLE001
-    print(("master-api-down: %s" if role == "worker" else "api-down: %s") % e)
-    sys.exit(1)
-
-ids = {m.get("id") for m in (models.get("data") or []) if isinstance(m, dict)}
-if model_id not in ids:
-    print("model-not-listed: %s" % model_id)
-    sys.exit(1)
-
-instances = state.get("instances") or {}
-runners = state.get("runners") or {}
-
-
-def runner_up(v):
-    return isinstance(v, dict) and ("RunnerReady" in v or "RunnerRunning" in v)
-
-
-def instance_info(inst):
-    if not isinstance(inst, dict):
-        return None, [], set()
-    body = None
-    for k in ("MlxRingInstance", "MlxJacclInstance"):
-        b = inst.get(k)
-        if isinstance(b, dict):
-            body = b
-            break
-    if body is None and isinstance(inst.get("shardAssignments"), dict):
-        body = inst
-    if not isinstance(body, dict):
-        return None, [], set()
-    sa = body.get("shardAssignments") or {}
-    node_map = sa.get("nodeToRunner")
-    nodes = set(node_map.keys()) if isinstance(node_map, dict) else set()
-    return sa.get("modelId"), list((sa.get("runnerToShard") or {}).keys()), nodes
-
-
-def cluster_node_count(st):
-    counts = []
-    idents = st.get("nodeIdentities")
-    if isinstance(idents, (dict, list)):
-        counts.append(len(idents))
-    topo = st.get("topology")
-    nodes = topo.get("nodes") if isinstance(topo, dict) else None
-    if isinstance(nodes, (dict, list)):
-        counts.append(len(nodes))
-    seen = set()
-    for iid, inst in (st.get("instances") or {}).items():
-        _mid, _rids, nodes = instance_info(inst)
-        seen |= (nodes or {"inst:%s" % iid})
-    counts.append(len(seen))
-    return max(counts) if counts else 0
-
-
-# A node that dies without saying so (power, panic, SIGKILL) stays in /state with its lane still "ready" for up to 5.5 min since
-# the 2026-12 upstream merge (exo's split hold in a pair). A live node is seen about once a second.
-MAX_UNSEEN_S = 30
-
-
-def unseen(node):
-    at = (state.get("lastSeen") or {}).get(node)
+def heard(at):
     try:
-        seen = datetime.fromisoformat(at.replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(at.replace("Z", "+00:00"))).total_seconds() <= 30
     except (AttributeError, ValueError):
-        return False  # no such field: trust the state, as before
-    return (datetime.now(timezone.utc) - seen).total_seconds() > MAX_UNSEEN_S
+        return True
 
 
-ready = 0
-ready_nodes = set()
-for iid, inst in (instances if isinstance(instances, dict) else {}).items():
-    mid, rids, nodes = instance_info(inst)
-    if mid != model_id or not rids or any(unseen(n) for n in nodes):
-        continue
-    if all(runner_up(runners.get(r)) for r in rids):
-        ready += 1
-        ready_nodes |= (nodes or {"inst:%s" % iid})
-cluster_nodes = cluster_node_count(state)
-runner_count = len(runners) if isinstance(runners, dict) else 0
-if ready == expect_instances and len(ready_nodes) >= expect_nodes and cluster_nodes >= expect_nodes:
-    print("ready: model=%s instances=%d runners=%d cluster_nodes=%d" % (model_id, ready, runner_count, cluster_nodes))
-    sys.exit(0)
-print("not-ready: model=%s ready_instances=%d distinct_nodes=%d runners=%d cluster_nodes=%d expected_instances=%d expected_nodes=%d"
-      % (model_id, ready, len(ready_nodes), runner_count, cluster_nodes, expect_instances, expect_nodes))
-sys.exit(1)
+def build_before(state):
+    """This script is there already and exo wasn't restarted yet: what runs is well if a model serves. (The role's verify wants the new one)"""
+    runners, ready = state.get("runners") or {}, 0
+    for instance in (state.get("instances") or {}).values():
+        ids = next(iter(instance.values()))["shardAssignments"]["runnerToShard"]
+        ready += bool(ids) and all({"RunnerReady", "RunnerRunning"} & set(runners.get(i) or {}) for i in ids)
+    print("%s: a build without a residency controller, instances=%d; it has to be restarted" % ("ready" if ready else "not-ready", ready))
+    sys.exit(0 if ready else 1)
+
+
+try:
+    state = get("/state")
+    try:
+        said = get("/residency")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        build_before(state)
+except Exception as e:  # noqa: BLE001
+    print("%s: %s" % ("master-api-down" if role == "worker" else "api-down", e))
+    sys.exit(1)
+nodes = sum(heard(at) for at in (state.get("lastSeen") or {}).values())
+what, resident = said["state"], said["resident"]
+about = "state=%s resident=%s cluster_nodes=%d" % (what, resident, nodes)
+if role == "worker" and nodes < 2:
+    print("not-joined: " + about)
+    sys.exit(1)
+if said["beatSecondsAgo"] > 60:
+    print("controller-stalled: no round for %d s, %s" % (said["beatSecondsAgo"], about))
+    sys.exit(1)
+if resident:
+    model = said["models"][resident]
+    print("ready: model=%s instances=%d %s" % (model["modelId"], sum(i["ready"] for i in model["instances"]), about))
+elif what in ("moving", "paused"):
+    print("%s: %s" % (what, about))
+else:
+    print("not-ready: %s, last failure: %s" % (about, said["models"]["home"]["lastFailure"]))
+    sys.exit(1)
 PY
 }
 
@@ -270,46 +195,20 @@ cmd_status() {
   local pids out
   pids=$(pgrep -f "[-]m exo .*--api-port $PORT" 2>/dev/null | tr '\n' ' ')
   say "backend=exo role=$ROLE model=$MODEL_ID cluster=$CLUSTER namespace=$NS peers=${PEERS:-none}"
-  say "api=$API master_api=$MASTER_API checkout=$EXO_DIR expected_instances=$EXPECTED_INSTANCES expected_nodes=$EXPECTED_NODES"
+  say "api=$API master_api=$MASTER_API checkout=$EXO_DIR residency=$RESIDENCY"
   say "processes: ${pids:-none}"
   out=$(health_check 2>&1)
   say "health: $out"
   return 0
 }
 
-# 1: GPU memory that isn't used for a moment stays wired. DeepSeek needs that: macOS otherwise unwires its 107 GiB after 1-2 s and wires them again for
-# every step, and never catches up. 0: macOS's own way, what Qwen4 runs with.
 memory_setting() {
   [ "$(/usr/sbin/sysctl -n iogpu.disable_wired_collector 2>/dev/null)" = "$1" ] && return 0
   sudo -n /usr/sbin/sysctl "iogpu.disable_wired_collector=$1" >/dev/null 2>&1
   [ "$(/usr/sbin/sysctl -n iogpu.disable_wired_collector 2>/dev/null)" = "$1" ]
 }
 
-exo_here() { pgrep -f "[-]m exo .*--api-port $PORT" 2>/dev/null | head -1; }
-
-# What the cluster holds besides Qwen4 instances, one "<id> <what> <model>" per line: instances of other models, and every deployment without an
-# instance (waiting or held: the cluster could place it later, next to what is placed now). Exit 1: no answer.
-not_home() {
-  curl -s -m 10 "$1/state" 2>/dev/null | "$PY_STD" -c '
-import json, sys
-home = sys.argv[1]
-try:
-    state = json.load(sys.stdin)
-    instances, deployments = state["instances"], state.get("deployments") or {}
-except Exception:
-    sys.exit(1)
-placed = set()
-for iid, tagged in instances.items():
-    body = next((v for k, v in tagged.items() if k.startswith("Mlx")), tagged)
-    model = (body.get("shardAssignments") or {}).get("modelId")
-    placed.add(body.get("deploymentId"))
-    if model != home:
-        print(iid, "instance", model)
-for did, deployment in deployments.items():
-    if did not in placed:
-        print(did, "deployment", (deployment.get("spec") or {}).get("modelId"))
-' "$MODEL_ID"
-}
+exo_here() { pgrep -f "[-]m exo .*--api-port $PORT" 2>/dev/null | head -1 | grep .; }
 
 # This node's runner processes: the children of its exo, and what an exo that is gone left behind
 runners_here() {
@@ -321,88 +220,10 @@ runners_here() {
   done
 }
 
-# cmd_stop clears the lock, which this start still needs
-stop_and_keep_lock() {
-  cmd_stop >>"$LOG" 2>&1
-  mkdir -p "$LOCK" && echo $$ >"$LOCK/pid"
-}
-
-go_home() {
-  local out ids id left started said="" api=$API answered=0
-  [ "$ROLE" = worker ] && api=$MASTER_API
-  # First: whoever opened the window looks at its hold before it does anything more
-  if grep -q '^window=' "$HOLD" 2>/dev/null; then
-    log "home: ending the window ($(tr '\n' ' ' <"$HOLD" | cut -c1-160))"
-    rm -f "$HOLD"
-  fi
-
-  # The master unloads, for both nodes. The other model leaves the cluster's list at once; its runners finish their step, park its conversations, and go
-  started=$SECONDS
-  while [ -n "$(exo_here)" ] && [ $((SECONDS - started)) -lt "${HOME_UNLOAD_TIMEOUT:-150}" ]; do
-    if out=$(not_home "$api"); then
-      answered=1
-      ids=$(printf '%s\n' "$out" | awk 'NF {print $1}')
-      [ -n "$ids" ] || break
-      if [ "$ROLE" != worker ]; then
-        [ "$out" = "$said" ] || printf '%s\n' "$out" | while read -r id; do log "home: unloading $id"; done
-        said=$out
-        for id in $ids; do curl -s -m 30 -X DELETE "$api/instance/$id" >/dev/null 2>&1 || true; done
-      fi
-    elif [ $((SECONDS - started)) -ge "${HOME_API_PATIENCE:-30}" ]; then
-      break
-    fi
-    sleep 2
-  done
-  if [ "$ROLE" != worker ] && [ "$answered" = 0 ] && [ -n "$(exo_here)" ]; then
-    log "home: this node's exo doesn't answer - stopping it"
-    stop_and_keep_lock
-  fi
-
-  # Its memory is free once its runner is gone, here too on the node that didn't ask for it. Qwen4's own runner stays
-  started=$SECONDS
-  while [ "$(runners_here | wc -w | tr -d ' ')" -gt "$(home_instances_here "$api")" ]; do
-    if [ $((SECONDS - started)) -ge "${HOME_RUNNER_TIMEOUT:-90}" ]; then
-      log "home: runner processes still here after $((SECONDS - started))s ($(runners_here)) - stopping this node's exo and ending them"
-      stop_and_keep_lock
-      left=$(runners_here)
-      if [ -n "$left" ]; then
-        kill -TERM $left 2>/dev/null
-        # DeepSeek's may take 15 s to write its conversations and close its RDMA connection. Killed, it leaves that open, and enough of those
-        # stop macOS from opening any until a reboot
-        for _ in $(seq 1 17); do [ -n "$(runners_here)" ] || break; sleep 1; done
-        left=$(runners_here)
-        [ -z "$left" ] || { log "home: they ignore SIGTERM - SIGKILL $left"; kill -KILL $left 2>/dev/null; }
-      fi
-      break
-    fi
-    sleep 1
-  done
-  memory_setting 0 || log "home: WARNING: iogpu.disable_wired_collector could not be set back to 0"
-}
-
-# How many of this node's runner processes are Qwen4's (0 or 1): one if the cluster lists an instance of it on this node
-home_instances_here() {
-  curl -s -m 10 "$1/state" 2>/dev/null | "$PY_STD" -c '
-import json, sys
-home, addresses = sys.argv[1], set(sys.argv[2].split())
-try:
-    state = json.load(sys.stdin)
-except Exception:
-    print(0); sys.exit(0)
-here = {n for n, network in (state.get("nodeNetwork") or {}).items()
-        if addresses & {i.get("ipAddress") for i in network.get("interfaces") or []}}
-count = 0
-for tagged in (state.get("instances") or {}).values():
-    body = next((v for k, v in tagged.items() if k.startswith("Mlx")), tagged)
-    assignments = body.get("shardAssignments") or {}
-    if assignments.get("modelId") == home and here & set(assignments.get("nodeToRunner") or {}):
-        count += 1
-print(count)
-' "$MODEL_ID" "$SELF_IP"
-}
-
 cmd_stop() {
   local ids iid n i pids kids alive p fpid
+  # Or the controller would load again what is stopped here
+  [ "$ROLE" = worker ] || curl -s -m 5 -X POST "$API/residency/pause" >/dev/null 2>&1 || true
   ids=$(curl -s -m 5 "$API/state" 2>/dev/null | "$PY_STD" -c 'import json,sys
 try: d=json.load(sys.stdin)
 except Exception: sys.exit(0)
@@ -460,6 +281,7 @@ except Exception: print("x")' 2>/dev/null || echo x)
     if [ -z "$alive" ]; then
       rm -f "$PIDFILE" 2>/dev/null || true
       rm -rf "$LOCK" 2>/dev/null || true
+      memory_setting 0 || log "WARNING: iogpu.disable_wired_collector could not be set back to 0"
       say "exo home lane: stopped after ${i}s"
       return 0
     fi
@@ -474,6 +296,7 @@ except Exception: print("x")' 2>/dev/null || echo x)
     say "exo home lane: STILL RUNNING after SIGKILL:$alive"
     return 1
   fi
+  memory_setting 0 || log "WARNING: iogpu.disable_wired_collector could not be set back to 0"
   say "exo home lane: killed"
   return 0
 }
@@ -496,9 +319,14 @@ preflight() {
   [ -d "$MODEL_DIR" ] || missing="$missing model-dir"
   [ -f "$MODEL_DIR/model.safetensors.index.json" ] || missing="$missing model-index"
   [ -x "$PY" ] || missing="$missing venv-python"
+  [ -f "$RESIDENCY" ] || missing="$missing residency-file"
   case "$DASHBOARD_DIR" in /*) dash_check="$DASHBOARD_DIR" ;; *) dash_check="$HOME/$DASHBOARD_DIR" ;; esac
   [ -f "$dash_check/index.html" ] || missing="$missing dashboard-build"
   [ -z "$missing" ] || die "preflight: missing:$missing (EXO_DIR=$EXO_DIR MODEL_DIR=$MODEL_DIR DASHBOARD_DIR=$DASHBOARD_DIR)"
+  # Written when mlx-lm is built, so a fresh checkout hasn't got it, and `import mlx_lm` needs it: before the import check
+  if [ "$DRY_RUN" != 1 ] && [ ! -f "$EXO_DIR/mlx-lm/mlx_lm/_version.py" ]; then
+    printf "__version__ = '0.0.0+g%s'\n" "$(git -C "$EXO_DIR/mlx-lm" rev-parse --short HEAD 2>/dev/null || echo unknown)" >"$EXO_DIR/mlx-lm/mlx_lm/_version.py"
+  fi
   if [ "$DRY_RUN" != 1 ] || [ "${DRY_RUN_VERIFY_IMPORT:-0}" = 1 ]; then
     if ! "$PY" - "$EXO_DIR" <<'PY'
 import sys
@@ -511,6 +339,9 @@ if not exo.__file__.startswith(exo_dir):
     raise SystemExit("exo resolved to %s, expected under %s" % (exo.__file__, exo_dir))
 if not mlx_lm.__file__.startswith(exo_dir):
     raise SystemExit("mlx_lm resolved to %s, expected under %s" % (mlx_lm.__file__, exo_dir))
+from exo.shared.residency_config import residency_config
+
+residency_config()  # exo would stop at a file with a mistake in it: say so before anything is started
 PY
     then
       die "preflight: import check failed (PYTHONPATH=$PYTHONPATH)"
@@ -529,7 +360,7 @@ print_plan() {
   say "PY=$PY"
   say "MODEL_ID=$MODEL_ID  (dir: $MODEL_DIR)"
   say "CARD=$CARD"
-  say "role=$ROLE cluster=$CLUSTER namespace=$NS peers=${PEERS:-none} expected_instances=$EXPECTED_INSTANCES expected_nodes=$EXPECTED_NODES max_prefix_sessions=$MAX_PREFIX_SESSIONS"
+  say "role=$ROLE cluster=$CLUSTER namespace=$NS peers=${PEERS:-none} residency=$RESIDENCY max_prefix_sessions=$MAX_PREFIX_SESSIONS"
   say "api=$API  master_api=$MASTER_API  zenoh=$ZENOH_PORT  discovery=$DISCOVERY_PORT"
   say "dashboard_dir=$DASHBOARD_DIR  log=$LOG  state=$STATE  timeout=${READY_TIMEOUT}s"
   say "command: $cmd"
@@ -550,13 +381,9 @@ case "${1:-}" in
   --stop|stop) cmd_stop; exit $? ;;
   --health|health) cmd_health; exit $? ;;
   --status|status) cmd_status; exit 0 ;;
-  --home|home) GO_HOME=1 ;;
-  --cluster-only|cluster-only) CLUSTER_ONLY=1 ;;
   "") ;;
-  *) echo "usage: $(basename "$0") [--home|--cluster-only|--stop|--health|--status|--help]" >&2; exit 2 ;;
+  *) echo "usage: $(basename "$0") [--stop|--health|--status|--help]" >&2; exit 2 ;;
 esac
-GO_HOME="${GO_HOME:-0}"
-CLUSTER_ONLY="${CLUSTER_ONLY:-0}"
 
 if [ "$DRY_RUN" = 1 ]; then
   preflight
@@ -568,33 +395,6 @@ fi
 mkdir -p "$STATE" 2>/dev/null || true
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
 
-# Whether a start script that is alive has the lock. Sets owner, its pid, and doing, its command line
-in_flight() {
-  owner=$(cat "$LOCK/pid" 2>/dev/null || true)
-  doing=""
-  [ -z "$owner" ] || doing=$(ps -o command= -p "$owner" 2>/dev/null | grep -E 'studio-llm\.sh|studio-exo-llm\.sh')
-  [ -n "$doing" ]
-}
-if [ "$GO_HOME$CLUSTER_ONLY" != 00 ]; then
-  # Two guards, dsv-mode and the broker can all end the same window: the second one waits, then looks whether anything is left to do
-  said=0
-  while [ "$GO_HOME" = 1 ] && in_flight && [ "${doing#*--home}" != "$doing" ] && [ "$SECONDS" -lt "${HOME_WAIT_FOR_OTHER:-600}" ]; do
-    [ "$said" = 1 ] || log "another --home is at it (pid $owner) - waiting for it"
-    said=1
-    sleep 1
-  done
-  # Neither waits for any other start in flight (the watchdog's, say, which gives the other Studio 15 minutes): that one gives way. The exo it
-  # started is its child, and runs on
-  if in_flight; then
-    log "taking over from the start in flight (pid $owner)"
-    for p in $(pgrep -P "$owner" 2>/dev/null); do
-      ps -o command= -p "$p" 2>/dev/null | grep -q -- '-m exo ' || kill -TERM "$p" 2>/dev/null
-    done
-    kill -TERM "$owner" 2>/dev/null
-    for _ in $(seq 1 20); do kill -0 "$owner" 2>/dev/null || break; sleep 0.5; done
-    rm -rf "$LOCK"
-  fi
-fi
 if ! mkdir "$LOCK" 2>/dev/null; then
   [ -s "$LOCK/pid" ] || sleep 1      # taken this very moment: its owner is about to say who it is
   owner=$(cat "$LOCK/pid" 2>/dev/null || true)
@@ -610,20 +410,9 @@ echo $$ >"$LOCK/pid"
 trap '[ "$(cat "$LOCK/pid" 2>/dev/null)" != $$ ] || rm -rf "$LOCK"' EXIT
 trap 'exit 143' INT TERM
 
-[ "$GO_HOME" = 1 ] && go_home
-if [ -f "$HOLD" ] && [ "$CLUSTER_ONLY" = 0 ]; then
+if [ -f "$HOLD" ]; then
   log "hold file present - not starting"
   exit 0
-fi
-if [ "$GO_HOME$CLUSTER_ONLY" = 00 ]; then
-  # Qwen4 never goes next to another model (a window whose hold file is gone, a swap made by hand): they don't fit on a Studio together
-  seen_at=$API
-  [ "$ROLE" = worker ] && seen_at=$MASTER_API
-  others=$(not_home "$seen_at" | awk -v m="$MODEL_ID" '$3 != m {print $3}' | sort -u | tr '\n' ' ')
-  if [ -n "$others" ]; then
-    log "another model is loaded ($others) - not starting; $(basename "$0") --home ends that"
-    exit 0
-  fi
 fi
 
 {% if studio_llm_rig_guard | bool %}
@@ -643,10 +432,10 @@ if ! rigwhy=$("{{ studio_llm_bin_dir }}/studio-llm-rig-check.sh" 2>&1); then
 fi
 
 {% endif %}
-# Already serving with the ready cluster? (exo's /v1/models answers before the model is loaded.)
-if [ "$CLUSTER_ONLY" = 0 ] && _h=$(health_check 2>&1); then
-  log "already serving ($_h)"
-  [ "$GO_HOME" = 1 ] && say "home: $_h"
+if _h=$(health_check 2>&1); then
+  # Something may have switched it back since (see the top); the watchdog comes by here only when the lane isn't well, the canary every time
+  memory_setting 1 || log "WARNING: iogpu.disable_wired_collector could not be set to 1: DeepSeek won't load here"
+  log "already as it should be ($_h)"
   exit 0
 fi
 
@@ -666,7 +455,7 @@ if [ "$ROLE" = worker ]; then
   fi
 elif curl -sf -m 5 "$API/state" >/dev/null 2>&1; then
   ATTACH=1
-  log "exo API already answers on :$PORT with a not-ready cluster - attaching to wait for the peer and place the instances"
+  log "exo already runs on :$PORT, without a model that serves - waiting for it"
 elif /usr/sbin/lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
   log "something else is listening on :$PORT - not starting"
   exit 0
@@ -690,20 +479,19 @@ fi
 if [ "$(/usr/sbin/sysctl -n iogpu.wired_limit_mb)" != "{{ studio_llm_wired_limit_mb }}" ]; then
   sudo -n /usr/sbin/sysctl iogpu.wired_limit_mb={{ studio_llm_wired_limit_mb }} || echo "WARN: could not set wired limit" >&2
 fi
-[ "$CLUSTER_ONLY" = 1 ] || memory_setting 0 || log "WARNING: iogpu.disable_wired_collector could not be set to 0"
+# Before exo starts, and left alone while it runs (see the top). DeepSeek's loader looks at it and refuses to load with 0
+memory_setting 1 || log "WARNING: iogpu.disable_wired_collector could not be set to 1: DeepSeek won't load here"
 
 preflight
 
-if [ ! -f "$EXO_DIR/mlx-lm/mlx_lm/_version.py" ]; then
-  mkdir -p "$EXO_DIR/mlx-lm/mlx_lm"
-  printf "__version__ = '20261017.dev111+gce493bceb'\n" >"$EXO_DIR/mlx-lm/mlx_lm/_version.py"
-fi
-
-# stamp: what this process was started from, so the read-only verify can compare it with the desired state
+# stamp: what this process was started from, so the read-only verify can compare it with the desired state, and the role knows which launcher to go
+# back to. Not for an exo that runs already: it was started from what its own stamp says
+if [ "$ATTACH" = 0 ]; then
 mkdir -p "{{ studio_llm_dir }}/run"
 cat >"$STAMP" <<STAMP
-{"started":"$(date '+%F %T')","backend":"exo","role":"$ROLE","cluster":"$CLUSTER","namespace":"$NS","peers":"$PEERS","model_id":"$MODEL_ID","model_dir":"$MODEL_DIR","exo_git":"$(git -C "$EXO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)","env_sha":"{{ studio_llm_exo_env_sha }}","max_concurrent":{{ studio_llm_exo_max_concurrent }},"max_prefix_sessions":$MAX_PREFIX_SESSIONS,"api_port":$PORT,"zenoh_port":$ZENOH_PORT,"discovery_port":$DISCOVERY_PORT}
+{"started":"$(date '+%F %T')","backend":"exo","launcher_sha":"$(shasum -a 256 "$0" | cut -c1-12)","role":"$ROLE","cluster":"$CLUSTER","namespace":"$NS","peers":"$PEERS","model_id":"$MODEL_ID","model_dir":"$MODEL_DIR","exo_git":"$(git -C "$EXO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)","env_sha":"{{ studio_llm_exo_env_sha }}","residency_sha":"$(shasum -a 256 "$RESIDENCY" | cut -c1-12)","max_concurrent":{{ studio_llm_exo_max_concurrent }},"max_prefix_sessions":$MAX_PREFIX_SESSIONS,"api_port":$PORT,"zenoh_port":$ZENOH_PORT,"discovery_port":$DISCOVERY_PORT}
 STAMP
+fi
 
 EXO_PID=0
 if [ "$ATTACH" = 0 ]; then
@@ -726,433 +514,23 @@ else
   log "adopting exo pid ${EXO_PID:-unknown} already running for :$PORT (role $ROLE)"
 fi
 
-if [ "$ROLE" = worker ]; then
-  # Worker: no local API; wait for the process to stay up and the master API to show the ready 2-node / 2-instance cluster.
-  # During a window (--cluster-only) no Qwen4 instance is expected: being in the cluster is enough.
-  [ "$CLUSTER_ONLY" = 1 ] && EXPECTED_INSTANCES=0
-  "$PY_STD" - "$MASTER_API" "$MODEL_ID" "$READY_TIMEOUT" "$EXO_PID" "$EXPECTED_INSTANCES" "$EXPECTED_NODES" <<'PY' 2>&1 | while IFS= read -r _line; do log "$_line"; done
-import json
-import os
-import sys
-import time
-import urllib.error
-import urllib.request
+# exo does the rest: the controller loads Qwen4 on Studio 1 as soon as exo is up there (23-37 s); Studio 2 joins and waits to be needed
+deadline=$((SECONDS + READY_TIMEOUT))
+next_log=0
+while :; do
+  _h=$(health_check 2>&1) && break
+  if ! exo_here >/dev/null; then
+    log "start failed: exo exited (role $ROLE; see $LOG)"
+    exit 1
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    log "not as it should be after ${READY_TIMEOUT}s ($_h); exo goes on trying (role $ROLE)"
+    exit 1
+  fi
+  [ "$SECONDS" -lt "$next_log" ] || { log "waiting: $_h"; next_log=$((SECONDS + 30)); }
+  sleep 2
+done
 
-base, model_id, timeout, exo_pid, expect_instances, expect_nodes = (
-    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]))
-deadline = time.time() + timeout
-next_log = 0.0
-
-
-def out(msg):
-    print(msg, flush=True)
-
-
-def child_alive():
-    if exo_pid <= 0:
-        return True
-    try:
-        os.kill(exo_pid, 0)
-        return True
-    except OSError:
-        return False
-
-
-def get_json(path, req_timeout=5):
-    try:
-        with urllib.request.urlopen(base.rstrip("/") + path, timeout=req_timeout) as r:
-            if r.status != 200:
-                return None
-            return json.loads(r.read())
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def inst_info(inst):
-    if not isinstance(inst, dict):
-        return None, [], set()
-    body = None
-    for k in ("MlxRingInstance", "MlxJacclInstance"):
-        b = inst.get(k)
-        if isinstance(b, dict):
-            body = b
-            break
-    if body is None and isinstance(inst.get("shardAssignments"), dict):
-        body = inst
-    if not isinstance(body, dict):
-        return None, [], set()
-    sa = body.get("shardAssignments") or {}
-    node_map = sa.get("nodeToRunner")
-    nodes = set(node_map.keys()) if isinstance(node_map, dict) else set()
-    return sa.get("modelId"), list((sa.get("runnerToShard") or {}).keys()), nodes
-
-
-def runner_up(v):
-    return isinstance(v, dict) and ("RunnerReady" in v or "RunnerRunning" in v)
-
-
-def summarize(st):
-    rows = []
-    runners = st.get("runners") or {}
-    for iid, inst in (st.get("instances") or {}).items():
-        mid, rids, nodes = inst_info(inst)
-        if mid != model_id:
-            continue
-        ready = bool(rids) and all(runner_up(runners.get(r)) for r in rids)
-        rows.append((iid, rids, nodes or {"inst:%s" % iid}, ready))
-    ready_rows = [r for r in rows if r[3]]
-    distinct = {n for r in ready_rows for n in r[2]}
-    idents = st.get("nodeIdentities") if isinstance(st.get("nodeIdentities"), (dict, list)) else {}
-    topo = st.get("topology") if isinstance(st.get("topology"), dict) else {}
-    nodes = topo.get("nodes") if isinstance(topo.get("nodes"), (dict, list)) else {}
-    nc = max(len(idents), len(nodes), len({n for r in rows for n in r[2]}))
-    return len(ready_rows), len(distinct), nc, len(rows)
-
-
-out("waiting for worker membership via master API %s (namespace %s peers %s)"
-    % (base, os.environ.get("EXO_ZENOH_NAMESPACE", ""), os.environ.get("EXO_DISCOVERY_UNICAST_PEERS", "")))
-last = "master API unreachable"
-while time.time() < deadline:
-    if not child_alive():
-        raise SystemExit("exo worker process exited before joining the cluster")
-    st = get_json("/state")
-    if st is not None:
-        ready_n, distinct_n, cluster_n, total_n = summarize(st)
-        models = get_json("/v1/models")
-        listed = bool(models and any(isinstance(m, dict) and m.get("id") == model_id for m in (models.get("data") or [])))
-        last = "ready_instances=%d distinct_nodes=%d cluster_nodes=%d instances=%d model_listed=%s" % (
-            ready_n, distinct_n, cluster_n, total_n, listed)
-        if ready_n >= expect_instances and (distinct_n >= expect_nodes or not expect_instances) and cluster_n >= expect_nodes and listed:
-            out("worker joined cluster: cluster_nodes=%d ready_instances=%d distinct_nodes=%d"
-                % (cluster_n, ready_n, distinct_n))
-            break
-    if time.time() >= next_log:
-        out("waiting for master API cluster (last: %s)" % last)
-        next_log = time.time() + 30
-    time.sleep(2)
-else:
-    raise SystemExit(
-        "worker did not see a ready %d-node/%d-instance cluster on master API %s within %ds (%s); "
-        "the exo worker process stays alive and its discovery beacon retries forever - start the master or check "
-        "EXO_DISCOVERY_UNICAST_PEERS (Tailscale IPs, not LAN IPs)"
-        % (expect_nodes, expect_instances, base, timeout, last))
-PY
-else
-  # Master (or legacy single-node): wait for the cluster nodes, place one instance per distinct node, wait Ready.
-  # --home doesn't wait for a Studio 2 that is away (a game has it): after HOME_ALONE_AFTER s this Studio serves alone, and the watchdog's next
-  # start adds the other one when it is back.
-  HOW=start
-  [ "$GO_HOME" = 1 ] && HOW=home
-  [ "$CLUSTER_ONLY" = 1 ] && HOW=cluster-only
-  "$PY_STD" - "$PORT" "$MODEL_ID" "$READY_TIMEOUT" "$EXO_PID" "$EXPECTED_INSTANCES" "$EXPECTED_NODES" "$PEERS" "$MAX_PREFIX_SESSIONS" "$HOW" "${HOME_ALONE_AFTER:-60}" <<'PY' 2>&1 | while IFS= read -r _line; do log "$_line"; done
-import json
-import os
-import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from datetime import datetime, timezone
-
-port, model_id, timeout, exo_pid, expect_instances, expect_nodes, peers, max_prefix_sessions = (
-    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]), sys.argv[7],
-    int(sys.argv[8]))
-how, alone_after = (sys.argv[9:] + ["start"])[0], float((sys.argv[10:] or [0])[0])  # start, home or cluster-only
-base = "http://127.0.0.1:%s" % port
-deadline = time.time() + timeout
-
-
-def out(msg):
-    print(msg, flush=True)
-
-
-def child_alive():
-    if exo_pid <= 0:
-        return True
-    try:
-        os.kill(exo_pid, 0)
-        return True
-    except OSError:
-        return False
-
-
-def request(method, path, body=None, req_timeout=10):
-    data = body.encode() if body is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(base + path, data=data, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=req_timeout) as r:
-            return r.status, r.read().decode()
-    except urllib.error.HTTPError as e:
-        try:
-            raw = e.read().decode()
-        except Exception:  # noqa: BLE001
-            raw = ""
-        return e.code, raw
-
-
-def get_json(path, req_timeout=5):
-    try:
-        code, raw = request("GET", path, req_timeout=req_timeout)
-        if code != 200:
-            return None
-        return json.loads(raw)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def inst_body(inst):
-    if not isinstance(inst, dict):
-        return None
-    for k in ("MlxRingInstance", "MlxJacclInstance"):
-        if isinstance(inst.get(k), dict):
-            return inst[k]
-    return inst if isinstance(inst.get("shardAssignments"), dict) else None
-
-
-def inst_info(inst):
-    body = inst_body(inst)
-    if body is None:
-        return None, [], set()
-    sa = body.get("shardAssignments") or {}
-    node_map = sa.get("nodeToRunner")
-    nodes = set(node_map.keys()) if isinstance(node_map, dict) else set()
-    return sa.get("modelId"), list((sa.get("runnerToShard") or {}).keys()), nodes
-
-
-def runner_ready(v):
-    return isinstance(v, dict) and ("RunnerReady" in v or "RunnerRunning" in v)
-
-
-def cluster_node_count(st):
-    counts = []
-    idents = st.get("nodeIdentities")
-    if isinstance(idents, (dict, list)):
-        counts.append(len(idents))
-    topo = st.get("topology")
-    nodes = topo.get("nodes") if isinstance(topo, dict) else None
-    if isinstance(nodes, (dict, list)):
-        counts.append(len(nodes))
-    seen = set()
-    for iid, inst in (st.get("instances") or {}).items():
-        _mid, _rids, nodes = inst_info(inst)
-        seen |= (nodes or {"inst:%s" % iid})
-    counts.append(len(seen))
-    return max(counts) if counts else 0
-
-
-def seen_nodes(st):
-    """How many nodes the master has heard from in the last 30 s: one that died without a word stays in the state for minutes."""
-    now, count = datetime.now(timezone.utc), 0
-    for at in (st.get("lastSeen") or {}).values():
-        try:
-            count += (now - datetime.fromisoformat(at.replace("Z", "+00:00"))).total_seconds() <= 30
-        except (AttributeError, ValueError):
-            count += 1
-    return count
-
-
-def model_rows(st):
-    rows = []
-    runners = st.get("runners") or {}
-    for iid, inst in (st.get("instances") or {}).items():
-        mid, rids, nodes = inst_info(inst)
-        if mid != model_id:
-            continue
-        ready = bool(rids) and all(runner_ready(runners.get(r)) for r in rids)
-        failed = ""
-        for r in rids:
-            status = runners.get(r)
-            if isinstance(status, dict) and "RunnerFailed" in status:
-                failed = str((status.get("RunnerFailed") or {}).get("errorMessage") or "runner failed")
-                break
-        rows.append({"id": str(iid), "runners": rids, "nodes": nodes or {"inst:%s" % iid},
-                     "ready": ready, "failed": failed,
-                     "max_prefix_sessions": (inst_body(inst) or {}).get("maxPrefixSessions")})
-    return rows
-
-
-def diag(st):
-    if not st:
-        return "state unavailable"
-    rows = model_rows(st)
-    ready_rows = [r for r in rows if r["ready"]]
-    return "nodes=%d identities=%d instances=%d ready=%d ready_nodes=%d" % (
-        cluster_node_count(st), len(st.get("nodeIdentities") or {}), len(rows),
-        len(ready_rows), len({n for r in ready_rows for n in r["nodes"]}))
-
-
-out("waiting for cluster: role=master namespace=%s expected_nodes=%d expected_instances=%d peers=%s"
-    % (os.environ.get("EXO_ZENOH_NAMESPACE", ""), expect_nodes, expect_instances, peers))
-last = "no /state"
-next_log = 0.0
-alone_at = time.time() + alone_after
-while time.time() < deadline:
-    if not child_alive():
-        raise SystemExit("exo process exited before the cluster formed")
-    st = get_json("/state")
-    if st is not None:
-        last = diag(st)
-        if how == "home" and expect_nodes > 1 and seen_nodes(st) < expect_nodes:
-            if time.time() < alone_at:
-                time.sleep(2)
-                continue
-            out("the other Studio is away: serving on this one alone")
-            expect_instances = expect_nodes = 1
-        if cluster_node_count(st) >= expect_nodes:
-            out("cluster healthy: nodes=%d identities=%d"
-                % (cluster_node_count(st), len(st.get("nodeIdentities") or {})))
-            break
-    if time.time() >= next_log:
-        out("waiting for %d cluster nodes (last: %s)" % (expect_nodes, last))
-        next_log = time.time() + 30
-    time.sleep(2)
-else:
-    raise SystemExit(
-        "cluster did not form within %ds (%s); peers=%s; unicast discovery must use the Tailscale IPs (macOS TCC "
-        "blocks LAN discovery from detached processes; LAN IPs split-brain both nodes as master) - check the worker "
-        "process and EXO_DISCOVERY_UNICAST_PEERS" % (timeout, last, peers))
-
-if how == "cluster-only":
-    out("cluster ready, no model placed (--cluster-only)")
-    raise SystemExit(0)
-
-deleted = set()
-while time.time() < deadline:
-    if not child_alive():
-        raise SystemExit("exo process exited while placing instances")
-    st = get_json("/state")
-    if st is None:
-        time.sleep(2)
-        continue
-    # A swap that was under way when the window ended can still place the other model after everything was unloaded
-    others = {str(iid): inst_info(inst)[0] for iid, inst in (st.get("instances") or {}).items()
-              if inst_info(inst)[0] not in (None, model_id)}
-    if how == "home" and others:
-        for iid, other in others.items():
-            code, _ = request("DELETE", "/instance/%s" % iid, req_timeout=30)
-            out("the window is over: unloading %s, DELETE /instance/%s -> HTTP %s" % (other, iid, code))
-        time.sleep(2)
-        continue
-    rows = model_rows(st)
-    if any(r["id"] in deleted for r in rows):
-        time.sleep(2)
-        continue
-    rows.sort(key=lambda r: r["id"])
-    keep = []
-    used = set()
-    delete_ids = []
-    for r in rows:
-        if r["failed"]:
-            delete_ids.append((r["id"], "failed runner: %s" % r["failed"]))
-            continue
-        if len(keep) >= expect_instances or (r["nodes"] & used):
-            delete_ids.append((r["id"], "duplicate/extra"))
-            continue
-        keep.append(r)
-        used |= r["nodes"]
-    if delete_ids:
-        for iid, why in delete_ids:
-            out("deleting instance %s (%s)" % (iid, why))
-            code, _ = request("DELETE", "/instance/%s" % iid, req_timeout=30)
-            out("DELETE /instance/%s -> HTTP %s" % (iid, code))
-            deleted.add(iid)
-        time.sleep(2)
-        continue
-    if len(keep) == expect_instances:
-        distinct = len({n for r in keep for n in r["nodes"]})
-        if all(r["ready"] for r in keep) and distinct >= expect_nodes:
-            # The limit each instance has, read back from exo: one placed before the limit changed keeps its old one
-            out("instances READY: ready=%d/%d distinct_nodes=%d cluster_nodes=%d max_prefix_sessions=%s"
-                % (sum(1 for r in keep if r["ready"]), expect_instances, distinct, cluster_node_count(st),
-                   ",".join(str(r["max_prefix_sessions"]) for r in keep)))
-            break
-        time.sleep(2)
-        continue
-    # Need another instance. Wait for the existing one(s) to be Ready first: memory-aware placement then chooses the
-    # other node (one ~62 GB Qwen4 instance fills a node's headroom); the distinct-node check below is the guard.
-    if any(not r["ready"] for r in keep):
-        time.sleep(2)
-        continue
-    query = urllib.parse.urlencode({
-        "model_id": model_id,
-        "sharding": "Pipeline",
-        "instance_meta": "MlxRing",
-        "min_nodes": "1",
-    })
-    code, raw = request("GET", "/instance/placement?" + query, req_timeout=20)
-    if code != 200:
-        detail = raw
-        try:
-            detail = json.loads(raw).get("detail", raw)
-        except Exception:  # noqa: BLE001
-            pass
-        detail_s = str(detail)
-        # After a window: macOS gives a big model's memory back some seconds after its process is gone
-        returning = how == "home" and "Not enough memory" in detail_s
-        if "Waiting for the nodes to report their memory" in detail_s or returning or code in (500, 502, 503):
-            out("placement not ready yet (HTTP %s): %s" % (code, detail_s[:160]))
-            time.sleep(2)
-            continue
-        raise SystemExit("placement failed (HTTP %s): %s" % (code, detail_s[:300]))
-    try:
-        placement = json.loads(raw)
-    except Exception as e:  # noqa: BLE001
-        raise SystemExit("bad placement JSON: %s" % e)
-    _pmid, _prids, p_nodes = inst_info(placement)
-    if used and p_nodes and (used & p_nodes):
-        out("placement landed on an already-used node %s (used %s); retrying placement"
-            % (sorted(used & p_nodes), sorted(used)))
-        time.sleep(2)
-        continue
-    body = inst_body(placement)
-    if max_prefix_sessions > 0 and body is not None:
-        body["maxPrefixSessions"] = max_prefix_sessions  # the placement leaves it null: no limit
-    before = {r["id"] for r in rows}
-    ccode, craw = request("POST", "/instance", body=json.dumps({"instance": placement}), req_timeout=30)
-    if 200 <= ccode < 300:
-        out("instance created: %s" % craw[:200])
-        time.sleep(1)
-        continue
-    st2 = get_json("/state")
-    new_ids = {r["id"] for r in model_rows(st2 or {})} - before
-    if new_ids:
-        out("instance appeared after HTTP %s: %s" % (ccode, sorted(new_ids)))
-        time.sleep(1)
-        continue
-    if ccode in (500, 502, 503):
-        out("POST /instance transient HTTP %s: %s" % (ccode, craw[:160]))
-        time.sleep(2)
-        continue
-    raise SystemExit("POST /instance failed (HTTP %s): %s" % (ccode, craw[:300]))
-else:
-    st = get_json("/state") or {}
-    raise SystemExit("cluster instances did not become ready within %ds (%s); peers=%s" % (timeout, diag(st), peers))
-
-models = None
-for _ in range(15):
-    models = get_json("/v1/models")
-    if models and any(isinstance(m, dict) and m.get("id") == model_id for m in (models.get("data") or [])):
-        out("verified /v1/models lists %s" % model_id)
-        break
-    time.sleep(2)
-else:
-    raise SystemExit("/v1/models does not list %s" % model_id)
-
-out("ready on %s (model %s, role=master, instances=%d, nodes=%d)" % (base, model_id, expect_instances, expect_nodes))
-PY
-fi
-rc=${PIPESTATUS[0]}
-if [ "$rc" != 0 ]; then
-  log "start failed (exo pid ${EXO_PID}; role $ROLE; see $LOG)"
-  exit 1
-fi
-
-if [ "$CLUSTER_ONLY" = 1 ]; then
-  log "exo is up without a model: role=$ROLE cluster=$CLUSTER namespace=$NS on $API"
-  say "exo up, no model placed: role=$ROLE at $API"
-  exit 0
-fi
-log "ready: model $MODEL_ID role=$ROLE cluster=$CLUSTER namespace=$NS peers=${PEERS:-none} on $API (exo cluster, no MTP)"
-say "exo home lane ready: model $MODEL_ID role=$ROLE cluster=$CLUSTER at $API"
+log "$_h role=$ROLE cluster=$CLUSTER namespace=$NS peers=${PEERS:-none}"
+say "exo home lane: $_h role=$ROLE"
 exit 0

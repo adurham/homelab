@@ -3,7 +3,7 @@
 # Give this Mac's GPU back within seconds (backend=exo): the game guard and its dead-man call this. Prints what it did, nothing if nothing ran.
 #
 # exo is told to stop, which it tells the cluster at once, and is killed 3 s later. Its runner, the process that holds the model's memory, is told at
-# the same time. Qwen4's ends within a second or two. DeepSeek's (a window, about 107 GiB) may take 15 s: it writes its conversations to the SSD and
+# the same time. Qwen4's ends within a second or two. DeepSeek's (about 107 GiB) may take 15 s: it writes its conversations to the SSD and
 # closes its RDMA connection to the other Studio. A killed process leaves that open, and enough of those stop macOS from opening any until a reboot.
 # So runners are killed after {{ studio_llm_exo_runner_stop_secs }} s, not before.
 # Requests in flight lose, and Hermes falls back to the cloud. Only the home lane's processes are touched, by the lane's port and its own Python.
@@ -36,7 +36,7 @@ while [ -n "$(exos)$(runners)" ]; do
   sleep 0.5
 done
 rm -f "$STATE/studio-exo-llm.pid"
-# DeepSeek's setting for GPU memory: 0 is macOS's own way
+# The setting exo runs with (the launcher sets it again): 0 is macOS's own way, for the game
 [ "$(sysctl -n iogpu.disable_wired_collector 2>/dev/null)" != 1 ] || sudo -n /usr/sbin/sysctl iogpu.disable_wired_collector=0 >/dev/null 2>&1
 left=$(exos; runners)
 echo "server stopped in $((SECONDS - started)) s$killed${left:+, STILL RUNNING: $(echo "$left" | tr '\n' ' ')}"

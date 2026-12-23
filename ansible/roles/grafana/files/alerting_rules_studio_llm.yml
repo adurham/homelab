@@ -291,7 +291,7 @@ groups:
         for: 0s
         annotations:
           summary: More than two model loads in the last 6 h
-          description: 'Each load is ~20-70 s of downtime. A planned deploy adds one. Several mean crashes, a watchdog restart loop, or clients requesting other models on an unpinned server. Fork counts ''Loading model'' log lines; exo counts ''warming up inference for instance'' log lines. (Studio 1 only: every rig cycle on Studio 2 is a reload by design.)'
+          description: 'Each load is ~20-70 s of downtime. A planned deploy adds one. Several mean crashes, a watchdog restart loop, or clients requesting other models on an unpinned server. Fork counts ''Loading model'' log lines; exo counts ''warming up inference for instance'' log lines, or, since it loads its models on request, only models that went down by themselves (''Residency: went down'' lines). (Studio 1 only: every rig cycle on Studio 2 is a reload by design.)'
         labels:
           severity: warning
           lane: studio-llm
@@ -462,7 +462,7 @@ groups:
         for: 6h
         annotations:
           summary: Median decode on the local lane is under 30 tok/s
-          description: 'Measured healthy on the fork: ~75 tok/s on code with one session, ~33-41 tok/s with three decoding. Under 30 at the median means contention (long prefills, more than 3 sessions) or MTP not drafting. Fork stats come from ''Decode completed'' log lines (>=150 tokens); exo stats are the exo_generation_tps histogram p50 over the report window (all completions, coarse buckets) - see the lane report. Verify with the lane report. (Studio 1 only.)'
+          description: 'Measured healthy on the fork: ~75 tok/s on code with one session, ~33-41 tok/s with three decoding. Under 30 at the median means contention (long prefills, more than 3 sessions) or MTP not drafting. Fork stats come from ''Decode completed'' log lines (>=150 tokens); exo stats are the exo_generation_tps histogram p50 over the report window (Qwen4''s completions only, coarse buckets) - see the lane report. Verify with the lane report. (Studio 1 only.)'
         labels:
           severity: warning
           lane: studio-llm
@@ -594,7 +594,7 @@ groups:
                 type: prometheus
                 uid: victoriametrics
               editorMode: code
-              expr: (sum by (task) (hermes_local_lane_task_calls{where="cloud"}) > bool 10) * (sum by (task) (hermes_local_lane_task_calls{where="cloud"}) > bool sum by (task) (hermes_local_lane_task_calls{where="local"}))
+              expr: (sum by (task) (hermes_local_lane_task_calls{where="cloud"}) > bool 10) * (sum by (task) (hermes_local_lane_task_calls{where="cloud"}) > bool sum by (task) (hermes_local_lane_task_calls{where="local"})) unless on() (avg_over_time(hermes_lane_probe_exo_guest_loaded{node="studio-1"}[24h]) > 0.25)
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -631,7 +631,7 @@ groups:
         for: 12h
         annotations:
           summary: A task configured for the local lane ran mostly on cloud
-          description: 'background_review, memory_extraction or session_search is routed to studio-mlx, but over half of its recent calls went to cloud: errors on the local call (see studio_llm_server_errors) or a config that points elsewhere.'
+          description: 'background_review, memory_extraction or session_search is routed to studio-mlx, but over half of its recent calls went to cloud: errors on the local call (see studio_llm_server_errors) or a config that points elsewhere. Muted when DeepSeek had the Studios for more than a quarter of the day: these calls go to the cloud then on purpose.'
         labels:
           severity: warning
           lane: studio-llm
@@ -749,7 +749,7 @@ groups:
         for: 5m
         annotations:
           summary: The Studio 1 lane (:52600) has had no ready model for 10 minutes and nothing is holding it off
-          description: 'The probe has reported no ready model on every poll for 5 minutes (fork: /health model_ready=0; exo: /v1/models does not list the pinned model or /state has no resident instance with Ready/Running runners), and neither a rig hold nor hold-local-llm is set, so this is not a game rig and not a manual stop. Hermes falls back to cloud, so nothing is broken for the user. See ~/Library/Logs/studio-llm.log on macstudio-m4-1; the watchdog should have restarted it within 5 minutes. Redeploy/rollback: ansible-playbook ansible/deploy_studio_llm.yml --limit studio-1 -e studio_llm_do_restart=true.'
+          description: 'The probe has reported no ready model on every poll for 5 minutes (fork: /health model_ready=0; exo: its residency controller has stopped, or no model serves and none is being loaded: curl http://192.168.86.77:52600/residency), and neither a rig hold nor hold-local-llm is set, so this is not a game rig and not a manual stop. Hermes falls back to cloud, so nothing is broken for the user. See ~/Library/Logs/studio-llm.log on macstudio-m4-1; the watchdog should have restarted it within 5 minutes. Redeploy/rollback: ansible-playbook ansible/deploy_studio_llm.yml --limit studio-1 -e studio_llm_do_restart=true.'
         labels:
           severity: critical
           lane: studio-llm
@@ -977,7 +977,7 @@ groups:
         for: 5m
         annotations:
           summary: The Studio 2 lane (:52600) has had no ready model for 10 minutes and nothing is holding it off
-          description: 'The probe has reported no ready model on every poll for 5 minutes (fork: /health model_ready=0; exo: /v1/models does not list the pinned model or /state has no resident instance with Ready/Running runners), and neither a rig hold nor hold-local-llm is set, so this is not a game rig and not a manual stop. Hermes falls back to cloud, so nothing is broken for the user. See ~/Library/Logs/studio-llm.log on macstudio-m4-2; the watchdog should have restarted it within 5 minutes. A rig that starts takes the lane down on purpose (that is muted here): before restarting anything check `ls ~/.exo/rig-hold` on macstudio-m4-2, and never start the server by hand next to a running rig. Redeploy: ansible-playbook ansible/deploy_studio_llm.yml --limit studio-2.'
+          description: 'The probe has reported no ready model on every poll for 5 minutes (fork: /health model_ready=0; exo: its residency controller has stopped, or no model serves and none is being loaded: curl http://192.168.86.77:52600/residency), and neither a rig hold nor hold-local-llm is set, so this is not a game rig and not a manual stop. Hermes falls back to cloud, so nothing is broken for the user. See ~/Library/Logs/studio-llm.log on macstudio-m4-2; the watchdog should have restarted it within 5 minutes. A rig that starts takes the lane down on purpose (that is muted here): before restarting anything check `ls ~/.exo/rig-hold` on macstudio-m4-2, and never start the server by hand next to a running rig. Redeploy: ansible-playbook ansible/deploy_studio_llm.yml --limit studio-2.'
         labels:
           severity: warning
           lane: studio-llm
@@ -1267,6 +1267,118 @@ groups:
           severity: critical
           lane: studio-llm
           node: studio-2
+        isPaused: false
+      - uid: studio_residency_gave_up
+        title: exo could not load or unload a model
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: victoriametrics
+            model:
+              datasource:
+                type: prometheus
+                uid: victoriametrics
+              editorMode: code
+              expr: max(increase(hermes_lane_probe_exo_residency_alerts_total{node="studio-1"}[15m])) > bool 0
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                    params: []
+                  type: query
+              datasource:
+                name: Expression
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: exo's residency controller gave up on something in the last 15 minutes
+          description: 'A load failed twice (it waits before the next try, up to an hour), a model''s process can''t be stopped, a model keeps crashing, or the models were swapped more than 6 times within an hour (no swap for 15 minutes then). Meanwhile Qwen4 serves if it can, and calls for the other model fall back to the cloud. A game on Studio 2 and a model that made room for the other one don''t raise this. What happened: curl -s http://192.168.86.77:52600/residency (the end of ''log''), or grep ''RESIDENCY ALERT'' ~/Library/Logs/studio-llm.log on macstudio-m4-1.'
+        labels:
+          severity: warning
+          lane: studio-llm
+        isPaused: false
+      - uid: studio_residency_paused
+        title: exo's loading of models has been paused for hours
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: victoriametrics
+            model:
+              datasource:
+                type: prometheus
+                uid: victoriametrics
+              editorMode: code
+              expr: max(min_over_time(hermes_lane_probe_exo_residency_paused{node="studio-1"}[2h])) > bool 0
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                    params: []
+                  type: query
+              datasource:
+                name: Expression
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: Somebody paused exo's residency controller more than 2 hours ago
+          description: 'While it is paused exo loads and unloads nothing: DeepSeek can''t be had, and a model that crashes stays away. If the work is done: curl -X POST http://192.168.86.77:52600/residency/resume'
+        labels:
+          severity: warning
+          lane: studio-llm
         isPaused: false
       - uid: studio_lane_broken_fallback
         title: Hermes delegation fallback config has unusable routes

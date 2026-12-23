@@ -13,6 +13,9 @@ Dual backend (the lane on :52600 is either the mlx_vlm fork or the exo CLUSTER; 
         exo_* are cluster-wide values from the master API, repeated on each node label (existing metric names/contract
         unchanged). exo counters come from the master's Prometheus endpoint GET /metrics (exo_generation_requests_total,
         exo_chunk_events_total{kind=ErrorChunk}, exo_tool_call_parse_failures_total).
+        An exo that loads its models on request (GET /residency answers, since 2026-12-23) says itself whether it is well: one Qwen4 instance
+        is its state of rest, DeepSeek takes both Studios while it is used, and neither is an outage. Ready = its controller works, and a
+        model serves or is being loaded. Studio 2 needs no model of its own then: its up = its exo runs and is in the cluster.
 
 Per node it takes ONE ssh state read plus the HTTP reads and reports:
   up / http_ok            does the server answer and is its model ready (backend-specific rule above)
@@ -32,6 +35,9 @@ Per node it takes ONE ssh state read plus the HTTP reads and reports:
                           exo_generation_requests_total increase (seeded at first observation of a process; resets on restart)
   model_listed / exo_instances / exo_runners_ready / exo_runners_total / exo_runners_failed / exo_requests_total / exo_error_chunks_total /
   exo_tool_call_parse_failures_total   exo-only (omitted on fork and when unreachable)
+  exo_resident / exo_guest_loaded / exo_residency_paused / exo_residency_alerts_total / exo_residency_faults_total
+                          exo with models on request: what serves now, whether somebody has paused it, and what went wrong (a request turned
+                          away because the other model is in use is no fault)
 
 Owns its own metric names (hermes_lane_probe_*): the 6-hourly local_lane_report.py file must never emit the same name, or the textfile collector
 sees a duplicate and can drop both files. Atomic write (tmp + rename). One node failing never blanks another.
@@ -249,6 +255,41 @@ def exo_in_flight(state, metrics=None):
     return count
 
 
+# what GET /residency's "state" says while no model serves, and nothing is wrong
+RESIDENCY_BUSY = ("starting", "moving", "paused")
+RESIDENT_CODE = {None: 0, "home": 1, "guest": 2}
+
+
+def nodes_seen(state):
+    last_seen = state.get("lastSeen")
+    return sum(not node_unseen(state, n) for n in last_seen) if isinstance(last_seen, dict) else 0
+
+
+def read_residency(ip, port):
+    """What exo's residency controller says (GET /residency), or None for an exo without one (404)."""
+    status, body = http_get(ip, port, "/residency")
+    said = _json_dict(body) if status == 200 else None
+    return said if said is not None and "resident" in said and "state" in said else None
+
+
+def residency_result(said):
+    alerts = said.get("alerts")
+    faults = sum(
+        count
+        for key, count in (said.get("refusals") or {}).items()
+        if key.split(":")[-1] in ("device_away", "load_failed", "hold_timeout")
+    )
+    well = said.get("beatSecondsAgo", 0) <= 60 and (bool(said["resident"]) or said["state"] in RESIDENCY_BUSY)
+    return {
+        "up": 1 if well else 0,
+        "exo_resident": RESIDENT_CODE.get(said["resident"], 0),
+        "exo_guest_loaded": 1 if said["resident"] == "guest" else 0,
+        "exo_residency_paused": 1 if said["state"] == "paused" else 0,
+        "exo_residency_alerts_total": alerts if isinstance(alerts, int) else 0,
+        "exo_residency_faults_total": faults,
+    }
+
+
 def read_exo(ip, port, state):
     """Exo readiness from /state + /v1/models, plus counters from /metrics."""
     vstatus, vbody = http_get(ip, port, "/v1/models")
@@ -323,6 +364,9 @@ def read_exo(ip, port, state):
             val = prom_sum(metrics, metric_name)
         if val is not None:
             result[key] = val
+    said = read_residency(ip, port)
+    if said is not None:
+        result.update(residency_result(said), exo_nodes_seen=nodes_seen(state))
     return result
 
 
@@ -489,6 +533,8 @@ def probe(node, prev_cache=None, cluster_lane=None):
     up_value = lane.get("up", 0)
     if cluster_lane is not None:
         proc_up = 1 if (state is not None and state.get("procs", 0) > 0) else 0
+        if name != lane.get("master_node") and lane.get("exo_nodes_seen", 2) < 2:
+            proc_up = 0  # it runs, and isn't in the cluster
         up_value = 1 if (up_value == 1 and proc_up) else 0
     rows = [
         ("http_ok", lane.get("http_ok", 0)),
@@ -504,6 +550,11 @@ def probe(node, prev_cache=None, cluster_lane=None):
             "exo_runners_ready",
             "exo_runners_total",
             "exo_runners_failed",
+            "exo_resident",
+            "exo_guest_loaded",
+            "exo_residency_paused",
+            "exo_residency_alerts_total",
+            "exo_residency_faults_total",
         ):
             if key in lane:
                 rows.append((key, lane[key]))
@@ -587,7 +638,8 @@ HELP = {
         "gauge",
         "1 when the lane reports a ready model: fork /health model_ready; exo cluster: master /v1/models lists the pinned "
         "model id AND master /state has >=2 ready instances on >=2 distinct nodes AND this node's ssh state shows its exo "
-        "process running (worker Studio 2 is --no-api; its up comes from the master /state, not a local listener).",
+        "process running (worker Studio 2 is --no-api; its up comes from the master /state, not a local listener). An exo that "
+        "loads its models on request: its controller works and a model serves or is being loaded AND this node's exo runs, in the cluster.",
     ),
     "ssh_ok": (
         "gauge",
@@ -631,10 +683,23 @@ HELP = {
         "gauge",
         "Exo only: 1 when /v1/models lists the pinned exo model id (mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL).",
     ),
-    "exo_instances": ("gauge", "Exo only, cluster-wide from the master /state: resident instances (2 on the 2-node home cluster)."),
+    "exo_instances": ("gauge", "Exo only, cluster-wide from the master /state: resident instances, of any model."),
     "exo_runners_ready": ("gauge", "Exo only, cluster-wide: runners of the pinned model's instance(s) in RunnerReady or RunnerRunning."),
     "exo_runners_total": ("gauge", "Exo only, cluster-wide: runners assigned to the pinned model's instance(s) in /state."),
     "exo_runners_failed": ("gauge", "Exo only, cluster-wide: runners of the pinned model's instance(s) in RunnerFailed."),
+    "exo_resident": ("gauge", "Exo with models on request, cluster-wide: what serves now. 0 nothing (being loaded), 1 Qwen4, 2 DeepSeek."),
+    "exo_guest_loaded": ("gauge", "Exo with models on request, cluster-wide: 1 while DeepSeek has both Studios; Qwen4's helper calls go to the cloud then."),
+    "exo_residency_paused": ("gauge", "Exo with models on request, cluster-wide: 1 while somebody has paused loading (POST /residency/pause)."),
+    "exo_residency_alerts_total": (
+        "counter",
+        "Exo with models on request, cluster-wide: times its controller gave up on something (a load that failed twice, a runner that can't be "
+        "stopped, too many swaps in an hour), since the exo process started.",
+    ),
+    "exo_residency_faults_total": (
+        "counter",
+        "Exo with models on request, cluster-wide: requests answered 503 because of a fault (a device away, a failed load), not because the "
+        "other model is in use, since the exo process started.",
+    ),
     "exo_requests_total": (
         "counter",
         "Exo only: sum of exo_generation_requests_total from exo /metrics (text generations that reached a finish state, "
@@ -709,7 +774,7 @@ def main():
     master_lane = read_lane(master_ip) if master_port == PORT else read_lane(master_ip, master_port)
     # One master API for the exo cluster: when the master answers as exo, every node shares that lane's cluster
     # readiness; per-node probe() then ANDs in the local ssh procs (worker studio-2 has --no-api).
-    cluster_lane = master_lane if master_lane.get("backend") == "exo" else None
+    cluster_lane = dict(master_lane, master_node=nodes[0][0]) if master_lane.get("backend") == "exo" else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes)) as pool:
         raw_results = list(pool.map(lambda n: probe(n, cache, cluster_lane), nodes))
     results = []

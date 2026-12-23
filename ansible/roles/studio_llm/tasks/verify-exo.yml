@@ -1,16 +1,15 @@
 ---
 # Read-only verify for the exo backend (2-node cluster: master API on Studio 1, worker --no-api on Studio 2).
+# Which model is loaded changes with use, so "Qwen4 is loaded" is not a check: that the controller works, and that what is loaded is as it should be, is.
 # Compares the live lane with the desired state and FAILS on drift or a failed check.
 # Callers set studio_llm_verify_quiet=true (the restart step) to get a recorded result instead of a failed play.
 - name: Verify the lane (exo cluster backend, read-only)
   block:
-    - name: Derive the cluster expectations for this host
+    - name: Which API to ask from this host
       ansible.builtin.set_fact:
-        studio_llm_exo_verify_instances: "{{ studio_llm_exo_cluster_instances if (studio_llm_exo_role in ['master', 'worker']) else 1 }}"
-        studio_llm_exo_verify_nodes: "{{ studio_llm_exo_cluster_nodes if (studio_llm_exo_role in ['master', 'worker']) else 1 }}"
         studio_llm_exo_verify_api: "{{ ('http://127.0.0.1:' ~ studio_llm_port) if (studio_llm_exo_role in ['master', 'single']) else studio_llm_exo_master_api }}"
 
-    - name: "Health endpoint (exo cluster: master API lists the model and has 2 ready instances on 2 distinct nodes; worker also requires its local process)"
+    - name: Health (the controller works and a model serves or is being loaded; on the worker, its exo runs and is in the cluster)
       ansible.builtin.shell: /bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --health
       args:
         executable: /bin/bash
@@ -18,61 +17,23 @@
       changed_when: false
       register: studio_llm_health
 
-    - name: The pinned model is loaded and the cluster is ready (instances, runners and cluster nodes match)
+    - name: Read what the controller says
+      ansible.builtin.uri:
+        url: "{{ studio_llm_exo_verify_api }}/residency"
+        return_content: true
+        timeout: 20
+      check_mode: false
+      register: studio_llm_residency
+
+    - name: The two models are the wanted ones, and every instance has its limit on cached prompts
       ansible.builtin.assert:
         that:
-          - "'ready: model={{ studio_llm_exo_model_id }} instances={{ studio_llm_exo_verify_instances }} runners={{ studio_llm_exo_verify_instances }} cluster_nodes={{ studio_llm_exo_verify_nodes }}' in studio_llm_health.stdout"
-        fail_msg: "{{ studio_llm_health.stdout }}"
-
-    - name: The master API /state reports the cluster nodes and ready instances on distinct nodes
-      ansible.builtin.shell: |
-        set -eu
-        /usr/bin/python3 - "{{ studio_llm_exo_verify_api }}/state" "{{ studio_llm_exo_model_id }}" "{{ studio_llm_exo_verify_instances }}" "{{ studio_llm_exo_verify_nodes }}" <<'PY'
-        import json, sys, urllib.request
-        url, model_id, expect_instances, expect_nodes = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
-        with urllib.request.urlopen(url, timeout=8) as r:
-            st = json.loads(r.read())
-        idents = st.get("nodeIdentities")
-        topo = st.get("topology") or {}
-        tnodes = topo.get("nodes") if isinstance(topo, dict) else None
-        cluster_nodes = max(len(idents) if isinstance(idents, (dict, list)) else 0,
-                            len(tnodes) if isinstance(tnodes, (dict, list)) else 0)
-        runners = st.get("runners") or {}
-        ready = 0
-        ready_nodes = set()
-        seen_nodes = set()
-        for iid, inst in (st.get("instances") or {}).items():
-            if not isinstance(inst, dict):
-                continue
-            body = None
-            for k in ("MlxRingInstance", "MlxJacclInstance"):
-                if isinstance(inst.get(k), dict):
-                    body = inst[k]
-                    break
-            if body is None and isinstance(inst.get("shardAssignments"), dict):
-                body = inst
-            if not isinstance(body, dict):
-                continue
-            sa = body.get("shardAssignments") or {}
-            nodes = set((sa.get("nodeToRunner") or {}).keys()) if isinstance(sa.get("nodeToRunner"), dict) else set()
-            nodes = nodes or {"inst:%s" % iid}
-            seen_nodes |= nodes
-            rids = list((sa.get("runnerToShard") or {}).keys())
-            if sa.get("modelId") != model_id or not rids:
-                continue
-            if all(isinstance(runners.get(r), dict) and ("RunnerReady" in runners.get(r) or "RunnerRunning" in runners.get(r)) for r in rids):
-                ready += 1
-                ready_nodes |= nodes
-        cluster_nodes = max(cluster_nodes, len(seen_nodes))
-        print("topology: cluster_nodes=%d ready_instances=%d distinct_nodes=%d" % (cluster_nodes, ready, len(ready_nodes)))
-        ok = (cluster_nodes >= expect_nodes and ready == expect_instances and len(ready_nodes) >= expect_nodes)
-        sys.exit(0 if ok else 1)
-        PY
-      args:
-        executable: /bin/bash
-      register: studio_llm_topology_check
-      check_mode: false
-      changed_when: false
+          - studio_llm_residency.json.models.home.modelId == studio_llm_exo_model_id
+          - studio_llm_residency.json.models.guest.modelId == studio_llm_guest_model_id
+          - studio_llm_residency.json.models.home.instances | rejectattr('maxPrefixSessions', 'equalto', studio_llm_exo_max_prefix_sessions | int) | list | length == 0
+          - studio_llm_residency.json.models.guest.instances | rejectattr('maxPrefixSessions') | list | length == 0
+          - studio_llm_residency.json.stuckOn | length == 0
+        fail_msg: "{{ studio_llm_residency.json | to_nice_json }}"
 
     - name: The exo process carries the desired env, role flags, model, ports and namespace
       ansible.builtin.shell: |
@@ -124,6 +85,7 @@
             "namespace": "{{ studio_llm_exo_namespace }}",
             "peers": "{{ studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] }}",
             "model_id": "{{ studio_llm_exo_model_id }}",
+            "residency_sha": "{{ (studio_llm_exo_residency_stat.stat.checksum | default(''))[:12] }}",
         }
         bad = [k for k, v in want.items() if s.get(k) != v]
         if bad:
@@ -152,13 +114,14 @@
       changed_when: false
       failed_when: studio_llm_wired.stdout | int != studio_llm_wired_limit_mb | int
 
-    - name: A DeepSeek window can set its memory setting without a password, and Qwen4 runs without it
+    # 1 for as long as exo runs (the launcher says why). Both rules: it is set back to 0 when exo stops
+    - name: GPU memory stays wired while exo runs, and both values can be set without a password
       ansible.builtin.shell: |
         rules=$(sudo -n -l)
         for v in 0 1; do
-          [[ "$rules" == *'iogpu.disable_wired_collector\='$v* ]] || { echo "no NOPASSWD rule for iogpu.disable_wired_collector=$v"; exit 1; }
+          [[ "$rules" == *'iogpu.disable_wired_collector\\='$v* ]] || { echo "no NOPASSWD rule for iogpu.disable_wired_collector=$v"; exit 1; }
         done
-        [ "$(/usr/sbin/sysctl -n iogpu.disable_wired_collector)" = 0 ] || { echo "iogpu.disable_wired_collector is not 0"; exit 1; }
+        [ "$(/usr/sbin/sysctl -n iogpu.disable_wired_collector)" = 1 ] || { echo "iogpu.disable_wired_collector is not 1"; exit 1; }
       args:
         executable: /bin/bash
       check_mode: false
@@ -174,7 +137,7 @@
         timeout: 20
       check_mode: false
 
-    - name: Still the same model and cluster afterwards
+    - name: The lane is as it should be afterwards
       ansible.builtin.shell: /bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --health
       args:
         executable: /bin/bash
@@ -182,21 +145,26 @@
       changed_when: false
       register: studio_llm_health2
 
-    - name: Generation works (17*23)
+    # Under the name that never loads anything: with DeepSeek loaded this must not send it away. A 503 "not loaded" is then the right answer
+    - name: Generation works (17*23), if Qwen4 is loaded
       ansible.builtin.uri:
         url: "{{ studio_llm_exo_verify_api }}/v1/chat/completions"
         method: POST
         body_format: json
         body:
-          model: "{{ studio_llm_exo_model_id }}"
+          model: "{{ studio_llm_exo_if_loaded_alias }}"
           max_tokens: 100
           temperature: 0.6
           reasoning_effort: low
           messages: [{role: user, content: "What is 17*23? Reply with only the number."}]
+        status_code: [200, 503]
         timeout: 120
       check_mode: false
       register: studio_llm_gen
-      failed_when: "'391' not in (studio_llm_gen.json.choices[0].message.content | default(''))"
+      failed_when: >-
+        (studio_llm_gen.status == 200 and '391' not in (studio_llm_gen.json.choices[0].message.content | default('')))
+        or (studio_llm_gen.status == 503 and studio_llm_gen.json.error.reason != 'not_loaded')
+        or studio_llm_gen.status not in [200, 503]
 
     - name: Disk headroom
       ansible.builtin.shell: "set -o pipefail; df -g {{ studio_llm_models_dir }} | awk 'NR==2 {print $4}'"
@@ -209,9 +177,10 @@
     - name: Summary
       ansible.builtin.debug:
         msg: >-
-          OK: {{ studio_llm_exo_model_id }} ready (exo cluster role={{ studio_llm_exo_role }}, namespace={{ studio_llm_exo_namespace }},
+          OK: (exo cluster role={{ studio_llm_exo_role }}, namespace={{ studio_llm_exo_namespace }},
           peers={{ studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] }}), {{ studio_llm_health.stdout }},
-          wired limit {{ studio_llm_wired.stdout }}, other-model request refused, 17*23 answered, {{ studio_llm_free_after.stdout }} GB free.
+          wired limit {{ studio_llm_wired.stdout }}, other-model request refused,
+          {{ '17*23 answered' if studio_llm_gen.status == 200 else 'Qwen4 not loaded now' }}, {{ studio_llm_free_after.stdout }} GB free.
 
     - name: Record that every check passed
       ansible.builtin.set_fact:

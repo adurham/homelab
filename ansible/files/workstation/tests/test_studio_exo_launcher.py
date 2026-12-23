@@ -1,101 +1,528 @@
-"""The exo launcher's and canary's own embedded Python (roles/studio_llm/templates), run against a small stand-in for exo's API."""
+"""The exo lane's scripts (roles/studio_llm/templates), rendered by Ansible as for the Studios and really run, on this machine: with a stand-in for exo that is
+real processes with exo's command lines, a small API, and a runner that takes a moment to go, and with fakes in front of what only a Mac has (sysctl, lsof) and
+of sudo. Everything they write is below a temporary directory. Needs ansible-playbook, pgrep and bash.
+"""
 
+import hashlib
 import http.server
 import json
+import os
 import pathlib
 import re
+import shutil
+import signal
+import socket
+import stat
 import subprocess
 import sys
+import textwrap
 import threading
+import time
 
-TEMPLATES = pathlib.Path(__file__).resolve().parents[3] / "roles/studio_llm/templates"
-MODEL = "mlx-community/some-model"
-NODES = ("node-1", "node-2")
+import pytest
+
+ANSIBLE = pathlib.Path(__file__).resolve().parents[3]
+TEMPLATES = ANSIBLE / "roles/studio_llm/templates"
+QWEN4 = "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL"
+DEEPSEEK = "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw"
+
+# exo as the scripts see it: `python -m exo ... --api-port N`, its API, and one runner process while a model is loaded
+FAKE_EXO = '''
+import http.server, json, os, pathlib, signal, subprocess, sys, threading, time
+here = pathlib.Path(os.environ["FAKE_DIR"])
+python = sys.argv[1]
+args = sys.argv[2:]
+port = int(args[args.index("--api-port") + 1])
+(here / "env.json").write_text(json.dumps(dict(os.environ)))
+(here / "args.json").write_text(json.dumps(args))
+(here / "sysctl_at_start").write_text((here / "sysctl.state").read_text())
+if (here / "exo_dies").exists():
+    sys.exit(3)
+trap = "trap '' TERM; " if (here / "runner_ignores_term").exists() else ""
+# Its command line, as pgrep -f sees it, has the python's path and multiprocessing.spawn in it
+runner = subprocess.Popen(["bash", "-c", trap + "while :; do sleep 0.1; done", python + " -c from multiprocessing.spawn import spawn_main"])
+threading.Thread(target=runner.wait, daemon=True).start()
+gone = False
+def note(line):
+    with (here / "calls").open("a") as f: f.write(line + "\\n")
+class Handler(http.server.BaseHTTPRequestHandler):
+    def answer(self, body, code=200):
+        raw = json.dumps(body).encode()
+        self.send_response(code); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+    def do_GET(self):
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if self.path == "/residency": return self.answer(json.loads((here / "residency.json").read_text()))
+        if self.path == "/state": return self.answer({"instances": {} if gone else {"i1": {}}, "lastSeen": {n: now for n in json.loads((here / "nodes").read_text())}})
+        self.answer({}, 404)
+    def do_POST(self):
+        note("POST " + self.path); self.answer({}, 404 if (here / "no_residency").exists() else 200)
+    def do_DELETE(self):
+        global gone
+        note("DELETE " + self.path); gone = True
+        threading.Timer(1.5, runner.kill).start()   # it writes its conversations to the SSD first
+        self.answer({})
+    def log_message(self, *a): pass
+def leave(*_):
+    note("TERM")
+    if (here / "exo_ignores_term").exists(): return
+    if runner.poll() is None and not (here / "runner_outlives_exo").exists(): runner.kill()
+    os._exit(0)
+signal.signal(signal.SIGTERM, leave)
+time.sleep(0.3)
+if "--no-api" in args:
+    while True: time.sleep(1)
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+'''
 
 
-def embedded_python(template, marker):
-    """The one Python block of a template that contains the marker."""
-    text = (TEMPLATES / template).read_text(encoding="utf-8")
-    (block,) = [b for b in re.findall(r"<<'PY'[^\n]*\n(.*?)\nPY\n", text, re.S) if marker in b]
-    return block
+def said(resident="home", state="steady", beat=0.5, **models):
+    """GET /residency, as far as the scripts read it"""
 
+    def model(role, model_id):
+        ready = [{"instanceId": role, "ready": True, "maxPrefixSessions": 8}] if resident == role else []
+        return {"modelId": model_id, "instances": ready, "lastFailure": None, **models.get(role, {})}
 
-def placement(number, max_prefix_sessions=None):
-    """What GET /instance/placement answers for a free node: the settings are there, and null."""
-    node = NODES[number]
     return {
-        "MlxRingInstance": {
-            "instanceId": f"instance-{number}",
-            "shardAssignments": {
-                "modelId": MODEL,
-                "runnerToShard": {f"runner-{number}": {"PipelineShardMetadata": {}}},
-                "nodeToRunner": {node: f"runner-{number}"},
-            },
-            "jit": False,
-            "maxKvTokens": None,
-            "maxPrefixSessions": max_prefix_sessions,
-            "maxPrefixBytes": None,
-            "hostsByNode": {node: []},
-            "ephemeralPort": 50000 + number,
-        }
+        "state": state,
+        "resident": resident,
+        "beatSecondsAgo": beat,
+        "models": {"home": model("home", QWEN4), "guest": model("guest", DEEPSEEK)},
     }
 
 
-class Exo:
-    """Two nodes. An instance that is posted is ready at once."""
+@pytest.fixture(scope="module")
+def rendered(tmp_path_factory):
+    """The scripts for both Studios, with @HOME@ in place of the Mac's home directory"""
+    out = tmp_path_factory.mktemp("rendered")
+    (out / "inventory").mkdir()
+    shutil.copy(ANSIBLE / "inventory/mac_studios.yml", out / "inventory")
+    names = ["studio-exo-llm.sh", "studio-exo-llm-canary.sh", "studio-exo-llm-stop-now.sh", "residency.json"]
+    (out / "render.yml").write_text(
+        textwrap.dedent(
+            """
+            - hosts: mac_studios
+              connection: local
+              gather_facts: false
+              roles: [studio_llm]
+              tasks:
+                - ansible.builtin.template: {src: "%s/{{ item }}.j2", dest: "%s/{{ inventory_hostname }}-{{ item }}", mode: "0755"}
+                  tags: render
+                  loop: %s
+            """
+            % (TEMPLATES, out, json.dumps(names))
+        )
+    )
+    (out / "ansible.cfg").write_text("[defaults]\n")  # not the repository's, which wants its vault
+    command = ["ansible-playbook", "-i", str(out / "inventory/mac_studios.yml"), str(out / "render.yml"), "--tags", "render"]
+    command += ["-e", "studio_llm_user_home=@HOME@", "-e", "studio_llm_exo_env_sha=0123456789ab"]
+    environment = {**os.environ, "ANSIBLE_ROLES_PATH": str(ANSIBLE / "roles"), "ANSIBLE_CONFIG": str(out / "ansible.cfg")}
+    run = subprocess.run(command, capture_output=True, text=True, env=environment, timeout=180, check=False)
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-2000:]
+    return out
 
-    def __init__(self, instances=()):
-        self.instances = {body["MlxRingInstance"]["instanceId"]: body for body in instances}
-        self.posted = []
-        self.chats = []
-        exo = self
+
+def executable(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(textwrap.dedent(text))
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+class Studio:
+    def __init__(self, tmp_path, rendered, name="studio-1"):
+        self.home = tmp_path / "home"
+        self.fake = tmp_path / "fake"
+        self.python = self.home / "repos/exo-next/.venv/bin/python"
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        tools = self.fake / "bin"
+        executable(
+            tools / "sysctl",
+            f"""\
+            #!/bin/bash
+            S={self.fake}/sysctl.state
+            if [ "$1" = -n ]; then sed -n "s/^$2=//p" $S; exit 0; fi
+            [ "$AS_ROOT" = 1 ] && [ ! -f {self.fake}/sudo_refuses ] || exit 1
+            sed -i "s/^${{1%%=*}}=.*/$1/" $S
+            """,
+        )
+        # Never the real one: it runs what it is given, which is one of these fakes
+        executable(tools / "sudo", '#!/bin/bash\n[ "$1" = -n ] && shift\nAS_ROOT=1 exec "$@"\n')
+        executable(tools / "lsof", "#!/bin/bash\nexit 1\n")
+        executable(tools / "shasum", '#!/bin/bash\nshift 2\nexec sha256sum "$@"\n')
+        (self.fake / "sysctl.state").write_text("iogpu.wired_limit_mb=0\niogpu.disable_wired_collector=0\n")
+        (self.fake / "exo.py").write_text(FAKE_EXO)
+        executable(
+            self.python,
+            f"""\
+            #!/bin/bash
+            if [ "$1" = -m ] && [ "$2" = exo ]; then exec -a "$0 $*" {sys.executable} {self.fake}/exo.py "$0" "$@"; fi
+            exec {sys.executable} "$@"
+            """,
+        )
+        self.env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith(("EXO", "PYTHON"))},
+            "HOME": str(self.home),
+            "FAKE_DIR": str(self.fake),
+            "API_PORT": str(self.port),
+            "EXO_MASTER_API": f"http://127.0.0.1:{self.port}",
+            "READY_TIMEOUT": "20",
+        }
+        self.launcher = self._script(rendered, f"{name}-studio-exo-llm.sh")
+        self.canary = self._script(rendered, f"{name}-studio-exo-llm-canary.sh")
+        self.stop_now = self._script(rendered, f"{name}-studio-exo-llm-stop-now.sh")
+        (self.home / "bin").mkdir(exist_ok=True)
+        shutil.copy(self.launcher, self.home / "bin/studio-exo-llm.sh")
+        self._checkout(rendered / f"{name}-residency.json")
+        self.says(said())
+        self.nodes("n1", "n2")
+
+    def _script(self, rendered, name):
+        text = (rendered / name).read_text().replace("@HOME@", str(self.home))
+        text = text.replace("/usr/sbin/sysctl", f"{self.fake}/bin/sysctl").replace("/usr/sbin/lsof", f"{self.fake}/bin/lsof")
+        text = re.sub(r"^export PATH=", f"export PATH={self.fake}/bin:", text, flags=re.M)
+        text = text.replace("--api-port 52600", f"--api-port {self.port}").replace("127.0.0.1:52600", f"127.0.0.1:{self.port}")
+        assert "bin/sudo" not in text
+        path = self.fake / name
+        executable(path, text)
+        return path
+
+    def _checkout(self, residency):
+        exo = self.home / "repos/exo-residency"
+        for file, text in {
+            exo / "src/exo/__init__.py": "",
+            exo / "src/exo/shared/__init__.py": "",
+            # exo's own check, in short: a file it can't read is an error
+            exo / "src/exo/shared/residency_config.py": "import json, os\ndef residency_config(): return json.load(open(os.environ['EXO_RESIDENCY_CONFIG']))['home']\n",
+            # As in a checkout that was never built: what it imports isn't there
+            exo / "mlx-lm/mlx_lm/__init__.py": "from ._version import __version__\n",
+            exo / f"resources/inference_model_cards/{QWEN4.replace('/', '--')}.toml": "",
+            self.home / f".exo/models/{QWEN4.replace('/', '--')}/model.safetensors.index.json": "{}",
+            self.home / "repos/exo-next/dashboard/build/index.html": "",
+            self.home / "llm/residency.json": residency.read_text(),
+            self.home / "Library/Logs/studio-llm.log": "",
+        }.items():
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text)
+
+    def says(self, body):
+        (self.fake / "residency.json").write_text(json.dumps(body))
+
+    def nodes(self, *names):
+        (self.fake / "nodes").write_text(json.dumps(names))
+
+    def run(self, *args, script=None, **env):
+        command = ["bash", str(script or self.launcher), *args]
+        return subprocess.run(command, capture_output=True, text=True, env={**self.env, **env}, timeout=120, check=False, stdin=subprocess.DEVNULL)
+
+    def pids(self, pattern):
+        found = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, check=False).stdout.split()
+        return [int(pid) for pid in found]
+
+    def exo(self):
+        return self.pids(f"[-]m exo .*--api-port {self.port}")
+
+    def runners(self):
+        return self.pids(f"{self.python}.*multiprocessing[.]spawn")
+
+    def sysctl(self, key):
+        return dict(line.split("=") for line in (self.fake / "sysctl.state").read_text().split())[key]
+
+    def calls(self):
+        path = self.fake / "calls"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def log(self):
+        return (self.home / "Library/Logs/studio-llm.log").read_text()
+
+    def wait_for(self, check, seconds=15):
+        end = time.time() + seconds
+        while not check():
+            assert time.time() < end, self.log()
+            time.sleep(0.05)
+
+    def end(self):
+        for pid in self.exo() + self.runners():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+COLLECTOR = "iogpu.disable_wired_collector"
+
+
+@pytest.fixture
+def studio(tmp_path, rendered):
+    it = Studio(tmp_path, rendered)
+    yield it
+    it.end()
+
+
+@pytest.fixture
+def worker(tmp_path, rendered):
+    """Studio 2: exo without an API there, and the game guard's files"""
+    it = Studio(tmp_path, rendered, "studio-2")
+    executable(it.home / "bin/studio-llm-rig-check.sh", "#!/bin/bash\nexit 0\n")
+    # `stat -f %m` is the Mac's way to ask for a file's time
+    executable(it.fake / "bin/stat", '#!/bin/bash\n[ "$1" = -f ] && exec /usr/bin/stat -c %Y "$3"\nexec /usr/bin/stat "$@"\n')
+    (it.home / ".exo/rig-guard-tick").write_text("")
+    yield it
+    it.end()
+
+
+# --- the residency file --------------------------------------------------------------------------------------------------------------------------------------
+
+
+def test_both_studios_get_the_same_residency_file_with_every_setting_said(rendered):
+    files = [json.loads((rendered / f"{name}-residency.json").read_text()) for name in ("studio-1", "studio-2")]
+    assert files[0] == files[1]
+    home, guest = files[0]["home"], files[0]["guest"]
+    assert (home["model_id"], home["nodes"], home["sharding"], home["instance_meta"]) == (QWEN4, 1, "Pipeline", "MlxRing")
+    assert (guest["model_id"], guest["nodes"], guest["sharding"], guest["instance_meta"]) == (DEEPSEEK, 2, "Tensor", "MlxJaccl")
+    # Without it a runner grew to 129.5 of 128 GB on 2026-12-22. A JSON number: exo's types are strict
+    assert home["settings"] == {"maxPrefixSessions": 8}
+    assert guest["settings"]["maxPrefixSessions"] == 4
+    assert home["if_loaded_aliases"] == ["qwen4-if-loaded"]
+
+
+def test_the_limit_on_cached_prompts_is_the_role_variable():
+    text = (TEMPLATES / "residency.json.j2").read_text(encoding="utf-8")
+    assert '"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions | int }}' in text
+
+
+# --- starting ------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+def test_a_start(studio):
+    run = studio.run()
+    assert run.returncode == 0, run.stdout + run.stderr + studio.log()
+    assert f"ready: model={QWEN4} instances=1" in run.stdout
+    args, env = (json.loads((studio.fake / name).read_text()) for name in ("args.json", "env.json"))
+    assert "--force-master" in args and "--no-api" not in args
+    assert env["EXO_RESIDENCY_CONFIG"] == f"{studio.home}/llm/residency.json"
+    assert env["EXO_RUNNER_ENV_REQUIRED"] == DEEPSEEK
+    assert (env["EXO_JIT_ENABLED"], env["EXO_STABLE_RANK_ORDER"], env["EXO_JACCL_COORD_IP_PREFIX"]) == ("0", "1", "192.168.201.")
+    # GPU memory was told to stay wired before exo was started
+    assert f"{COLLECTOR}=1" in (studio.fake / "sysctl_at_start").read_text()
+    stamp = json.loads((studio.home / "llm/run/stamp.json").read_text())
+    assert (stamp["role"], stamp["max_prefix_sessions"]) == ("master", 8)
+    assert stamp["launcher_sha"] == hashlib.sha256(studio.launcher.read_bytes()).hexdigest()[:12]
+    assert re.fullmatch("[0-9a-f]{12}", stamp["residency_sha"])
+    # The launcher places nothing
+    assert studio.calls() == []
+
+
+def test_a_fresh_checkout_gets_the_file_that_only_a_build_writes(studio):
+    version = studio.home / "repos/exo-residency/mlx-lm/mlx_lm/_version.py"
+    assert not version.exists()
+    assert studio.run().returncode == 0
+    assert re.fullmatch(r"__version__ = '0\.0\.0\+g\w+'\n", version.read_text())
+
+
+def test_a_second_start_changes_nothing_but_puts_the_memory_setting_right(studio):
+    assert studio.run().returncode == 0
+    before = studio.exo()
+    (studio.fake / "sysctl.state").write_text(f"iogpu.wired_limit_mb=120000\n{COLLECTOR}=0\n")
+    assert studio.run().returncode == 0
+    assert studio.exo() == before
+    assert studio.sysctl(COLLECTOR) == "1"
+    assert "already as it should be" in studio.log()
+
+
+def test_it_waits_while_exo_loads_a_model(studio):
+    studio.says(said(None, "steady"))
+    threading.Timer(3, lambda: studio.says(said())).start()
+    assert studio.run().returncode == 0, studio.log()
+    assert "waiting: " in studio.log()
+
+
+def test_exo_that_dies_at_once_is_reported(studio):
+    (studio.fake / "exo_dies").write_text("")
+    assert studio.run().returncode == 1
+    assert "exo exited" in studio.log()
+
+
+def test_a_broken_residency_file_stops_the_start_before_exo(studio):
+    (studio.home / "llm/residency.json").write_text("{ not json")
+    run = studio.run()
+    assert run.returncode == 1
+    assert "import check failed" in run.stderr
+    assert not (studio.fake / "args.json").exists()
+
+
+@pytest.mark.parametrize("missing", ["llm/residency.json", "repos/exo-next/dashboard/build/index.html"])
+def test_a_missing_file_stops_the_start(studio, missing):
+    (studio.home / missing).unlink()
+    assert studio.run().returncode == 1
+    assert "preflight: missing" in studio.log()
+
+
+def test_a_hold_file_keeps_it_off(studio):
+    (studio.home / ".exo/hold-local-llm").write_text("")
+    assert studio.run().returncode == 0
+    assert studio.exo() == [] and "hold file present" in studio.log()
+
+
+def test_without_the_right_to_set_it_the_start_goes_on_and_says_so(studio):
+    """Qwen4 doesn't need the setting; DeepSeek's loader refuses to load without it, and says why"""
+    (studio.fake / "sudo_refuses").write_text("")
+    assert studio.run().returncode == 0
+    assert "DeepSeek won't load here" in studio.log()
+
+
+def test_a_dry_run_touches_nothing(studio):
+    run = studio.run(DRY_RUN="1")
+    assert run.returncode == 0, run.stderr
+    assert "--force-master" in run.stdout and "max_prefix_sessions=8" in run.stdout
+    assert studio.exo() == [] and studio.sysctl(COLLECTOR) == "0"
+
+
+def test_the_role_goes_back_to_the_launcher_that_runs(tmp_path):
+    """The role's own shell. It puts a new launcher in place in one run and restarts in a later one: that one must not take the new one for the old"""
+    tasks = (ANSIBLE / "roles/studio_llm/tasks/main.yml").read_text(encoding="utf-8")
+    shell = tasks.split("- name: Keep the launcher and the canary of the exo that runs NOW", 1)[1].split("shell: |\n", 1)[1].split("  args:\n", 1)[0]
+    shell = textwrap.dedent(shell).replace("{{ studio_llm_bin_dir }}", f"{tmp_path}/bin").replace("{{ studio_llm_dir }}", f"{tmp_path}/llm")
+    assert "{{" not in shell
+    executable(tmp_path / "tools/shasum", '#!/bin/bash\nshift 2\nexec sha256sum "$@"\n')
+    launcher, canary, stamp = (tmp_path / name for name in ("bin/studio-exo-llm.sh", "bin/studio-llm-canary.sh", "llm/run/stamp.json"))
+    executable(tmp_path / "bin/studio-llm.sh", "exec studio-exo-llm.sh\n")
+    stamp.parent.mkdir(parents=True)
+
+    def role(new=None):
+        """A run of the role: what it keeps, and then the launcher and the canary it puts in place"""
+        path = f"{tmp_path}/tools:{os.environ['PATH']}"
+        run = subprocess.run(["bash", "-c", shell], env={"PATH": path}, capture_output=True, text=True, timeout=30, check=False)
+        assert run.returncode == 0, run.stderr
+        if new:
+            launcher.write_text(f"{new} launcher_sha\n")
+            canary.write_text(f"{new}\n")
+        kept = [pathlib.Path(f"{it}.prev") for it in (launcher, canary)]
+        return [it.read_text().split()[0] for it in kept]
+
+    def start():
+        stamp.write_text(json.dumps({"backend": "exo", "launcher_sha": hashlib.sha256(launcher.read_bytes()).hexdigest()[:12]}, separators=(",", ":")))
+
+    # The lane as it is today: its launcher notes no hash
+    launcher.write_text("today\n")
+    canary.write_text("today\n")
+    stamp.write_text('{"backend":"exo"}')
+    assert role(new="first") == ["today", "today"]
+    assert role() == ["today", "today"]  # the run that restarts
+    start()
+    assert role(new="second") == ["first", "first"]
+    assert role(new="third") == ["first", "first"]  # the second was never started
+    start()
+    assert role() == ["third", "third"]
+
+
+def test_the_old_ways_in_are_gone(studio):
+    for option in ("--home", "--cluster-only"):
+        assert studio.run(option).returncode == 2
+
+
+# --- health --------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "code", "answer"),
+    [
+        (said("home"), 0, f"ready: model={QWEN4}"),
+        (said("guest"), 0, f"ready: model={DEEPSEEK}"),
+        (said(None, "moving"), 0, "moving:"),
+        (said(None, "paused"), 0, "paused:"),
+        (said(None, "steady", home={"lastFailure": "boom"}), 1, "last failure: boom"),
+        (said("home", beat=75), 1, "controller-stalled"),
+    ],
+)
+def test_health(studio, body, code, answer):
+    assert studio.run().returncode == 0
+    studio.says(body)
+    run = studio.run("--health")
+    assert (run.returncode, answer in run.stdout) == (code, True), run.stdout
+
+
+@pytest.mark.parametrize(("runner", "code"), [("RunnerRunning", 0), ("RunnerLoading", 1)])
+def test_these_scripts_beside_the_build_before(studio, runner, code):
+    """The role puts them in place and never restarts by itself: until somebody does, the watchdog must leave a lane that serves alone"""
+    state = {
+        "instances": {"i": {"MlxRingInstance": {"shardAssignments": {"runnerToShard": {"r": {}}}}}},
+        "runners": {"r": {runner: {}}},
+    }
+    with Api(studio.port, {"/state": state}):
+        run = studio.run("--health")
+        assert (run.returncode, "without a residency controller" in run.stdout) == (code, True), run.stdout
+        if code == 0:
+            assert studio.run().returncode == 0
+            assert not (studio.home / "llm/run/stamp.json").exists()
+            assert studio.exo() == []
+
+
+def test_health_without_exo(studio):
+    run = studio.run("--health")
+    assert run.returncode == 1 and "api-down" in run.stdout
+
+
+# --- stopping ------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+def test_a_stop_pauses_the_controller_first_and_waits_for_the_runner(studio):
+    """Or it would load again what is stopped; and DeepSeek's runner writes its conversations to the SSD"""
+    assert studio.run().returncode == 0
+    run = studio.run("--stop")
+    assert run.returncode == 0 and "stopped" in run.stdout, run.stdout
+    assert studio.calls() == ["POST /residency/pause", "DELETE /instance/i1", "TERM"]
+    assert studio.exo() == [] and studio.runners() == []
+    assert studio.sysctl(COLLECTOR) == "0"
+
+
+def test_a_stop_of_the_build_before(studio):
+    """What the role does first when it brings this one in: that build knows nothing of a pause"""
+    assert studio.run().returncode == 0
+    (studio.fake / "no_residency").write_text("")
+    run = studio.run("--stop")
+    assert run.returncode == 0 and "stopped" in run.stdout, run.stdout
+    assert studio.calls() == ["POST /residency/pause", "DELETE /instance/i1", "TERM"]
+    assert studio.exo() == [] and studio.runners() == []
+
+
+def test_a_stop_of_an_exo_that_does_not_listen(studio):
+    assert studio.run().returncode == 0
+    (studio.fake / "exo_ignores_term").write_text("")
+    run = studio.run("--stop")
+    assert run.returncode == 0 and "killed" in run.stdout, run.stdout
+    assert studio.exo() == [] and studio.sysctl(COLLECTOR) == "0"
+
+
+# --- Studio 2 ------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+class Api:
+    """What answers on the API's port: GET as given; POST with `status` and `body`, and kept in `asked`"""
+
+    def __init__(self, port, get, status=200, body=None):
+        self.asked = []
+        api = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def answer(self, body):
-                raw = json.dumps(body).encode()
-                self.send_response(200)
+            def answer(self, code, answer):
+                raw = json.dumps(answer).encode()
+                self.send_response(code)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
 
             def do_GET(self):  # noqa: N802
-                self.answer(exo.get(self.path.split("?")[0]))
+                self.answer(200 if self.path in get else 404, get.get(self.path))
 
             def do_POST(self):  # noqa: N802
-                self.answer(exo.post(self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                api.asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.answer(status, body)
 
             def log_message(self, *args):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self.server.server_port
-
-    def get(self, path):
-        if path == "/v1/models":
-            return {"data": [{"id": MODEL}]}
-        if path == "/instance/placement":
-            taken = {
-                n for i in self.instances.values() for n in i["MlxRingInstance"]["shardAssignments"]["nodeToRunner"]
-            }
-            return placement(next(i for i, node in enumerate(NODES) if node not in taken))
-        assert path == "/state"
-        runners = [
-            r for i in self.instances.values() for r in i["MlxRingInstance"]["shardAssignments"]["runnerToShard"]
-        ]
-        return {
-            "nodeIdentities": {node: {} for node in NODES},
-            "instances": self.instances,
-            "runners": {runner: {"RunnerReady": {}} for runner in runners},
-        }
-
-    def post(self, path, body):
-        if path == "/v1/chat/completions":
-            self.chats.append(body)
-            return {"choices": [{"message": {"content": "OK"}}]}
-        assert path == "/instance"
-        self.posted.append(body)
-        self.instances[body["instance"]["MlxRingInstance"]["instanceId"]] = body["instance"]
-        return {"message": "Command received."}
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
     def __enter__(self):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -106,54 +533,121 @@ class Exo:
         self.server.server_close()
 
 
-def launch(exo, max_prefix_sessions):
-    """The master's part of the launcher: place what is missing, and wait until it is ready."""
-    args = [str(exo.port), MODEL, "30", "0", "2", "2", "peer:52613", str(max_prefix_sessions)]
-    block = embedded_python("studio-exo-llm.sh.j2", "placing instances")
-    return subprocess.run([sys.executable, "-", *args], input=block, capture_output=True, text=True, timeout=60)
+def master(port, *nodes, unseen=()):
+    """Studio 1's API, for a worker that asks it, with these nodes in the cluster. The `unseen` went without a word: the state keeps them for minutes"""
+    seen = {node: time.time() for node in nodes} | {node: time.time() - 45 for node in unseen}
+    last_seen = {node: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)) for node, at in seen.items()}
+    return Api(port, {"/residency": said("guest"), "/state": {"lastSeen": last_seen}})
 
 
-def test_every_instance_the_master_places_carries_the_limit():
-    with Exo() as exo:
-        run = launch(exo, 8)
-    assert run.returncode == 0, run.stdout + run.stderr
-    # A JSON number (exo's types are strict), and nothing else touched
-    assert exo.posted == [{"instance": placement(number, 8)} for number in (0, 1)]
-    assert "max_prefix_sessions=8,8" in run.stdout
+def test_the_other_studio_needs_no_model_of_its_own(worker):
+    with master(worker.port, "n1", "n2"):
+        run = worker.run()
+        assert run.returncode == 0, run.stdout + run.stderr + worker.log()
+        args = json.loads((worker.fake / "args.json").read_text())
+        assert "--no-api" in args and "--force-master" not in args
+        assert worker.run("--health").returncode == 0
+        for pid in worker.exo():
+            os.kill(pid, signal.SIGKILL)
+        worker.wait_for(lambda: not worker.exo())
+        run = worker.run("--health")
+        assert run.returncode == 1 and "local-process-down" in run.stdout
 
 
-def test_zero_means_no_limit():
-    with Exo() as exo:
-        run = launch(exo, 0)
-    assert run.returncode == 0, run.stdout + run.stderr
-    assert exo.posted == [{"instance": placement(number)} for number in (0, 1)]
+@pytest.mark.parametrize("unseen", [(), ("n2",)])
+def test_the_other_studio_outside_the_cluster_is_not_well(worker, unseen):
+    with master(worker.port, "n1", unseen=unseen):
+        assert worker.run(READY_TIMEOUT="3").returncode == 1
+        assert "not-joined" in worker.log()
 
 
-def test_a_healthy_instance_without_the_limit_is_left_alone_and_shown():
-    """One Studio at a time: the other one's instance, placed before the limit, must go on serving."""
-    with Exo([placement(0)]) as exo:
-        run = launch(exo, 8)
-    assert run.returncode == 0, run.stdout + run.stderr
-    assert exo.posted == [{"instance": placement(1, 8)}]
-    assert "deleting instance" not in run.stdout
-    assert "max_prefix_sessions=None,8" in run.stdout
+# --- a game: Studio 2 has to be free within seconds (studio-exo-llm-stop-now.sh) -----------------------------------------------------------------------------
 
 
-def test_the_launcher_hands_the_role_variable_to_the_master():
-    text = (TEMPLATES / "studio-exo-llm.sh.j2").read_text(encoding="utf-8")
-    assert 'MAX_PREFIX_SESSIONS="${EXO_MAX_PREFIX_SESSIONS:-{{ studio_llm_exo_max_prefix_sessions | int }}}"' in text
-    (call,) = re.findall(r"^.*\"\$PEERS\".*<<'PY'.*$", text, re.M)
-    assert '"$PEERS" "$MAX_PREFIX_SESSIONS" <<' in call
+def with_a_model(worker):
+    with master(worker.port, "n1", "n2"):
+        assert worker.run().returncode == 0, worker.log()
+    assert len(worker.exo()) == 1 and len(worker.runners()) == 1
 
 
-def test_the_health_check_request_is_marked_flex():
-    """exo evicts a flex request's prompt from the prefix cache before anybody's conversation."""
-    block = embedded_python("studio-exo-llm-canary.sh.j2", "Say OK")
-    with Exo() as exo:
-        url, model = re.findall(r"\{\{.*?\}\}", block)
-        block = block.replace(url, f"http://127.0.0.1:{exo.port}").replace(model, MODEL)
-        run = subprocess.run([sys.executable, "-"], input=block, capture_output=True, text=True, timeout=60)
-    assert (run.returncode, run.stdout.strip()) == (0, "OK"), run.stderr
-    (chat,) = exo.chats
-    assert chat["service_tier"] == "flex"
-    assert (chat["model"], chat["max_tokens"]) == (MODEL, 2)
+def test_a_game_gets_the_gpu_at_once(worker):
+    with_a_model(worker)
+    began = time.time()
+    run = worker.run(script=worker.stop_now)
+    assert time.time() - began < 3
+    assert "server stopped in" in run.stdout and "killed" not in run.stdout
+    assert worker.exo() == [] and worker.runners() == []
+    # The game gets the Mac's own way with GPU memory
+    assert worker.sysctl(COLLECTOR) == "0"
+    assert not (worker.home / ".exo/studio-exo-llm.pid").exists()
+
+
+def test_a_game_and_an_exo_that_does_not_listen(worker):
+    with_a_model(worker)
+    (worker.fake / "exo_ignores_term").write_text("")
+    began = time.time()
+    worker.run(script=worker.stop_now)
+    assert 2.5 < time.time() - began < 8
+    assert worker.exo() == [] and worker.runners() == []
+
+
+def test_a_game_and_a_runner_that_is_still_busy(worker):
+    """It is given the time to close its RDMA connection, and not longer. Its exo is gone by then"""
+    (worker.fake / "runner_ignores_term").write_text("")
+    (worker.fake / "runner_outlives_exo").write_text("")
+    with_a_model(worker)
+    began = time.time()
+    run = worker.run(script=worker.stop_now)
+    assert 16 < time.time() - began < 22
+    assert "its runner had to be killed" in run.stdout and "STILL RUNNING" not in run.stdout
+    assert worker.runners() == [] and worker.sysctl(COLLECTOR) == "0"
+
+
+def test_a_game_with_nothing_to_stop(worker):
+    run = worker.run(script=worker.stop_now)
+    assert (run.returncode, run.stdout) == (0, "")
+
+
+def test_a_game_leaves_other_processes_alone(worker):
+    """Another exo on another port, and another Python's workers"""
+    with_a_model(worker)
+    others = [
+        subprocess.Popen(["bash", "-c", "while :; do sleep 0.1; done", name])
+        for name in (f"python -m exo -v --api-port {worker.port + 1}", "/other/python -c from multiprocessing.spawn import spawn_main")
+    ]
+    try:
+        worker.run(script=worker.stop_now)
+        assert [other.poll() for other in others] == [None, None]
+    finally:
+        for other in others:
+            other.kill()
+
+
+# --- the canary ----------------------------------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "code"),
+    [
+        (200, {"choices": [{"message": {"content": "OK"}}]}, 0),
+        # DeepSeek is loaded: the lane is well, and nothing is to be loaded for this question
+        (503, {"error": {"reason": "not_loaded", "code": 503}}, 0),
+        (503, {"error": {"reason": "device_away", "code": 503}}, 1),
+        (500, {"error": {"message": "boom"}}, 1),
+        # exo wasn't restarted yet: the build before doesn't know the name
+        (404, {"error": {"message": "Model not found"}}, 0),
+    ],
+)
+def test_the_canary(studio, status, body, code):
+    """Exit code 1 makes the watchdog start the lane again"""
+    with Api(studio.port, {"/residency": said("guest"), "/state": {}}, status, body) as lane:
+        run = studio.run(script=studio.canary)
+    assert run.returncode == code, run.stdout + run.stderr + studio.log()
+    (asked,) = lane.asked
+    # Under the name that never loads anything, and as somebody whose cached prompt goes before anyone's conversation
+    assert (asked["model"], asked["service_tier"], asked["max_tokens"]) == ("qwen4-if-loaded", "flex", 2)
+
+
+def test_the_canary_starts_nothing_that_was_switched_off(studio):
+    (studio.home / ".exo/hold-local-llm").write_text("")
+    assert studio.run(script=studio.canary).returncode == 0

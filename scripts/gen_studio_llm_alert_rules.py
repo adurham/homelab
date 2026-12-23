@@ -76,7 +76,8 @@ R = [
         "More than two model loads in the last 6 h",
         "Each load is ~20-70 s of downtime. A planned deploy adds one. Several mean crashes, a watchdog restart loop, or "
         "clients requesting other models on an unpinned server. Fork counts 'Loading model' log lines; exo counts "
-        "'warming up inference for instance' log lines. (Studio 1 only: every rig cycle on Studio 2 is a reload by design.)",
+        "'warming up inference for instance' log lines, or, since it loads its models on request, only models that went down by themselves "
+        "('Residency: went down' lines). (Studio 1 only: every rig cycle on Studio 2 is a reload by design.)",
         "OK",
         "studio-1",
     ),
@@ -124,7 +125,7 @@ R = [
         "Measured healthy on the fork: ~75 tok/s on code with one session, ~33-41 tok/s with three decoding. Under 30 at "
         "the median means contention (long prefills, more than 3 sessions) or MTP not drafting. Fork stats come from "
         "'Decode completed' log lines (>=150 tokens); exo stats are the exo_generation_tps histogram p50 over the report "
-        "window (all completions, coarse buckets) - see the lane report. Verify with the lane report. (Studio 1 only.)",
+        "window (Qwen4's completions only, coarse buckets) - see the lane report. Verify with the lane report. (Studio 1 only.)",
         "OK",
         "studio-1",
     ),
@@ -154,12 +155,14 @@ R = [
         "studio_llm_aux_not_local",
         "A local aux task is mostly running on cloud",
         '(sum by (task) (hermes_local_lane_task_calls{where="cloud"}) > bool 10) * (sum by (task) (hermes_local_lane_task_calls{where="cloud"}) '
-        '> bool sum by (task) (hermes_local_lane_task_calls{where="local"}))',
+        '> bool sum by (task) (hermes_local_lane_task_calls{where="local"})) '
+        'unless on() (avg_over_time(hermes_lane_probe_exo_guest_loaded{node="studio-1"}[24h]) > 0.25)',
         "12h",
         "warning",
         "A task configured for the local lane ran mostly on cloud",
         "background_review, memory_extraction or session_search is routed to studio-mlx, but over half of its recent calls went to cloud: "
-        "errors on the local call (see studio_llm_server_errors) or a config that points elsewhere.",
+        "errors on the local call (see studio_llm_server_errors) or a config that points elsewhere. Muted when DeepSeek had the Studios for "
+        "more than a quarter of the day: these calls go to the cloud then on purpose.",
         "OK",
     ),
 ]
@@ -197,8 +200,8 @@ def lane_rules():
             f"(1 - max by (node) (max_over_time(hermes_lane_probe_up{sel}[5m]))) unless on(node) "
             f"(max by (node) (max_over_time(hermes_lane_probe_lane_held{sel}[5m])) >= 1)",
             "5m", sev, f"The {pretty} lane (:52600) has had no ready model for 10 minutes and nothing is holding it off",
-            ("The probe has reported no ready model on every poll for 5 minutes (fork: /health model_ready=0; exo: "
-             "/v1/models does not list the pinned model or /state has no resident instance with Ready/Running runners), and "
+            ("The probe has reported no ready model on every poll for 5 minutes (fork: /health model_ready=0; exo: its residency "
+             "controller has stopped, or no model serves and none is being loaded: curl http://192.168.86.77:52600/residency), and "
              "neither a rig hold nor hold-local-llm is set, so this is "
              f"not a game rig and not a manual stop. Hermes falls back to cloud, so nothing is broken for the user. See ~/Library/Logs/"
              f"studio-llm.log on {host}; the watchdog should have restarted it within 5 minutes."
@@ -258,6 +261,23 @@ def lane_rules():
             f"is ready for 4 straight minutes during a hold means a game rig is sharing the GPU with it. Stop it now: ssh {host} "
             "'pkill -f \"mlx_vlm.server.*52600\"; pkill -f \"[-]m exo .*--api-port 52600\"' (a lane server only, never a rig process), then check the guard.",
             "OK", node))
+    # exo loads and unloads its models on request (GET /residency): what its controller could not do, and a pause nobody ended
+    out.append((
+        "studio_residency_gave_up", "exo could not load or unload a model",
+        'max(increase(hermes_lane_probe_exo_residency_alerts_total{node="studio-1"}[15m])) > bool 0',
+        "0s", "warning", "exo's residency controller gave up on something in the last 15 minutes",
+        "A load failed twice (it waits before the next try, up to an hour), a model's process can't be stopped, a model keeps crashing, or the models "
+        "were swapped more than 6 times within an hour (no swap for 15 minutes then). Meanwhile Qwen4 serves if it can, and calls for the other "
+        "model fall back to the cloud. A game on Studio 2 and a model that made room for the other one don't raise this. What happened: "
+        "curl -s http://192.168.86.77:52600/residency (the end of 'log'), or grep 'RESIDENCY ALERT' ~/Library/Logs/studio-llm.log on macstudio-m4-1.",
+        "OK", None))
+    out.append((
+        "studio_residency_paused", "exo's loading of models has been paused for hours",
+        'max(min_over_time(hermes_lane_probe_exo_residency_paused{node="studio-1"}[2h])) > bool 0',
+        "5m", "warning", "Somebody paused exo's residency controller more than 2 hours ago",
+        "While it is paused exo loads and unloads nothing: DeepSeek can't be had, and a model that crashes stays away. If the work is done: "
+        "curl -X POST http://192.168.86.77:52600/residency/resume",
+        "OK", None))
     out.append((
         "studio_lane_broken_fallback", "Hermes delegation fallback config has unusable routes",
         "max(hermes_lane_probe_broken_fallback_warnings_15m) > bool 0",

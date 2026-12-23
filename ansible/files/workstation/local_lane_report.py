@@ -23,7 +23,9 @@ Dual backend (the lane on :52600 is either the mlx_vlm fork or the exo CLUSTER; 
         windowed series is omitted (no fabricated numbers). exo has no HTTP-404 counter, no per-request queue-wait or
         interactive/background split and no TTFT histogram: http_404*, interactive_wait_seconds_6h,
         interactive_requests_6h, background_requests_6h and prefill_big_seconds are omitted on exo (bars NO-DATA) rather
-        than guessed. exo model loads are counted from the 'warming up inference for instance:' log line.
+        than guessed. exo model loads are counted from the 'warming up inference for instance:' log line; in an exo that loads its
+        models on request (GET /residency answers, since 2026-12-23) only models that went down by themselves are counted, and it
+        is "ready" when its controller works and a model serves or is being loaded: one Qwen4 instance is its state of rest.
         New exo-only metrics: tool_parse_failures[_6h], queue_deferrals[_6h] (log 'deferring task' lines); every node
         now also emits backend (0 unknown, 1 fork, 2 exo).
 
@@ -168,8 +170,17 @@ def runner_up(status):
     return isinstance(status, dict) and ("RunnerReady" in status or "RunnerRunning" in status)
 
 
+def exo_residency(ip, port=PORT):
+    """What an exo that loads its models on request says of itself (GET /residency); None for one that doesn't."""
+    status, text = http_get(ip, port, "/residency")
+    said = _json_dict(text) if status == 200 else None
+    return said if said is not None and "resident" in said and "state" in said else None
+
+
 def exo_health(state, ip, port=PORT):
     """Synthesize the fork's /health shape from exo /state + /v1/models for the report's health consumers.
+
+    An exo that loads its models on request is ready when its controller works and a model serves or is being loaded.
 
     Cluster semantics: model_ready requires >=EXO_MIN_INSTANCES (2) ready instances of the pinned model on >=2 distinct
     nodes (nodeToRunner keys; instance ids when node ids are absent).
@@ -208,6 +219,12 @@ def exo_health(state, ip, port=PORT):
     }
     if cluster_ready and not model_listed:
         health["loaded_model"] = EXO_MODEL_ID
+    said = exo_residency(ip, port)
+    if said is not None:
+        busy = said["state"] in ("starting", "moving", "paused")
+        health["model_ready"] = said.get("beatSecondsAgo", 0) <= 60 and (bool(said["resident"]) or busy)
+        health["loaded_model"] = said["models"][said["resident"]]["modelId"] if said["resident"] else f"none ({said['state']})"
+        health["on_request"] = True
     return health
 
 
@@ -242,12 +259,12 @@ def prom_sum(metrics, name, **want_labels):
     return total
 
 
-def prom_hist(metrics, base):
-    """Histogram -> {"buckets": [[le_str, cumulative_count], ...], "count": n, "sum": s} (aggregated over labels)."""
+def prom_hist(metrics, base, **want_labels):
+    """Histogram -> {"buckets": [[le_str, cumulative_count], ...], "count": n, "sum": s} (aggregated over the other labels)."""
     bucket_map = {}
     for labels, val in (metrics.get(base + "_bucket") or []):
         le = labels.get("le")
-        if le is None:
+        if le is None or any(labels.get(k) != v for k, v in want_labels.items()):
             continue
         bucket_map[le] = bucket_map.get(le, 0.0) + val
     buckets = []
@@ -255,8 +272,8 @@ def prom_hist(metrics, base):
         buckets.append([le, count])
     return {
         "buckets": buckets,
-        "count": prom_sum(metrics, base + "_count"),
-        "sum": prom_sum(metrics, base + "_sum"),
+        "count": prom_sum(metrics, base + "_count", **want_labels),
+        "sum": prom_sum(metrics, base + "_sum", **want_labels),
     }
 
 
@@ -297,9 +314,10 @@ def exo_make_snapshot(metrics, now, proc_started_ts=None):
         "requests_total": prom_sum(metrics, "exo_generation_requests_total"),
         "prompt_tokens_total": prom_sum(metrics, "exo_prompt_tokens_total"),
         "generation_tokens_total": prom_sum(metrics, "exo_generation_tokens_total"),
-        "cache_none": prom_sum(metrics, "exo_prefix_cache_hits_total", hit_kind="none"),
-        "cache_partial": prom_sum(metrics, "exo_prefix_cache_hits_total", hit_kind="partial"),
-        "cache_exact": prom_sum(metrics, "exo_prefix_cache_hits_total", hit_kind="exact"),
+        # speeds and cache hits are Qwen4's alone: DeepSeek, loaded on request in the same exo, has other ones (21-31 tok/s is normal there)
+        "cache_none": prom_sum(metrics, "exo_prefix_cache_hits_total", hit_kind="none", model_id=EXO_MODEL_ID),
+        "cache_partial": prom_sum(metrics, "exo_prefix_cache_hits_total", hit_kind="partial", model_id=EXO_MODEL_ID),
+        "cache_exact": prom_sum(metrics, "exo_prefix_cache_hits_total", hit_kind="exact", model_id=EXO_MODEL_ID),
         "error_chunks_total": prom_sum(metrics, "exo_chunk_events_total", kind="ErrorChunk"),
         "tool_parse_failures_total": prom_sum(metrics, "exo_tool_call_parse_failures_total"),
     }
@@ -308,8 +326,8 @@ def exo_make_snapshot(metrics, now, proc_started_ts=None):
         "proc_started_ts": proc_started_ts,
         "scalars": scalars,
         "hists": {
-            "generation_tps": prom_hist(metrics, "exo_generation_tps"),
-            "prompt_tps": prom_hist(metrics, "exo_prompt_tps"),
+            "generation_tps": prom_hist(metrics, "exo_generation_tps", model_id=EXO_MODEL_ID),
+            "prompt_tps": prom_hist(metrics, "exo_prompt_tps", model_id=EXO_MODEL_ID),
         },
     }
 
@@ -580,6 +598,7 @@ def collect(host, ip, hours, now, snapshots=None, port=PORT, shared_http=None):
     n404 = n500 = n503 = loads = req = 0
     n404r = n500r = n503r = loadsr = 0
     exo_loads = exo_loadsr = 0
+    exo_crashes = exo_crashesr = 0
     exo_deferrals = exo_deferrals_r = 0
     exo_launcher_errors = 0
     exo_proc_started_ts = None
@@ -594,6 +613,10 @@ def collect(host, ip, hours, now, snapshots=None, port=PORT, shared_http=None):
             exo_loads += 1
             if t is not None and t >= rs:
                 exo_loadsr += 1
+        if "Residency: went down (" in line:
+            exo_crashes += 1
+            if t is not None and t >= rs:
+                exo_crashesr += 1
         lm = launched_re.match(line)
         if lm:
             lt = _parse_ts(lm.group(1))
@@ -698,6 +721,9 @@ def collect(host, ip, hours, now, snapshots=None, port=PORT, shared_http=None):
         ):
             if isinstance(exo_stats.get(key), (int, float)):
                 exo_stats[key] = int(round(exo_stats[key]))
+        if health.get("on_request"):
+            # Loading and unloading is what it does all day; what nobody asked for is a model that went down by itself
+            exo_loads, exo_loadsr = exo_crashes, exo_crashesr
         exo_stats["loads"] = exo_loads
         exo_stats["loads_6h"] = exo_loadsr
         exo_stats["deferrals"] = exo_deferrals
@@ -789,6 +815,8 @@ def build_bars(P, per_task, lane_tasks, H):
         detail = f"500s={P['n500']} {dict(P['errs'])}"
     bar("no server errors (500s, APC admission, Metal OOM, bad effort)", ok, detail)
     reload_src = "'warming up inference' lines" if exo_mode else "'Loading model' lines"
+    if P["health"].get("on_request"):
+        reload_src = "'Residency: went down' lines"
     bar("no unplanned model reloads", P["loads"] <= 1, f"{P['loads']} {reload_src} in the log tail")
     bar(
         "model loaded and ready",
@@ -972,13 +1000,13 @@ def main(argv=None):
         "http_500_6h": "Fork: HTTP 500 in the last 6 hours. Exo: ErrorChunk events (exo_chunk_events_total{kind=ErrorChunk}) in the last 6 hours.",
         "admission_refused": "Fork: AdmissionMiddleware refusals (HTTP 503 at_capacity) in the report window. Exo: always 0 (exo defers instead of refusing).",
         "admission_refused_6h": "Fork: AdmissionMiddleware refusals in the last 6 hours. Exo: always 0.",
-        "model_reloads_6h": "Model loads in the last 6 hours (fork: 'Loading model' log lines; exo: 'warming up inference for instance' log lines).",
+        "model_reloads_6h": "Model loads in the last 6 hours (fork: 'Loading model' log lines; exo: 'warming up inference for instance' log lines, or, with models on request, those that went down by themselves).",
         "interactive_wait_seconds_6h": "Fork: time a user's streaming request waited for a slot before prefill, last 6 h, by quantile. Not exposed by exo (omitted).",
         "interactive_requests_6h": "Fork: streaming (interactive) requests started in the last 6 hours. Not exposed by exo (omitted).",
         "background_requests_6h": "Fork: non-streaming (background) requests started in the last 6 hours. Not exposed by exo (omitted).",
         "http_404": "Fork: chat requests refused because they named another model. Exo: omitted (not observable).",
         "http_500": "Fork: chat requests that failed with a server error. Exo: ErrorChunk events (failed generations).",
-        "model_reloads": "Model loads in the log tail (fork: 'Loading model'; exo: 'warming up inference for instance').",
+        "model_reloads": "Model loads in the log tail (fork: 'Loading model'; exo: 'warming up inference for instance', or, with models on request, those that went down by themselves).",
         "task_calls": "Hermes aux/agent calls by task and where they were served.",
         "disk_free_gb": "Free disk on the Studio models volume.",
         "swap_used_mb": "Swap in use on the Studio.",

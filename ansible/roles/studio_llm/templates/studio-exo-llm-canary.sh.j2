@@ -1,11 +1,10 @@
 #!/bin/bash
 # {{ ansible_managed }}
 # Liveness + generation canary for the Studio local lane (backend=exo, 2-node cluster).
-#  * health is the launcher --health: master API /state must show the pinned model with the expected ready instances on
-#    distinct nodes and /v1/models must list it (on the worker the local exo process must also be alive). /v1/models alone
-#    proves only that the API process is up: exo answers it before the model is loaded.
+#  * health is the launcher --health: exo's residency controller works, and a model serves or is being loaded. Which one is no concern of this script
 #  * a GENERATION probe queues behind live work and can time out on a healthy server, so it only runs when the lane
-#    has been idle for IDLE_SECS. On the worker it targets the master API (the worker has --no-api).
+#    has been idle for IDLE_SECS. It asks for Qwen4 under the name that never loads or unloads anything, and doesn't count as use: with DeepSeek
+#    loaded the answer is an instant 503, which is as healthy as an answer
 export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 LOG="{{ studio_llm_log }}"
 IDLE_SECS=${IDLE_SECS:-{{ studio_llm_canary_idle_secs }}}
@@ -26,7 +25,7 @@ fi
 # held for a rig: not an outage, and exiting 0 keeps the watchdog from launching anything (the guard clears the hold)
 [ -f "{{ studio_llm_state_dir }}/rig-hold" ] && exit 0
 {% endif %}
-# held (a DeepSeek window, or somebody's own hold): Qwen4 is away on purpose, and nothing may start it. The window guard ends a window
+# switched off by hand or by Ansible: nothing may start it
 [ -f "{{ studio_llm_state_dir }}/hold-local-llm" ] && exit 0
 if ! hout=$(/bin/bash "$LAUNCHER" --health 2>&1); then
   echo "$(date '+%F %T') canary: lane not healthy: $hout" >>"$LOG"
@@ -35,7 +34,7 @@ fi
 
 # exo logs one transition per busy/idle edge: "runner running" when a batch starts, "runner ready" when it drains
 # (loguru colorize=True wraps messages in ANSI codes, so match the text without an end anchor).
-last=$(grep -aE '\] runner (running|ready)' "$LOG" | tail -1)
+last=$(grep -aE 'runner (running|ready)' "$LOG" | tail -1)
 if [ -n "$last" ]; then
   case "$last" in
     *'runner running'*) exit 0 ;;   # a request is in flight: liveness was enough
@@ -49,15 +48,24 @@ if [ -n "$last" ]; then
 fi
 
 TOK=$(/usr/bin/python3 - <<'PY' 2>/dev/null
-import json, urllib.request
+import json, urllib.error, urllib.request
 r = urllib.request.Request("{{ (studio_llm_exo_master_api if studio_llm_exo_role == 'worker' else 'http://127.0.0.1:' ~ studio_llm_port) }}/v1/chat/completions",
-    data=json.dumps({"model": "{{ studio_llm_exo_model_id }}",
+    data=json.dumps({"model": "{{ studio_llm_exo_if_loaded_alias }}",
                      "messages": [{"role": "user", "content": "Say OK"}],
                      "max_tokens": 2, "temperature": 0, "reasoning_effort": "none",
                      "service_tier": "flex"}).encode(),   # flex: its entry in the prefix cache goes before anybody's conversation
     headers={"Content-Type": "application/json", "X-MLX-Class": "background"})   # a probe, never a person
-with urllib.request.urlopen(r, timeout=120) as x:
-    d = json.loads(x.read())
+try:
+    with urllib.request.urlopen(r, timeout=120) as x:
+        d = json.loads(x.read())
+except urllib.error.HTTPError as e:
+    if e.code == 503 and json.loads(e.read())["error"].get("reason") == "not_loaded":
+        print("(Qwen4 isn't loaded now)")
+        raise SystemExit(0)
+    if e.code == 404:       # this script is there already and exo wasn't restarted yet: the build before doesn't know the name
+        print("(not asked)")
+        raise SystemExit(0)
+    raise
 print((d["choices"][0]["message"].get("content") or "").strip()[:16])
 PY
 )
