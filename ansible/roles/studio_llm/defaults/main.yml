@@ -45,15 +45,19 @@ studio_llm_model_min_free_gb: 80           # refuse to download unless this much
 studio_llm_drafter_path: "{{ studio_llm_models_dir }}/qwen4-35b-a3b-oQ8e-mtp-drafter"
 
 # --- exo backend (studio_llm_backend: exo) ---
-# qwen4-full checkout on the Studio (branch qwen4-full; tools_qwen4/run_single_node.sh is the reference recipe).
+# The build the lane runs has a directory of its own, the same on both Studios: exo integrate/upstream-20261222 (the 2026-12 upstream merge) with its
+# mlx-lm, a venv with the compiled mlx, and the dashboard. The DeepSeek lane doesn't use it: that one stays on ~/repos/exo.
+# The build before it is still on both Studios. These three lines pointed at it (venv and dashboard were the DeepSeek lane's), so taking this change
+# back is the rollback. Nodes of different builds don't form a cluster: both Studios have to change, and restart, together.
+#   studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-qwen4-mtp"
+#   studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo"
+#   studio_llm_exo_dashboard_dir: "repos/exo/dashboard/build"
+studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-next"            # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm
+studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo-next"       # venv and dashboard
+studio_llm_exo_python: "{{ studio_llm_exo_live_checkout }}/.venv/bin/python"
+studio_llm_exo_dashboard_dir: "repos/exo-next/dashboard/build"         # EXO_DASHBOARD_DIR (relative to the Studio home)
 # The model is the ORIGINAL weights directory (.REAL), not the fork's ple-view symlink:
 # ModelId("mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL").normalize() == mlx-community--Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL.
-# The live ~/repos/exo tree supplies the compiled venv (mlx / exo_rs) and the dashboard build; the checkout supplies the
-# Python sources (PYTHONPATH=<checkout>/src:<checkout>/mlx-lm), exactly as tools_qwen4/run_single_node.sh does.
-studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-qwen4-mtp"
-studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo"
-studio_llm_exo_python: "{{ studio_llm_exo_live_checkout }}/.venv/bin/python"
-studio_llm_exo_dashboard_dir: "repos/exo/dashboard/build"              # EXO_DASHBOARD_DIR (relative to the Studio home)
 # Since 2026-12-22 the served folder is the abliterated (refusals removed) weights of
 # mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp @ 9a20bd4c with the stock repo's tokenizer and
 # config files (encoding_qwen4.py, tokenization_qwen4.py, tiktoken.model): exo's Qwen4 loader needs them and the

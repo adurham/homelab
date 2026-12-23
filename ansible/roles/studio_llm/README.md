@@ -9,7 +9,7 @@ plus the watchdog canary, the rig-first guard (Studio 2), the LAN route guard an
 | value | server | model id | notes |
 |---|---|---|---|
 | `fork` (default) | `mlx_vlm.server` from the pinned `adurham/mlx-vlm` release (`v0.8.3+adurham.9`) + MTP drafter | `/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` | existing path; all fork templates render byte-for-byte as before |
-| `exo` | ONE 2-node exo **cluster** from `~/repos/exo-qwen4-mtp` (no MTP) using `~/repos/exo/.venv/bin/python` + `PYTHONPATH=<checkout>/src:<checkout>/mlx-lm` | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL` (weights dir `~/.exo/models/mlx-community--Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`) | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
+| `exo` | ONE 2-node exo **cluster** from `~/repos/exo-next` (no MTP), with that directory's own venv + `PYTHONPATH=<checkout>/src:<checkout>/mlx-lm` | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL` (weights dir `~/.exo/models/mlx-community--Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`) | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
 
 Common to both: `~/bin/studio-llm-start.sh` (cron self-ssh start), lock `~/.exo/studio-llm.lock`, hold
 `~/.exo/hold-local-llm`, log `~/Library/Logs/studio-llm.log`, other-lane guard on ports 52415/52416, wired limit,
@@ -26,8 +26,9 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
 
 * Namespace is cluster-wide `QWEN4_HOME` (was `QWEN4_HOME_S1`/`QWEN4_HOME_S2` per Studio), disjoint from the DeepSeek
   cluster lane (`:52415` API / `:52414` zenoh / `:52413` discovery).
-* The worker keeps `--api-port 52600` in argv (with `--no-api`, so no server listens there) so every existing `pgrep`
-  pattern (`[-]m exo .*--api-port 52600`), `--stop`, rig guard and dsv41 quiesce still matches it.
+* The worker keeps `--api-port 52600` in argv. With `--no-api` it has no public API there, only the cluster's own routes: the
+  master's API sends it the requests for its model on that port, over Tailscale. `--stop`, the rig guard and the dsv41
+  quiesce find both nodes by the same `pgrep` pattern (`[-]m exo .*--api-port 52600`).
 * **Discovery MUST use the Tailscale IPs, not the LAN IPs.** macOS 26/27 TCC blocks local-subnet traffic from
   nohup/detached processes; LAN discovery produced split-brain (both nodes elected themselves master,
   `nodeIdentities=1`). With Tailscale IPs `/state` shows `nodeIdentities=2` within ~15 s.
@@ -53,10 +54,10 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
 
 ### Switching to exo cluster (prepared, not applied by default)
 
-1. Preflight on each Studio (the role checks these before templating): `~/repos/exo-qwen4-mtp` checkout with `src/exo`,
+1. Preflight on each Studio (the role checks these before templating): `~/repos/exo-next` checkout with `src/exo`,
    `mlx-lm/mlx_lm` and the Qwen4 card; weights at
-   `~/.exo/models/mlx-community--Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`; `~/repos/exo/.venv/bin/python`;
-   `~/repos/exo/dashboard/build/index.html`.
+   `~/.exo/models/mlx-community--Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`; `~/repos/exo-next/.venv/bin/python`;
+   `~/repos/exo-next/dashboard/build/index.html`.
 2. Converge (never restarts by itself): `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_backend=exo`
    (the read-only verify fails on drift while the old lane is live: that is the "restart needed" signal).
 3. Restart in a quiet window: `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_backend=exo
