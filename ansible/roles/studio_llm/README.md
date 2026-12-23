@@ -42,6 +42,12 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
 * Cold start works in EITHER order (worker first then master, or both concurrently): the worker beacon retries forever;
   the worker launcher waits (bounded by `studio_llm_exo_ready_timeout`) for the master API to show the ready cluster,
   and if that wait times out its exo process stays up so the watchdog re-attaches once the master is ready.
+* Prefix cache: the master places every instance with `maxPrefixSessions` = `studio_llm_exo_max_prefix_sessions`
+  (default 8 finished prompts per Studio, 0 = no limit). The least recently used goes first, and before all others the
+  watchdog's health check, which asks for `service_tier: flex`. An instance keeps the limit it was placed with until it
+  is placed again. Read it with
+  `curl -s http://192.168.86.77:52600/state | jq '.instances[][].maxPrefixSessions'`; the master's launcher logs it too
+  (`instances READY: ... max_prefix_sessions=8,8`).
 * Stamp `~/llm/run/stamp.json` records `role`, `cluster`, `namespace`, `peers` (verify-exo checks them plus the env
   and command-line flags per role).
 

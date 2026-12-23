@@ -51,7 +51,8 @@ import json, urllib.request
 r = urllib.request.Request("{{ (studio_llm_exo_master_api if studio_llm_exo_role == 'worker' else 'http://127.0.0.1:' ~ studio_llm_port) }}/v1/chat/completions",
     data=json.dumps({"model": "{{ studio_llm_exo_model_id }}",
                      "messages": [{"role": "user", "content": "Say OK"}],
-                     "max_tokens": 2, "temperature": 0, "reasoning_effort": "none"}).encode(),
+                     "max_tokens": 2, "temperature": 0, "reasoning_effort": "none",
+                     "service_tier": "flex"}).encode(),   # flex: its entry in the prefix cache goes before anybody's conversation
     headers={"Content-Type": "application/json", "X-MLX-Class": "background"})   # a probe, never a person
 with urllib.request.urlopen(r, timeout=120) as x:
     d = json.loads(x.read())

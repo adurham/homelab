@@ -24,7 +24,7 @@
 #
 # Env overrides (for tests; production uses the rendered defaults):
 #   API_PORT, ZENOH_PORT, DISCOVERY_PORT, EXO_NAMESPACE, EXO_ROLE, EXO_DISCOVERY_UNICAST_PEERS, EXO_MASTER_API,
-#   EXO_CLUSTER, EXO_EXPECTED_INSTANCES, EXO_EXPECTED_NODES, EXO_DIR, LIVE_EXO_DIR, EXO_PY, EXO_MODEL_DIR,
+#   EXO_CLUSTER, EXO_EXPECTED_INSTANCES, EXO_EXPECTED_NODES, EXO_MAX_PREFIX_SESSIONS, EXO_DIR, LIVE_EXO_DIR, EXO_PY, EXO_MODEL_DIR,
 #   QWEN4_MODEL_ID, EXO_CARD, EXO_DASHBOARD_DIR, EXO_LOG, EXO_PID_FILE, READY_TIMEOUT, DRY_RUN, DRY_RUN_VERIFY_IMPORT
 #
 # Serving env exported to the exo process (rendered from studio_llm_exo_env_all; defaults in roles/studio_llm/defaults):
@@ -47,6 +47,9 @@
 #   EXO_MAX_CONCURRENT_REQUESTS={{ studio_llm_exo_max_concurrent }}  slots (measured: 3 streams 101 tok/s, 6 streams 143 tok/s)
 #   PYTHONPATH={{ studio_llm_exo_checkout }}/src:{{ studio_llm_exo_checkout }}/mlx-lm
 #   EXO_DASHBOARD_DIR={{ studio_llm_exo_dashboard_dir }}
+#
+# Set on every instance the master places (it is not an environment variable of exo's):
+#   maxPrefixSessions={{ studio_llm_exo_max_prefix_sessions }}            finished prompts each runner keeps in its prefix cache (0 = no limit)
 #
 # Guards (same conventions as studio-llm.sh so the watchdog, dsv-mode quiesce/restore and the broker keep working):
 #  * single-flight lock: {{ studio_llm_state_dir }}/studio-llm.lock (a lock whose owner pid is gone is stale)
@@ -99,6 +102,7 @@ case "$ROLE" in
 esac
 EXPECTED_INSTANCES="${EXO_EXPECTED_INSTANCES:-$DEFAULT_INSTANCES}"
 EXPECTED_NODES="${EXO_EXPECTED_NODES:-$DEFAULT_NODES}"
+MAX_PREFIX_SESSIONS="${EXO_MAX_PREFIX_SESSIONS:-{{ studio_llm_exo_max_prefix_sessions | int }}}"
 
 export PYTHONPATH="$EXO_DIR/src:$EXO_DIR/mlx-lm${PYTHONPATH:+:$PYTHONPATH}"
 export EXO_DASHBOARD_DIR="$DASHBOARD_DIR"
@@ -366,7 +370,7 @@ print_plan() {
   say "PY=$PY"
   say "MODEL_ID=$MODEL_ID  (dir: $MODEL_DIR)"
   say "CARD=$CARD"
-  say "role=$ROLE cluster=$CLUSTER namespace=$NS peers=${PEERS:-none} expected_instances=$EXPECTED_INSTANCES expected_nodes=$EXPECTED_NODES"
+  say "role=$ROLE cluster=$CLUSTER namespace=$NS peers=${PEERS:-none} expected_instances=$EXPECTED_INSTANCES expected_nodes=$EXPECTED_NODES max_prefix_sessions=$MAX_PREFIX_SESSIONS"
   say "api=$API  master_api=$MASTER_API  zenoh=$ZENOH_PORT  discovery=$DISCOVERY_PORT"
   say "dashboard_dir=$DASHBOARD_DIR  log=$LOG  state=$STATE  timeout=${READY_TIMEOUT}s"
   say "command: $cmd"
@@ -492,7 +496,7 @@ fi
 # stamp: what this process was started from, so the read-only verify can compare it with the desired state
 mkdir -p "{{ studio_llm_dir }}/run"
 cat >"$STAMP" <<STAMP
-{"started":"$(date '+%F %T')","backend":"exo","role":"$ROLE","cluster":"$CLUSTER","namespace":"$NS","peers":"$PEERS","model_id":"$MODEL_ID","model_dir":"$MODEL_DIR","exo_git":"$(git -C "$EXO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)","env_sha":"{{ studio_llm_exo_env_sha }}","max_concurrent":{{ studio_llm_exo_max_concurrent }},"api_port":$PORT,"zenoh_port":$ZENOH_PORT,"discovery_port":$DISCOVERY_PORT}
+{"started":"$(date '+%F %T')","backend":"exo","role":"$ROLE","cluster":"$CLUSTER","namespace":"$NS","peers":"$PEERS","model_id":"$MODEL_ID","model_dir":"$MODEL_DIR","exo_git":"$(git -C "$EXO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)","env_sha":"{{ studio_llm_exo_env_sha }}","max_concurrent":{{ studio_llm_exo_max_concurrent }},"max_prefix_sessions":$MAX_PREFIX_SESSIONS,"api_port":$PORT,"zenoh_port":$ZENOH_PORT,"discovery_port":$DISCOVERY_PORT}
 STAMP
 
 EXO_PID=0
@@ -627,7 +631,7 @@ else:
 PY
 else
   # Master (or legacy single-node): wait for the cluster nodes, place one instance per distinct node, wait Ready.
-  "$PY_STD" - "$PORT" "$MODEL_ID" "$READY_TIMEOUT" "$EXO_PID" "$EXPECTED_INSTANCES" "$EXPECTED_NODES" "$PEERS" <<'PY' 2>&1 | while IFS= read -r _line; do log "$_line"; done
+  "$PY_STD" - "$PORT" "$MODEL_ID" "$READY_TIMEOUT" "$EXO_PID" "$EXPECTED_INSTANCES" "$EXPECTED_NODES" "$PEERS" "$MAX_PREFIX_SESSIONS" <<'PY' 2>&1 | while IFS= read -r _line; do log "$_line"; done
 import json
 import os
 import sys
@@ -636,8 +640,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-port, model_id, timeout, exo_pid, expect_instances, expect_nodes, peers = (
-    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]), sys.argv[7])
+port, model_id, timeout, exo_pid, expect_instances, expect_nodes, peers, max_prefix_sessions = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]), sys.argv[7],
+    int(sys.argv[8]))
 base = "http://127.0.0.1:%s" % port
 deadline = time.time() + timeout
 
@@ -681,18 +686,18 @@ def get_json(path, req_timeout=5):
         return None
 
 
-def inst_info(inst):
+def inst_body(inst):
     if not isinstance(inst, dict):
-        return None, [], set()
-    body = None
+        return None
     for k in ("MlxRingInstance", "MlxJacclInstance"):
-        b = inst.get(k)
-        if isinstance(b, dict):
-            body = b
-            break
-    if body is None and isinstance(inst.get("shardAssignments"), dict):
-        body = inst
-    if not isinstance(body, dict):
+        if isinstance(inst.get(k), dict):
+            return inst[k]
+    return inst if isinstance(inst.get("shardAssignments"), dict) else None
+
+
+def inst_info(inst):
+    body = inst_body(inst)
+    if body is None:
         return None, [], set()
     sa = body.get("shardAssignments") or {}
     node_map = sa.get("nodeToRunner")
@@ -736,7 +741,8 @@ def model_rows(st):
                 failed = str((status.get("RunnerFailed") or {}).get("errorMessage") or "runner failed")
                 break
         rows.append({"id": str(iid), "runners": rids, "nodes": nodes or {"inst:%s" % iid},
-                     "ready": ready, "failed": failed})
+                     "ready": ready, "failed": failed,
+                     "max_prefix_sessions": (inst_body(inst) or {}).get("maxPrefixSessions")})
     return rows
 
 
@@ -810,8 +816,10 @@ while time.time() < deadline:
     if len(keep) == expect_instances:
         distinct = len({n for r in keep for n in r["nodes"]})
         if all(r["ready"] for r in keep) and distinct >= expect_nodes:
-            out("instances READY: ready=%d/%d distinct_nodes=%d cluster_nodes=%d"
-                % (sum(1 for r in keep if r["ready"]), expect_instances, distinct, cluster_node_count(st)))
+            # The limit each instance has, read back from exo: one placed before the limit changed keeps its old one
+            out("instances READY: ready=%d/%d distinct_nodes=%d cluster_nodes=%d max_prefix_sessions=%s"
+                % (sum(1 for r in keep if r["ready"]), expect_instances, distinct, cluster_node_count(st),
+                   ",".join(str(r["max_prefix_sessions"]) for r in keep)))
             break
         time.sleep(2)
         continue
@@ -849,6 +857,9 @@ while time.time() < deadline:
             % (sorted(used & p_nodes), sorted(used)))
         time.sleep(2)
         continue
+    body = inst_body(placement)
+    if max_prefix_sessions > 0 and body is not None:
+        body["maxPrefixSessions"] = max_prefix_sessions  # the placement leaves it null: no limit
     before = {r["id"] for r in rows}
     ccode, craw = request("POST", "/instance", body=json.dumps({"instance": placement}), req_timeout=30)
     if 200 <= ccode < 300:

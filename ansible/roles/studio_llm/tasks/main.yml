@@ -442,7 +442,8 @@
     want = {"backend": "exo", "role": "{{ studio_llm_exo_role }}", "cluster": "{{ studio_llm_exo_namespace }}",
             "namespace": "{{ studio_llm_exo_namespace }}", "peers": "{{ studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] }}",
             "model_id": "{{ studio_llm_exo_model_id }}", "env_sha": "{{ studio_llm_exo_env_sha }}",
-            "max_concurrent": {{ studio_llm_exo_max_concurrent }}, "exo_git": "{{ studio_llm_exo_git.stdout | default('') | trim }}"}
+            "max_concurrent": {{ studio_llm_exo_max_concurrent }}, "max_prefix_sessions": {{ studio_llm_exo_max_prefix_sessions | int }},
+            "exo_git": "{{ studio_llm_exo_git.stdout | default('') | trim }}"}
     bad = [k for k, v in want.items() if s.get(k) != v]
     print("match" if not bad else "drift:" + ",".join(bad))
     PY
