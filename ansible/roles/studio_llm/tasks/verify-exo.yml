@@ -114,13 +114,13 @@
       changed_when: false
       failed_when: studio_llm_wired.stdout | int != studio_llm_wired_limit_mb | int
 
-    # 1 for as long as exo runs (the launcher says why). Both rules: it is set back to 0 when exo stops
+    # 1 for as long as exo runs (the launcher says why). Both rules: it is set back to 0 when exo stops. (sudo writes a backslash before the =, for which
+    # the dot stands: Ansible takes one out of a shell command itself)
     - name: GPU memory stays wired while exo runs, and both values can be set without a password
       ansible.builtin.shell: |
         rules=$(sudo -n -l)
         for v in 0 1; do
-          # sudo puts one backslash before the =
-          [[ "$rules" == *'iogpu.disable_wired_collector\='$v* ]] || { echo "no NOPASSWD rule for iogpu.disable_wired_collector=$v"; exit 1; }
+          grep -q "iogpu.disable_wired_collector.=$v" <<<"$rules" || { echo "no NOPASSWD rule for iogpu.disable_wired_collector=$v"; exit 1; }
         done
         [ "$(/usr/sbin/sysctl -n iogpu.disable_wired_collector)" = 1 ] || { echo "iogpu.disable_wired_collector is not 1"; exit 1; }
       args:
