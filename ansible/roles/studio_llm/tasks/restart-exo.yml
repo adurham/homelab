@@ -40,7 +40,7 @@
 
 - name: Wait for ready
   ansible.builtin.shell: |
-    for i in $(seq 1 200); do
+    for i in $(seq 1 100); do       # 5 minutes; the lane's starts have taken 22 to 37 s
       if out=$(/bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --health 2>&1); then echo "$out"; exit 0; fi
       sleep 3
     done
