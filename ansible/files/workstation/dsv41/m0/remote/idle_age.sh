@@ -7,7 +7,11 @@
 LOG=${STUDIO_LLM_LOG:-/Users/adam.durham/Library/Logs/studio-llm.log}
 [ -f "$LOG" ] || { echo 99999; exit 0; }
 fork_line=$(grep -a 'Request completed' "$LOG" 2>/dev/null | tail -1)
-exo_line=$(grep -aE '\] runner (running|ready)' "$LOG" 2>/dev/null | tail -1)
+# exo colours its log, so ANSI codes sit between '] ' and the message. The message must end the line: the master also
+# logs request contents, and a chat that merely mentions these words is not a runner transition.
+esc=$(printf '\033')
+ansi="(${esc}\[[0-9;]*m)*"
+exo_line=$(grep -aE "\] ${ansi}runner (running|ready)${ansi}\$" "$LOG" 2>/dev/null | tail -1)
 
 ts_of() {
   printf '%s' "$1" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}' | head -1

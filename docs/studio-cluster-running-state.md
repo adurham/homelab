@@ -47,5 +47,6 @@ deploy points the lane at `exo-next` again.
 - The DeepSeek lane still runs the old build. A DeepSeek window has not been tried on the real
   Studios since the switch.
 - Studio 1 now passes requests to Studio 2 over Tailscale; the Studios' node keys have an expiry date.
-- Not fixed, older than this change: `m0/idle_age.sh` never matches exo's coloured log lines, so
-  opening a DeepSeek window stops the home lane without waiting for running chats.
+- Fixed 2026-12-23: `m0/remote/idle_age.sh` never matched exo's coloured log lines, so opening a DeepSeek
+  window stopped the home lane without waiting for running chats. It now waits for 90 s of quiet, 8 minutes
+  at most. The serve canary has the same pattern and is left as it is: it only costs a 2-token probe.
