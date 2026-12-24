@@ -1375,7 +1375,7 @@ groups:
         for: 5m
         annotations:
           summary: Qwen4 has run whole on Studio 1 for more than 10 hours, with Studio 2 in the cluster and no DeepSeek loaded
-          description: 'It should be split over both by then (after 8 h a pause of 30 s is enough for that), for the memory and the longer context. It serves meanwhile. Why not: curl -s http://192.168.86.77:52600/residency | jq .homeForm: byHand (somebody set the form: curl -X POST http://192.168.86.77:52600/residency/form/auto), splitProblem (the Thunderbolt cable, or memory on Studio 2), splitFailures (loads that failed; ''log'' in the same answer says how).'
+          description: 'It should be split over both by then (that takes ten quiet minutes, and five after four hours), for the memory and the longer context. It serves meanwhile. Why not: curl -s http://192.168.86.77:52600/residency | jq .homeForm: byHand (somebody set the form: curl -X POST http://192.168.86.77:52600/residency/form/auto), splitProblem (the Thunderbolt cable, or memory on Studio 2), splitFailures (loads that failed; ''log'' in the same answer says how).'
         labels:
           severity: warning
           lane: studio-llm

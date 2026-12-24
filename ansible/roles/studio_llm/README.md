@@ -66,7 +66,7 @@ Qwen4 always runs whole, and gets a second copy on Studio 2 while four or more r
 | more than 6 swaps within an hour | DeepSeek calls get a 503 for 15 min, and an alert; Qwen4 stays |
 | a call for `qwen4-if-loaded`, or with `service_tier: flex` | served if Qwen4 is loaded, 503 at once if not; loads, unloads and keeps nothing |
 | a game on Studio 2 | whatever is loaded loses its half there; Qwen4 is loaded whole on Studio 1 within a minute, DeepSeek calls are 503 until the Studio is back. A request whose prompt was still being read starts again by itself, an answer being written ends with an error |
-| Studio 2 is back | Qwen4 is split again once nobody has used it for 10 min; the longer that takes, the shorter a pause will do (30 s after 8 h). It loses its cached prompts, so it waits for a long pause. Requests that come meanwhile (about 30 s) are held |
+| Studio 2 is back | Qwen4 is split again once nobody has used it for 10 min, or for 5 if that has taken four hours. It loses its cached prompts, so it waits for a long pause. Requests that come meanwhile (about 30 s) are held |
 | the cable is out | the same as a game, once nothing has been answered for 2 min |
 
     curl -s http://192.168.86.77:52600/residency | jq     # what is loaded, in which form (homeForm), what is happening and why, the last transitions
