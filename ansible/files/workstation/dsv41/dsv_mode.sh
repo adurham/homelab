@@ -134,6 +134,10 @@ take_lock() { exec 8> "$STATE/lock"; flock -n 8 || die "another dsv-mode command
 
 cmd_status() {
   local lm since idle q1 q2 mx
+  if exo_decides; then   # one Qwen4 is the state of rest there, which the count of two below would call down
+    curl -s -m 5 "http://$S1_IP:52600/residency" | jq -r '"now: exo decides (\(.state)). Loaded: \(if .resident == "home" then "Qwen4 x\(.models.home.instances | length)" elif .resident == "guest" then "DeepSeek" else .resident // "nothing" end). Alerts: \(.alerts)"'
+    return
+  fi
   lm=$(live_mode); since=$(state_field since)
   q1=$(q4_up 1); q2=$(q4_up 2)
   echo "now: $lm   (state file: $(state_field mode) since ${since:-?})"
