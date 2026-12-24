@@ -192,7 +192,9 @@ unchanged.
   (`studio-1`: `100.66.38.13:52613`, `studio-2`: `100.91.246.26:52613`), from inventory
   `studio_llm_exo_tailscale_ip` / `studio_llm_exo_peer_tailscale_ip`. macOS 26/27 TCC blocks local-subnet traffic from
   nohup/detached processes: LAN IPs produced split-brain (both nodes elected themselves master, `nodeIdentities=1`);
-  Tailscale IPs give `nodeIdentities=2` in ~15 s. Never put the LAN IPs in the peer var.
+  Tailscale IPs give `nodeIdentities=2` in ~15 s. Never put the LAN IPs in the peer var. Since the build with
+  `EXO_LINK_PATHS` this only finds the other Studio; what they talk over is the cable, then the LAN, then Tailscale (the
+  role's README, "The link between the two").
 * **Readiness / health**: master launcher waits for 2 nodes (`/state` nodeIdentities/topology), places the two distinct
   instances, waits both runners Ready/Running, verifies `/v1/models`, and `--health` prints
   `ready: model=<id> instances=2 runners=2 cluster_nodes=2` only when the master API has the model listed and 2 ready

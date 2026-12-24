@@ -20,6 +20,7 @@ all:
           studio_llm_exo_role: master               # exo backend cluster: master runs the single API on :52600 and places both instances
           studio_llm_exo_tailscale_ip: 100.91.246.26
           studio_llm_exo_peer_tailscale_ip: 100.66.38.13
+          studio_llm_exo_link_addresses: ["thunderbolt=192.168.201.1", "lan=192.168.86.77", "tailscale=100.91.246.26"]     # by the names in studio_llm_exo_link_paths
         studio-2:
           ansible_host: 100.66.38.13
           studio_llm_enabled: true
@@ -30,3 +31,4 @@ all:
           studio_llm_exo_role: worker               # exo backend cluster: worker runs --no-api and joins the QWEN4_HOME cluster
           studio_llm_exo_tailscale_ip: 100.66.38.13
           studio_llm_exo_peer_tailscale_ip: 100.91.246.26
+          studio_llm_exo_link_addresses: ["thunderbolt=192.168.201.2", "lan=192.168.86.27", "tailscale=100.66.38.13"]

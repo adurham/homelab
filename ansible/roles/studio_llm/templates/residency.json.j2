@@ -38,5 +38,7 @@
     "no_progress_s": 120,
     "load_max_s": 420
   },
-  "home_full_at": {{ studio_llm_exo_full_at | int }}
+  "home_full_at": {{ studio_llm_exo_full_at | int }}{% if studio_llm_exo_link_paths %},
+  "timers": {"node_away_s": {{ studio_llm_exo_node_away_secs | int }}}{% endif %}
+
 }

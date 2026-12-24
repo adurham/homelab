@@ -183,6 +183,7 @@
         msg: >-
           OK: (exo cluster role={{ studio_llm_exo_role }}, namespace={{ studio_llm_exo_namespace }},
           peers={{ studio_llm_exo_env_all['EXO_DISCOVERY_UNICAST_PEERS'] }}), {{ studio_llm_health.stdout }},
+          the Studios are linked over {{ studio_llm_residency.json.links | default([]) | map(attribute='over') | map('default', 'nothing', true) | join(', ') or 'nothing' }},
           wired limit {{ studio_llm_wired.stdout }}, other-model request refused,
           {{ '17*23 answered' if studio_llm_gen.status == 200 else 'Qwen4 not loaded now' }}, {{ studio_llm_free_after.stdout }} GB free.
 

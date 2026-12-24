@@ -33,6 +33,8 @@
 #   EXO_ZENOH_NAMESPACE=<namespace>  ONE cluster namespace ({{ studio_llm_exo_namespace }}), same on both nodes
 #   EXO_DISCOVERY_UNICAST_PEERS      the OTHER node's Tailscale IP:{{ studio_llm_exo_discovery_port }} (empty only for role=single)
 #   EXO_DISCOVERY_PEERS=""
+#   EXO_LINK_PATHS, _PEERS           the networks between the two exos, best first ({{ studio_llm_exo_link_paths | map('regex_replace', '=.*', '') | join(', ') or 'off' }}), and both Studios' addresses on them:
+#                                    the link goes over to another when one fails, and waits out a drop of all for EXO_LINK_GRACE_SECONDS={{ studio_llm_exo_link_grace_secs }}
 #   EXO_PRIORITY_QUEUE=1             class-aware queue + reserves (X-MLX-Class: interactive|normal|background)
 #   EXO_INTERACTIVE_RESERVE=1        slots background rows may not take
 #   EXO_SHORT_RESERVE=1              slots long background rows may not take
@@ -50,7 +52,8 @@
 #                                    start without
 #   EXO_STABLE_RANK_ORDER=1, EXO_JACCL_COORD_IP_PREFIX={{ studio_llm_exo_thunderbolt_prefix }}     for a model on both Studios, see below
 #   EXO_MAX_CONCURRENT_REQUESTS={{ studio_llm_exo_max_concurrent }}  slots (measured: 3 streams 101 tok/s, 6 streams 143 tok/s); {{ studio_llm_exo_max_concurrent_split }} for a split Qwen4
-#   PYTHONPATH={{ studio_llm_exo_checkout }}/src:{{ studio_llm_exo_checkout }}/mlx-lm
+#   PYTHONPATH={{ studio_llm_exo_checkout }}/src:{{ studio_llm_exo_checkout }}/mlx-lm:{{ studio_llm_exo_checkout }}/target/site
+#                                    the last one is this build's own exo_rs, which the role builds; the venv has that of the build before
 #   EXO_DASHBOARD_DIR={{ studio_llm_exo_dashboard_dir }}
 #
 # What DeepSeek needs from its runners' environment is in EXO_RUNNER_ENV_DIR and reaches no other model's runner. The two halves of a model talk over
@@ -100,7 +103,7 @@ PY_STD=/usr/bin/python3
 MAX_PREFIX_SESSIONS="{{ studio_llm_exo_max_prefix_sessions | int }}"
 RESIDENCY="${EXO_RESIDENCY_CONFIG:-{{ studio_llm_exo_residency_file }}}"
 
-export PYTHONPATH="$EXO_DIR/src:$EXO_DIR/mlx-lm${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$EXO_DIR/src:$EXO_DIR/mlx-lm:$EXO_DIR/target/site${PYTHONPATH:+:$PYTHONPATH}"
 export EXO_DASHBOARD_DIR="$DASHBOARD_DIR"
 export EXO_ZENOH_NAMESPACE="$NS"
 {% for k, v in studio_llm_exo_env_all | dictsort %}
@@ -332,6 +335,7 @@ preflight() {
   fi
   if [ "$DRY_RUN" != 1 ] || [ "${DRY_RUN_VERIFY_IMPORT:-0}" = 1 ]; then
     if ! "$PY" - "$EXO_DIR" <<'PY'
+import os
 import sys
 
 exo_dir = sys.argv[1]
@@ -345,6 +349,11 @@ if not mlx_lm.__file__.startswith(exo_dir):
 from exo.shared.residency_config import residency_config
 
 residency_config()  # exo would stop at a file with a mistake in it: say so before anything is started
+if os.environ.get("EXO_LINK_PATHS"):
+    import exo_rs
+
+    if not hasattr(exo_rs, "NodeLink"):
+        raise SystemExit("exo_rs (%s) is an older build's, without the link between the Studios: the role builds this one's into target/site" % exo_rs.__file__)
 PY
     then
       die "preflight: import check failed (PYTHONPATH=$PYTHONPATH)"

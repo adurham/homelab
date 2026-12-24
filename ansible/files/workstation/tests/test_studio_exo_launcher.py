@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -213,6 +214,8 @@ class Studio:
             / "src/exo/shared/residency_config.py": "import json, os\ndef residency_config(): return json.load(open(os.environ['EXO_RESIDENCY_CONFIG']))['home']\n",
             # As in a checkout that was never built: what it imports isn't there
             exo / "mlx-lm/mlx_lm/__init__.py": "from ._version import __version__\n",
+            # Built by the role
+            exo / "target/site/exo_rs/__init__.py": "class NodeLink: pass\n",
             exo / f"resources/inference_model_cards/{QWEN4.replace('/', '--')}.toml": "",
             self.home / f".exo/models/{QWEN4.replace('/', '--')}/model.safetensors.index.json": "{}",
             self.home / "repos/exo-next/dashboard/build/index.html": "",
@@ -332,6 +335,57 @@ def test_both_studios_get_the_same_residency_file_with_every_setting_said(render
     assert home["if_loaded_aliases"] == ["qwen4-if-loaded"]
 
 
+def test_a_lost_studio_is_given_up_soon_after_the_link_has_waited_for_it(rendered):
+    config = json.loads((rendered / "studio-1-residency.json").read_text())
+    assert config["timers"] == {"node_away_s": 5}
+
+
+def exported(rendered, studio, name):
+    """What the launcher sets, as the shell reads it"""
+    text = (rendered / f"{studio}-studio-exo-llm.sh").read_text(encoding="utf-8")
+    (line,) = [it for it in text.splitlines() if it.startswith(f"export {name}=")]
+    (word,) = shlex.split(line.split("=", 1)[1])
+    return word
+
+
+def test_the_studios_are_linked_over_the_cable_first_and_never_over_a_slow_adapter(rendered):
+    both = [
+        [exported(rendered, studio, f"EXO_LINK_{name}") for name in ("PATHS", "PEERS", "GRACE_SECONDS")]
+        for studio in ("studio-1", "studio-2")
+    ]
+    assert both[0] == both[1], "each leaves out its own addresses itself"
+    paths, peers, grace = both[0]
+    # The LAN by its interface: an adapter with another address in the same network isn't it
+    assert paths == "thunderbolt=192.168.201.0/24,lan=en0,tailscale=100.64.0.0/10"
+    assert [it.split("=")[0] for it in peers.split(",")] == ["thunderbolt", "lan", "tailscale"] * 2
+    inventory = yaml.safe_load((ANSIBLE / "inventory/mac_studios.yml").read_text(encoding="utf-8"))
+    for host in inventory["all"]["children"]["mac_studios"]["hosts"].values():
+        assert f"tailscale={host['studio_llm_exo_tailscale_ip']}" in peers.split(",")
+    # exo takes no more: other things in it give up after 30 s
+    assert 11 < int(grace) <= 20
+    # The role's check finds them in the output of ps, which it splits at the spaces
+    assert " " not in paths + peers + grace
+
+
+@pytest.mark.parametrize("off", [{"studio_llm_exo_role": "single"}, {"studio_llm_exo_link_paths": []}])
+def test_without_a_second_studio_or_when_turned_off_there_is_no_link(tmp_path, off):
+    said = "{{ studio_llm_exo_env_all.EXO_LINK_PATHS }}|{{ studio_llm_exo_env_all.EXO_LINK_PEERS }}|"
+    play = {"hosts": "studio-1", "connection": "local", "gather_facts": False, "roles": ["studio_llm"]}
+    play["tasks"] = [{"ansible.builtin.copy": {"content": said, "dest": f"{tmp_path}/said"}, "tags": "say"}]
+    (tmp_path / "play.yml").write_text(yaml.safe_dump([play]))
+    (tmp_path / "ansible.cfg").write_text("[defaults]\n")
+    command = ["ansible-playbook", "-i", str(ANSIBLE / "inventory/mac_studios.yml"), str(tmp_path / "play.yml")]
+    command += ["--tags", "say", "-e", "studio_llm_user_home=/home", "-e", json.dumps(off)]
+    environment = {
+        **os.environ,
+        "ANSIBLE_ROLES_PATH": str(ANSIBLE / "roles"),
+        "ANSIBLE_CONFIG": str(tmp_path / "ansible.cfg"),
+    }
+    run = subprocess.run(command, capture_output=True, text=True, env=environment, timeout=120, check=False)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert (tmp_path / "said").read_text() == "||"
+
+
 def test_the_limit_on_cached_prompts_is_the_role_variable():
     text = (TEMPLATES / "residency.json.j2").read_text(encoding="utf-8")
     assert '"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions | int }}' in text
@@ -438,6 +492,15 @@ def test_exo_that_dies_at_once_is_reported(studio):
     assert "exo exited" in studio.log()
 
 
+def test_a_compiled_part_without_the_link_stops_the_start_before_exo(studio):
+    """The venv has the exo_rs of the build before. This build's own comes first, if the role has built it"""
+    (studio.home / "repos/exo-residency/target/site/exo_rs/__init__.py").write_text("")
+    run = studio.run()
+    assert run.returncode == 1
+    assert "is an older build's, without the link between the Studios" in run.stderr
+    assert not (studio.fake / "args.json").exists()
+
+
 def test_a_broken_residency_file_stops_the_start_before_exo(studio):
     (studio.home / "llm/residency.json").write_text("{ not json")
     run = studio.run()
@@ -513,6 +576,67 @@ def test_what_one_studio_cannot_have_neither_gets(tmp_path, tasks, gate, failing
     assert (run.returncode != 0) == failing, run.stdout + run.stderr
     assert sorted(it.name for it in tmp_path.glob("studio-*")) == ([] if failing else ["studio-1", "studio-2"])
     assert ("studio-2 has failed" in run.stdout + run.stderr) == failing
+
+
+def test_the_compiled_part_is_built_once_for_the_sources_it_is_from(tmp_path):
+    """The role's own task, with a stand-in for uv. What runs meanwhile keeps the file it has opened, and a build that fails
+    leaves the one before in place"""
+    exo = Build(tmp_path / "exo")
+    (exo.path / "rust").mkdir()
+    (exo.path / ".gitignore").write_text("target/\n")
+
+    def change(text):
+        (exo.path / "rust/lib.rs").write_text(text)
+        (exo.path / "Cargo.lock").write_text("")
+        exo.git(exo.path, "add", "rust", "Cargo.lock", ".gitignore")
+        exo.git(exo.path, "commit", "-q", "-m", text)
+
+    executable(
+        tmp_path / "uv",
+        f"""\
+        #!/bin/bash
+        [ ! -f {tmp_path}/fails ] || exit 1
+        while [ "$1" != --target ]; do shift; done
+        mkdir -p "$2/exo_rs"
+        cat rust/lib.rs >"$2/exo_rs/exo_rs.so"
+        """,
+    )
+    role = yaml.safe_load((ANSIBLE / "roles/studio_llm/tasks/main.yml").read_text(encoding="utf-8"))
+    (task,) = [it for it in role if it["name"] == "This build's exo_rs"]
+    play = {"hosts": "all", "connection": "local", "gather_facts": False, "tasks": [task]}
+    play["vars"] = {
+        "studio_llm_backend": "exo",
+        "studio_llm_exo_checkout": str(exo.path),
+        "studio_llm_exo_python": sys.executable,
+        "studio_llm_uv": str(tmp_path / "uv"),
+        "studio_llm_user_home": str(tmp_path),
+    }
+    (tmp_path / "play.yml").write_text(yaml.safe_dump([play]))
+    (tmp_path / "ansible.cfg").write_text("[defaults]\n")
+    environment = {**os.environ, "ANSIBLE_CONFIG": str(tmp_path / "ansible.cfg")}
+    command = ["ansible-playbook", "-i", "studio,", str(tmp_path / "play.yml")]
+
+    def run():
+        ran = subprocess.run(command, capture_output=True, text=True, env=environment, timeout=120, check=False)
+        found = re.search(r"changed=(\d).*failed=(\d)", ran.stdout)
+        assert found, ran.stdout + ran.stderr
+        return found.groups()
+
+    built = exo.path / "target/site/exo_rs/exo_rs.so"
+    change("one")
+    assert run() == ("1", "0") and built.read_text() == "one"
+    assert run() == ("0", "0")
+    with built.open() as running:
+        change("two")
+        assert run() == ("1", "0") and built.read_text() == "two"
+        assert running.read() == "one"
+    change("three")
+    (tmp_path / "fails").write_text("")
+    assert run() == ("0", "1") and built.read_text() == "two"
+    (tmp_path / "fails").unlink()
+    assert run() == ("1", "0") and built.read_text() == "three"
+    # The role takes no checkout with changes in it that are in no commit
+    assert exo.git(exo.path, "status", "--porcelain", "--ignore-submodules=all") == ""
 
 
 class Build:

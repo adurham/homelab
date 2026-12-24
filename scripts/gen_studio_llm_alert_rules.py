@@ -263,12 +263,14 @@ def lane_rules():
             "OK", node))
     # exo loads and unloads its models on request (GET /residency): what its controller could not do, and a pause nobody ended
     out.append((
-        "studio_residency_gave_up", "exo could not load or unload a model",
+        "studio_residency_gave_up", "exo gave something up: a model, or the other Studio",
         'max(increase(hermes_lane_probe_exo_residency_alerts_total{node="studio-1"}[15m])) > bool 0',
-        "0s", "warning", "exo's residency controller gave up on something in the last 15 minutes",
+        "0s", "warning", "exo's residency controller has raised an alert in the last 15 minutes",
         "A load failed twice (it waits before the next try, up to an hour), a model's process can't be stopped, a model keeps crashing, or the models "
-        "were swapped more than 6 times within an hour (no swap for 15 minutes then). Meanwhile Qwen4 serves if it can, and calls for the other "
-        "model fall back to the cloud. A game on Studio 2 and a model that made room for the other one don't raise this. What happened: "
+        "were swapped more than 6 times within an hour (no swap for 15 minutes then). Or 'lost a device': nothing came from Studio 2 over any network for "
+        "20 s and its exo hadn't stopped (Qwen4 is whole on Studio 1 then, until it is back); or 'the link doesn't run over thunderbolt': for a minute, or "
+        "again and again (everything works meanwhile, over the LAN or Tailscale; 'links' in the answer below says why). Meanwhile Qwen4 serves if it can, and "
+        "calls for the other model fall back to the cloud. A game on Studio 2 and a model that made room for the other one don't raise this. What happened: "
         "curl -s http://192.168.86.77:52600/residency (the end of 'log'), or grep 'RESIDENCY ALERT' ~/Library/Logs/studio-llm.log on macstudio-m4-1.",
         "OK", None))
     out.append((

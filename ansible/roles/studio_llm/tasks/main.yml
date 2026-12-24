@@ -335,6 +335,30 @@
   check_mode: false
   when: studio_llm_backend == 'exo'
 
+# exo's own compiled part. The link between the Studios is in it, so this build has one of its own, in a directory of its checkout that git ignores: the venv is
+# the build's before, which may be running and is the way back. Built only if it isn't there, or from other sources (two minutes, at low priority). The
+# running exo isn't touched: it goes on with the file it has opened
+- name: This build's exo_rs
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd "{{ studio_llm_exo_checkout }}"
+    sources=$(git rev-parse HEAD:rust HEAD:Cargo.lock | tr '\n' ' ')
+    if [ "$(cat target/site/built-from 2>/dev/null)" = "$sources" ]; then echo "there"; exit 0; fi
+    rm -rf target/site.new target/site.old
+    nice -n 10 "{{ studio_llm_uv }}" pip install --quiet --python "{{ studio_llm_exo_python }}" --no-deps --reinstall-package exo_rs --target target/site.new ./rust/exo_rs
+    printf '%s' "$sources" >target/site.new/built-from
+    [ ! -d target/site ] || mv target/site target/site.old
+    mv target/site.new target/site
+    rm -rf target/site.old
+    echo "built"
+  args:
+    executable: /bin/bash
+  environment:
+    PATH: "{{ studio_llm_user_home }}/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  register: studio_llm_exo_rs
+  changed_when: studio_llm_exo_rs.stdout_lines | last == 'built'
+  when: studio_llm_backend == 'exo'
+
 # From here on things are installed. The two Studios are one cluster: what one of them can't have, neither gets
 - name: Every Studio of this run has passed the checks so far
   ansible.builtin.assert:

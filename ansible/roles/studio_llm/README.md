@@ -9,7 +9,7 @@ plus the watchdog canary, the rig-first guard (Studio 2), the LAN route guard an
 | value | server | model id | notes |
 |---|---|---|---|
 | `fork` (default) | `mlx_vlm.server` from the pinned `adurham/mlx-vlm` release (`v0.8.3+adurham.9`) + MTP drafter | `/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` | existing path; all fork templates render byte-for-byte as before |
-| `exo` | ONE 2-node exo **cluster** that loads Qwen4 and DeepSeek V4.1 on request: sources in `~/repos/exo-residency` (`PYTHONPATH=<checkout>/src:<checkout>/mlx-lm`), venv and dashboard of `~/repos/exo-next`, the build before it (it differs in Python files only) | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`, `LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw`; `qwen4-if-loaded` for helpers | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
+| `exo` | ONE 2-node exo **cluster** that loads Qwen4 and DeepSeek V4.1 on request: sources in `~/repos/exo-residency` (`PYTHONPATH=<checkout>/src:<checkout>/mlx-lm:<checkout>/target/site`, the last one its own `exo_rs`), venv and dashboard of `~/repos/exo-next`, the build before it (it differs in Python files and `exo_rs` only) | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`, `LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw`; `qwen4-if-loaded` for helpers | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
 
 Common to both: `~/bin/studio-llm-start.sh` (cron self-ssh start), lock `~/.exo/studio-llm.lock`, hold
 `~/.exo/hold-local-llm`, log `~/Library/Logs/studio-llm.log`, other-lane guard on ports 52415/52416, wired limit,
@@ -32,6 +32,12 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
 * **Discovery MUST use the Tailscale IPs, not the LAN IPs.** macOS 26/27 TCC blocks local-subnet traffic from
   nohup/detached processes; LAN discovery produced split-brain (both nodes elected themselves master,
   `nodeIdentities=1`). With Tailscale IPs `/state` shows `nodeIdentities=2` within ~15 s.
+* **The link between the two** (`studio_llm_exo_link_paths`; exo's `docs/control-link.md`) runs over the Thunderbolt cable, then
+  the LAN, then Tailscale; never over another adapter. Discovery only finds the other Studio. Both exos keep connections over
+  all three and go over to the next when one fails, without the models noticing. Without any for less than 20 s, what is on its
+  way between the Studios waits; after that Studio 2 is lost. An exo that a game stops is known to be gone within 1 to 5 s. Which
+  one is used, and why not the first: `curl -s http://192.168.86.77:52600/residency | jq .links`. The addresses are in the
+  inventory (`studio_llm_exo_link_addresses`).
 * **What is loaded is exo's own business** (its residency controller, `src/exo/api/residency`): Qwen4, split over both
   Studios, when nothing else is asked for; whole on Studio 1 while Studio 2 has a game or the cable is out; and DeepSeek on
   both Studios for as long as it is used. The launcher only starts and stops exo. See "Models on request" below.
@@ -67,7 +73,9 @@ Qwen4 always runs whole, and gets a second copy on Studio 2 while four or more r
 | a call for `qwen4-if-loaded`, or with `service_tier: flex` | served if Qwen4 is loaded, 503 at once if not; loads, unloads and keeps nothing |
 | a game on Studio 2 | whatever is loaded loses its half there; Qwen4 is loaded whole on Studio 1 within a minute, DeepSeek calls are 503 until the Studio is back. A request whose prompt was still being read starts again by itself, an answer being written ends with an error |
 | Studio 2 is back | Qwen4 is split again once nobody has used it for 10 min, or for 5 if that has taken four hours. It loses its cached prompts, so it waits for a long pause. Requests that come meanwhile (about 30 s) are held |
-| the cable is out | the same as a game, once nothing has been answered for 2 min |
+| the cable is out | an answer being written ends with an error (503) some seconds later, and Qwen4 is loaded whole on Studio 1; split again as after a game. An alert after a minute |
+| a network between the Studios fails, the cable is in | nothing: the link goes over to the next one. All of them for less than 20 s: a new request to a split model waits for so long |
+| Studio 2 is gone without a word (its power, or every network, for 20 s) | answers being written end with an error (503), an alert, and Qwen4 is loaded whole on Studio 1 |
 
     curl -s http://192.168.86.77:52600/residency | jq     # what is loaded, in which form (homeForm), what is happening and why, the last transitions
     curl -X POST http://192.168.86.77:52600/residency/form/whole      # Qwen4 whole on Studio 1, until .../form/auto or a restart; .../form/split. Waits for the requests in flight
@@ -92,7 +100,8 @@ Both Studios have to run the same build (nodes of different builds don't form a 
    before templating. A git worktree of `~/repos/exo-next`, with the mlx-lm that the commit names:
    `git -C ~/repos/exo-next worktree add --detach ~/repos/exo-residency <commit>`, then
    `git -C ~/repos/exo-residency submodule update --init mlx-lm`. The role stops if exo-next, the build before, has a commit
-   of exo or mlx-lm that this one lacks: it would be taken back without a word. Merge it first.
+   of exo or mlx-lm that this one lacks: it would be taken back without a word. Merge it first. The role builds this build's
+   `exo_rs` (Rust, two minutes) into `target/site` of the checkout, in step 2; the venv of the build before stays as it is.
 2. Converge (never restarts by itself): `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_serial=2`. The read-only
    verify fails while the old build runs: that is the "restart needed" signal. (One host at a time, the first one's failure would
    end the run before the second.) The scripts put in place leave the old build alone until somebody restarts it.
@@ -105,6 +114,18 @@ Fork-only settings (`studio_llm_ple_offload`, `studio_llm_env` / `MLX_VLM_*`, `s
 `studio_llm_exo_env_base` + `studio_llm_exo_max_concurrent` (default 6; measured 101 tok/s at 3 streams, 143 at 6), and
 `studio_llm_exo_max_concurrent_split` (8) for a split Qwen4, one instance in place of two.
 Legacy single-node mode is still available with `-e studio_llm_exo_role=single` (no peers, one instance).
+
+### Local network access (by hand, once per Studio; not done yet)
+
+macOS lets no program use the local network that nobody has allowed to, except what `launchd` or root runs, or an ssh session
+(Apple's TN3179). About a minute after each start of exo it has cut the connections that Studio 1 made to Studio 2's local
+addresses, and allowed no new ones; that fits the end of the ssh session that starts exo. The link lives with that: the
+connections that Studio 2 made stay. An administrator can exempt networks (macOS 15.5 and later), for every program:
+
+    sudo defaults write com.apple.network.local-network AllowedEthernetLocalNetworkAddresses -array 192.168.201.0/24 192.168.86.0/24 fe80::/10
+
+It hasn't been tried on these Macs. Whether it works: two minutes after a restart `~/Library/Logs/studio-llm.log` on Studio 1 has no
+`Broken pipe` from the link, and Studio 1 still reaches Studio 2 at `192.168.86.27`.
 
 ### Operating the exo launcher
 

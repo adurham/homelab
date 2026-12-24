@@ -45,12 +45,13 @@ studio_llm_model_min_free_gb: 80           # refuse to download unless this much
 studio_llm_drafter_path: "{{ studio_llm_models_dir }}/qwen4-35b-a3b-oQ8e-mtp-drafter"
 
 # --- exo backend (studio_llm_backend: exo) ---
-# Two directories, the same on both Studios. The sources: exo's branch perf/qwen4-lane-residency-20261223, which loads and unloads its models on request, with
-# its mlx-lm. And the venv with the compiled mlx, and the dashboard: those of the lane before it, ~/repos/exo-next, whatever is checked out there (planned:
+# Two directories, the same on both Studios. The sources: exo's branch link/multipath-20261224, which loads and unloads its models on request, and links the
+# Studios over several networks, with its mlx-lm. And the venv with the compiled mlx, and the dashboard: those of the lane before it, ~/repos/exo-next, whatever is checked out there (planned:
 # the same commit, which runs there with today's launcher, so without the residency controller). This one contains that, or the role stops, and differs
-# from it in Python files at the most. With exo-next in the first line as well, and the rest of this change taken back, the lane is what it was. Nodes of
+# from it in Python files and in exo_rs, exo's own compiled part, at the most: that one the role builds into <checkout>/target/site, so the venv, and with
+# it the way back, stays as it is. With exo-next in the first line as well, and the rest of this change taken back, the lane is what it was. Nodes of
 # different builds don't form a cluster: both Studios have to change, and restart, together.
-studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-residency"       # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm
+studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-residency"       # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm:<checkout>/target/site
 studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo-next"       # venv and dashboard: don't delete it
 studio_llm_exo_python: "{{ studio_llm_exo_live_checkout }}/.venv/bin/python"
 studio_llm_exo_dashboard_dir: "repos/exo-next/dashboard/build"         # EXO_DASHBOARD_DIR (relative to the Studio home)
@@ -77,6 +78,19 @@ studio_llm_exo_namespace: "QWEN4_HOME"                  # cluster-wide namespace
 studio_llm_exo_role: "master"                           # master | worker | single (inventory sets master/worker)
 studio_llm_exo_tailscale_ip: ""                         # this Studio's Tailscale IP (inventory)
 studio_llm_exo_peer_tailscale_ip: ""                    # the other Studio's Tailscale IP: EXO_DISCOVERY_UNICAST_PEERS peer
+# --- the link between the two exos (exo's docs/control-link.md) ---
+# The networks it may run over, best first: NAME=NETWORK or NAME=INTERFACE, no spaces. Both exos keep connections over all of them, use the best that works,
+# and go over to another without the models noticing. Nothing else is ever used: not the 100 Mbit adapters of Studio 1 (en7, en8), nor Wi-Fi, which could
+# have an address in the LAN's network, so the LAN is named by its interface. Not on its first path for a minute: an alert. [] turns it off: then the link
+# runs over whichever network answered first, and 10 s without it take a model that runs over both Studios away
+studio_llm_exo_link_paths:
+  - "thunderbolt={{ studio_llm_exo_thunderbolt_prefix }}0/24"
+  - "lan=en0"
+  - "tailscale=100.64.0.0/10"
+# Both Studios' addresses on them, the same list on both (from studio_llm_exo_link_addresses in the inventory). Discovery tells them, too, but needs Tailscale
+studio_llm_exo_link_peers: "{{ groups['mac_studios'] | default([]) | map('extract', hostvars) | selectattr('studio_llm_exo_link_addresses', 'defined') | map(attribute='studio_llm_exo_link_addresses') | flatten }}"
+studio_llm_exo_link_grace_secs: 20                      # so long may nothing come from the other Studio before it is lost, and what runs between them waits. 20 is the most exo takes
+studio_llm_exo_node_away_secs: 5                        # ... and this much later Qwen4 is loaded whole on Studio 1 (exo's own 15 is for a link that doesn't wait by itself)
 studio_llm_exo_master_lan_ip: "192.168.86.77"           # Studio 1 LAN address: the single master API clients use
 studio_llm_exo_master_api: "http://{{ studio_llm_exo_master_lan_ip }}:{{ studio_llm_port }}"
 studio_llm_exo_cluster_nodes: 2
@@ -115,6 +129,9 @@ studio_llm_exo_env_base:
   EXO_SPECULATIVE: "0"                     # MTP is a net loss on this lane: never enable the drafter
   EXO_DISCOVERY_UNICAST_PEERS: "{{ (studio_llm_exo_peer_tailscale_ip ~ ':' ~ (studio_llm_exo_discovery_port | string)) if ((studio_llm_exo_role in ['master', 'worker']) and ((studio_llm_exo_peer_tailscale_ip | string) | length > 0)) else '' }}"
   EXO_DISCOVERY_PEERS: ""
+  EXO_LINK_PATHS: "{{ studio_llm_exo_link_paths | join(',') if studio_llm_exo_role in ['master', 'worker'] else '' }}"
+  EXO_LINK_PEERS: "{{ studio_llm_exo_link_peers | join(',') if (studio_llm_exo_role in ['master', 'worker'] and studio_llm_exo_link_paths) else '' }}"
+  EXO_LINK_GRACE_SECONDS: "{{ studio_llm_exo_link_grace_secs | string }}"
   EXO_PRIORITY_QUEUE: "1"                  # class-aware queue + reserves (X-MLX-Class: interactive|normal|background)
   EXO_INTERACTIVE_RESERVE: "1"             # slots background rows may not take
   EXO_SHORT_RESERVE: "1"                   # slots long background rows may not take
