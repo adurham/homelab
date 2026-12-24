@@ -4,7 +4,8 @@
 #   studio-1 = master: --force-master + the single OpenAI-compatible API on :{{ studio_llm_port }}
 #   studio-2 = worker: --no-api (no --force-master), joins the {{ studio_llm_exo_namespace }} cluster
 # This script starts and stops exo. WHICH model is loaded, and where, is decided by the residency controller in exo's API ({{ studio_llm_exo_residency_file }},
-# exo's src/exo/api/residency): Qwen4 when nothing else is asked for, DeepSeek V4.1 on both Studios while it is used. This script places nothing.
+# exo's src/exo/api/residency): Qwen4, split over both Studios, when nothing else is asked for (whole on Studio 1 while Studio 2 has a game or the cable is
+# out), DeepSeek V4.1 on both while it is used. This script places nothing.
 # Role comes from inventory (studio_llm_exo_role); {{ studio_llm_exo_namespace }} is the single cluster namespace and
 # EXO_DISCOVERY_UNICAST_PEERS is the PEER'S Tailscale IP:{{ studio_llm_exo_discovery_port }} on both roles. Discovery MUST use
 # Tailscale IPs: macOS TCC blocks local-subnet traffic from nohup/detached processes and LAN discovery produced split-brain
@@ -18,7 +19,8 @@
 #   studio-exo-llm.sh --status     print lane state (role, cluster, peers, processes, health)
 #   DRY_RUN=1 studio-exo-llm.sh    preflight + print the plan; touches nothing, makes no network call
 #
-# Cold start works in EITHER order: the master serves Qwen4 alone until the worker joins; exo's discovery beacon retries forever.
+# Cold start works in EITHER order: the master waits 45 s for the worker (15 s if somebody waits for an answer), then serves Qwen4 alone, and splits it once
+# the worker is there and nobody uses it; exo's discovery beacon retries forever.
 #
 # Env overrides (for tests; production uses the rendered defaults):
 #   API_PORT, ZENOH_PORT, DISCOVERY_PORT, EXO_NAMESPACE, EXO_ROLE, EXO_DISCOVERY_UNICAST_PEERS, EXO_MASTER_API,
@@ -42,16 +44,17 @@
 #   EXO_UNLABELED_CLASS=stream       unlabelled: stream=True -> interactive, else background
 #   EXO_QWEN4_TOOL_PARSER=qwen3_coder structured tool_calls (never raw text)
 #   EXO_JIT_ENABLED=0                exo's older way of loading on request stays off; the residency controller does it
-#   EXO_RESIDENCY_CONFIG             the two models, where they go, their settings (maxPrefixSessions={{ studio_llm_exo_max_prefix_sessions }} for Qwen4) and the timers.
-#                                    The same file on both Studios
-#   EXO_RUNNER_ENV_DIR, _REQUIRED    where DeepSeek's own environment is ({{ studio_llm_exo_runner_env_dir }}); it doesn't start without
+#   EXO_RESIDENCY_CONFIG             the two models, where they go, their settings (maxPrefixSessions={{ studio_llm_exo_max_prefix_sessions_split }} for Qwen4, {{ studio_llm_exo_max_prefix_sessions }} when it is whole) and the
+#                                    timers. The same file on both Studios
+#   EXO_RUNNER_ENV_DIR, _REQUIRED    where the environments of DeepSeek's runners and of a split Qwen4's are ({{ studio_llm_exo_runner_env_dir }}); they don't
+#                                    start without
 #   EXO_STABLE_RANK_ORDER=1, EXO_JACCL_COORD_IP_PREFIX={{ studio_llm_exo_thunderbolt_prefix }}     for a model on both Studios, see below
-#   EXO_MAX_CONCURRENT_REQUESTS={{ studio_llm_exo_max_concurrent }}  slots (measured: 3 streams 101 tok/s, 6 streams 143 tok/s)
+#   EXO_MAX_CONCURRENT_REQUESTS={{ studio_llm_exo_max_concurrent }}  slots (measured: 3 streams 101 tok/s, 6 streams 143 tok/s); {{ studio_llm_exo_max_concurrent_split }} for a split Qwen4
 #   PYTHONPATH={{ studio_llm_exo_checkout }}/src:{{ studio_llm_exo_checkout }}/mlx-lm
 #   EXO_DASHBOARD_DIR={{ studio_llm_exo_dashboard_dir }}
 #
-# What DeepSeek needs from its runners' environment is in EXO_RUNNER_ENV_DIR and reaches no other model's runner. Its two halves talk over the
-# Thunderbolt cable, where macOS lets a background process on Studio 2 call Studio 1 but not the other way round: EXO_STABLE_RANK_ORDER=1 makes
+# What DeepSeek needs from its runners' environment is in EXO_RUNNER_ENV_DIR and reaches no other model's runner. The two halves of a model talk over
+# the Thunderbolt cable, where macOS lets a background process on Studio 2 call Studio 1 but not the other way round: EXO_STABLE_RANK_ORDER=1 makes
 # Studio 1 the one that is called.
 #
 # GPU memory: iogpu.disable_wired_collector is 1 for as long as exo runs here, and 0 without it. With 0, macOS unwires GPU memory that wasn't used for
@@ -514,7 +517,7 @@ else
   log "adopting exo pid ${EXO_PID:-unknown} already running for :$PORT (role $ROLE)"
 fi
 
-# exo does the rest: the controller loads Qwen4 on Studio 1 as soon as exo is up there (23-37 s); Studio 2 joins and waits to be needed
+# exo does the rest: the controller waits up to 45 s for the other Studio and loads Qwen4 over both, or on Studio 1 alone
 deadline=$((SECONDS + READY_TIMEOUT))
 next_log=0
 while :; do

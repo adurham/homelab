@@ -10,6 +10,17 @@
     "min_free_gib": 62,
     "load_max_s": 180
   },
+  "home_split": {
+    "model_id": {{ studio_llm_exo_model_id | to_json }},
+    "sharding": "Tensor",
+    "instance_meta": "MlxJaccl",
+    "nodes": 2,
+    "coordinator_prefix": {{ studio_llm_exo_thunderbolt_prefix | to_json }},
+    "settings": {"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions_split | int }}},
+    "min_free_gib": 62,
+    "no_progress_s": 90,
+    "load_max_s": 180
+  },
   "guest": {
     "model_id": {{ studio_llm_guest_model_id | to_json }},
     "sharding": "Tensor",

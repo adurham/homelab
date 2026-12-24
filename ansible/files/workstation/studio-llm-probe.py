@@ -35,9 +35,11 @@ Per node it takes ONE ssh state read plus the HTTP reads and reports:
                           exo_generation_requests_total increase (seeded at first observation of a process; resets on restart)
   model_listed / exo_instances / exo_runners_ready / exo_runners_total / exo_runners_failed / exo_requests_total / exo_error_chunks_total /
   exo_tool_call_parse_failures_total   exo-only (omitted on fork and when unreachable)
-  exo_resident / exo_guest_loaded / exo_residency_paused / exo_residency_alerts_total / exo_residency_faults_total
-                          exo with models on request: what serves now, whether somebody has paused it, and what went wrong (a request turned
-                          away because the other model is in use is no fault)
+  exo_resident / exo_guest_loaded / exo_home_split / exo_home_whole_seconds / exo_residency_paused / exo_residency_alerts_total /
+  exo_residency_faults_total
+                          exo with models on request: what serves now, whether Qwen4 is split over both Studios and how long it hasn't been
+                          though both are there, whether somebody has paused it, and what went wrong (a request turned away because the
+                          other model is in use is no fault)
 
 Owns its own metric names (hermes_lane_probe_*): the 6-hourly local_lane_report.py file must never emit the same name, or the textfile collector
 sees a duplicate and can drop both files. Atomic write (tmp + rename). One node failing never blanks another.
@@ -274,6 +276,7 @@ def read_residency(ip, port):
 
 def residency_result(said):
     alerts = said.get("alerts")
+    form = said.get("homeForm") or {}  # null: Qwen4 is only meant to run whole
     faults = sum(
         count
         for key, count in (said.get("refusals") or {}).items()
@@ -284,6 +287,8 @@ def residency_result(said):
         "up": 1 if well else 0,
         "exo_resident": RESIDENT_CODE.get(said["resident"], 0),
         "exo_guest_loaded": 1 if said["resident"] == "guest" else 0,
+        "exo_home_split": 1 if form.get("now") == "split" else 0,
+        "exo_home_whole_seconds": form.get("wholeForSeconds") or 0,
         "exo_residency_paused": 1 if said["state"] == "paused" else 0,
         "exo_residency_alerts_total": alerts if isinstance(alerts, int) else 0,
         "exo_residency_faults_total": faults,
@@ -552,6 +557,8 @@ def probe(node, prev_cache=None, cluster_lane=None):
             "exo_runners_failed",
             "exo_resident",
             "exo_guest_loaded",
+            "exo_home_split",
+            "exo_home_whole_seconds",
             "exo_residency_paused",
             "exo_residency_alerts_total",
             "exo_residency_faults_total",
@@ -689,6 +696,11 @@ HELP = {
     "exo_runners_failed": ("gauge", "Exo only, cluster-wide: runners of the pinned model's instance(s) in RunnerFailed."),
     "exo_resident": ("gauge", "Exo with models on request, cluster-wide: what serves now. 0 nothing (being loaded), 1 Qwen4, 2 DeepSeek."),
     "exo_guest_loaded": ("gauge", "Exo with models on request, cluster-wide: 1 while DeepSeek has both Studios; Qwen4's helper calls go to the cloud then."),
+    "exo_home_split": ("gauge", "Exo with models on request, cluster-wide: 1 while Qwen4 serves split over both Studios, 0 whole on one or not loaded."),
+    "exo_home_whole_seconds": (
+        "gauge",
+        "Exo with models on request, cluster-wide: how long Qwen4 has run whole on one Studio though both are there and it could be split.",
+    ),
     "exo_residency_paused": ("gauge", "Exo with models on request, cluster-wide: 1 while somebody has paused loading (POST /residency/pause)."),
     "exo_residency_alerts_total": (
         "counter",

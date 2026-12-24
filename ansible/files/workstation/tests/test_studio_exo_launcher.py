@@ -28,7 +28,7 @@ QWEN4 = "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL"
 DEEPSEEK = "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw"
 
 # exo as the scripts see it: `python -m exo ... --api-port N`, its API, and one runner process while a model is loaded
-FAKE_EXO = '''
+FAKE_EXO = """
 import http.server, json, os, pathlib, signal, subprocess, sys, threading, time
 here = pathlib.Path(os.environ["FAKE_DIR"])
 python = sys.argv[1]
@@ -73,7 +73,7 @@ time.sleep(0.3)
 if "--no-api" in args:
     while True: time.sleep(1)
 http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
-'''
+"""
 
 
 def said(resident="home", state="steady", beat=0.5, **models):
@@ -114,9 +114,20 @@ def rendered(tmp_path_factory):
         )
     )
     (out / "ansible.cfg").write_text("[defaults]\n")  # not the repository's, which wants its vault
-    command = ["ansible-playbook", "-i", str(out / "inventory/mac_studios.yml"), str(out / "render.yml"), "--tags", "render"]
+    command = [
+        "ansible-playbook",
+        "-i",
+        str(out / "inventory/mac_studios.yml"),
+        str(out / "render.yml"),
+        "--tags",
+        "render",
+    ]
     command += ["-e", "studio_llm_user_home=@HOME@", "-e", "studio_llm_exo_env_sha=0123456789ab"]
-    environment = {**os.environ, "ANSIBLE_ROLES_PATH": str(ANSIBLE / "roles"), "ANSIBLE_CONFIG": str(out / "ansible.cfg")}
+    environment = {
+        **os.environ,
+        "ANSIBLE_ROLES_PATH": str(ANSIBLE / "roles"),
+        "ANSIBLE_CONFIG": str(out / "ansible.cfg"),
+    }
     run = subprocess.run(command, capture_output=True, text=True, env=environment, timeout=180, check=False)
     assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-2000:]
     return out
@@ -180,9 +191,13 @@ class Studio:
 
     def _script(self, rendered, name):
         text = (rendered / name).read_text().replace("@HOME@", str(self.home))
-        text = text.replace("/usr/sbin/sysctl", f"{self.fake}/bin/sysctl").replace("/usr/sbin/lsof", f"{self.fake}/bin/lsof")
+        text = text.replace("/usr/sbin/sysctl", f"{self.fake}/bin/sysctl").replace(
+            "/usr/sbin/lsof", f"{self.fake}/bin/lsof"
+        )
         text = re.sub(r"^export PATH=", f"export PATH={self.fake}/bin:", text, flags=re.M)
-        text = text.replace("--api-port 52600", f"--api-port {self.port}").replace("127.0.0.1:52600", f"127.0.0.1:{self.port}")
+        text = text.replace("--api-port 52600", f"--api-port {self.port}").replace(
+            "127.0.0.1:52600", f"127.0.0.1:{self.port}"
+        )
         assert "bin/sudo" not in text
         path = self.fake / name
         executable(path, text)
@@ -194,7 +209,8 @@ class Studio:
             exo / "src/exo/__init__.py": "",
             exo / "src/exo/shared/__init__.py": "",
             # exo's own check, in short: a file it can't read is an error
-            exo / "src/exo/shared/residency_config.py": "import json, os\ndef residency_config(): return json.load(open(os.environ['EXO_RESIDENCY_CONFIG']))['home']\n",
+            exo
+            / "src/exo/shared/residency_config.py": "import json, os\ndef residency_config(): return json.load(open(os.environ['EXO_RESIDENCY_CONFIG']))['home']\n",
             # As in a checkout that was never built: what it imports isn't there
             exo / "mlx-lm/mlx_lm/__init__.py": "from ._version import __version__\n",
             exo / f"resources/inference_model_cards/{QWEN4.replace('/', '--')}.toml": "",
@@ -214,7 +230,15 @@ class Studio:
 
     def run(self, *args, script=None, **env):
         command = ["bash", str(script or self.launcher), *args]
-        return subprocess.run(command, capture_output=True, text=True, env={**self.env, **env}, timeout=120, check=False, stdin=subprocess.DEVNULL)
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            env={**self.env, **env},
+            timeout=120,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
 
     def pids(self, pattern):
         found = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, check=False).stdout.split()
@@ -266,7 +290,9 @@ def worker(tmp_path, rendered):
     it = Studio(tmp_path, rendered, "studio-2")
     executable(it.home / "bin/studio-llm-rig-check.sh", "#!/bin/bash\nexit 0\n")
     # `stat -f %m` is the Mac's way to ask for a file's time
-    executable(it.fake / "bin/stat", '#!/bin/bash\n[ "$1" = -f ] && exec /usr/bin/stat -c %Y "$3"\nexec /usr/bin/stat "$@"\n')
+    executable(
+        it.fake / "bin/stat", '#!/bin/bash\n[ "$1" = -f ] && exec /usr/bin/stat -c %Y "$3"\nexec /usr/bin/stat "$@"\n'
+    )
     (it.home / ".exo/rig-guard-tick").write_text("")
     yield it
     it.end()
@@ -278,11 +304,30 @@ def worker(tmp_path, rendered):
 def test_both_studios_get_the_same_residency_file_with_every_setting_said(rendered):
     files = [json.loads((rendered / f"{name}-residency.json").read_text()) for name in ("studio-1", "studio-2")]
     assert files[0] == files[1]
-    home, guest = files[0]["home"], files[0]["guest"]
-    assert (home["model_id"], home["nodes"], home["sharding"], home["instance_meta"]) == (QWEN4, 1, "Pipeline", "MlxRing")
-    assert (guest["model_id"], guest["nodes"], guest["sharding"], guest["instance_meta"]) == (DEEPSEEK, 2, "Tensor", "MlxJaccl")
+    home, split, guest = files[0]["home"], files[0]["home_split"], files[0]["guest"]
+    assert (home["model_id"], home["nodes"], home["sharding"], home["instance_meta"]) == (
+        QWEN4,
+        1,
+        "Pipeline",
+        "MlxRing",
+    )
+    assert (split["model_id"], split["nodes"], split["sharding"], split["instance_meta"]) == (
+        QWEN4,
+        2,
+        "Tensor",
+        "MlxJaccl",
+    )
+    assert (guest["model_id"], guest["nodes"], guest["sharding"], guest["instance_meta"]) == (
+        DEEPSEEK,
+        2,
+        "Tensor",
+        "MlxJaccl",
+    )
     # Without it a runner grew to 129.5 of 128 GB on 2026-12-22. A JSON number: exo's types are strict
     assert home["settings"] == {"maxPrefixSessions": 8}
+    assert split["settings"] == {"maxPrefixSessions": 16}
+    # Over the Thunderbolt cable, both of them
+    assert split["coordinator_prefix"] == guest["coordinator_prefix"] == "192.168.201."
     assert guest["settings"]["maxPrefixSessions"] == 4
     assert home["if_loaded_aliases"] == ["qwen4-if-loaded"]
 
@@ -290,6 +335,51 @@ def test_both_studios_get_the_same_residency_file_with_every_setting_said(render
 def test_the_limit_on_cached_prompts_is_the_role_variable():
     text = (TEMPLATES / "residency.json.j2").read_text(encoding="utf-8")
     assert '"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions | int }}' in text
+    assert '"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions_split | int }}' in text
+
+
+@pytest.mark.parametrize(
+    ("instances", "right"),
+    [
+        ([(2, 16)], True),
+        ([(1, 8)], True),
+        ([(1, 8), (1, 8)], True),
+        ([], True),
+        ([(2, 8)], False),
+        ([(1, 16)], False),
+        ([(1, None)], False),
+    ],
+)
+def test_the_roles_check_knows_both_forms_of_qwen4(tmp_path, instances, right):
+    """The role's own task: split over two nodes it has another limit on cached prompts than whole on one"""
+    verify = yaml.safe_load((ANSIBLE / "roles/studio_llm/tasks/verify-exo.yml").read_text(encoding="utf-8"))
+    (task,) = [it for it in verify[0]["block"] if it["name"].startswith("The two models are the wanted ones")]
+    defaults = yaml.safe_load((ANSIBLE / "roles/studio_llm/defaults/main.yml").read_text(encoding="utf-8"))
+    home = [{"nodes": ["a", "b"][:nodes], "maxPrefixSessions": limit} for nodes, limit in instances]
+    said = {
+        "models": {"home": {"modelId": QWEN4, "instances": home}, "guest": {"modelId": DEEPSEEK, "instances": []}},
+        "stuckOn": [],
+    }
+    play = {"hosts": "all", "connection": "local", "gather_facts": False, "tasks": [task]}
+    play["vars"] = {
+        name: value for name, value in defaults.items() if name.startswith("studio_llm_") and "{" not in str(value)
+    }
+    play["vars"]["studio_llm_residency"] = {"json": said}
+    (tmp_path / "play.yml").write_text(yaml.safe_dump([play]))
+    (tmp_path / "ansible.cfg").write_text("[defaults]\n")
+    environment = {**os.environ, "ANSIBLE_CONFIG": str(tmp_path / "ansible.cfg")}
+    run = subprocess.run(
+        ["ansible-playbook", "-i", "studio,", str(tmp_path / "play.yml")],
+        capture_output=True,
+        text=True,
+        env=environment,
+        timeout=120,
+        check=False,
+    )
+    assert (run.returncode == 0) == right, run.stdout + run.stderr
+    assert right or "Assertion failed" in run.stdout + run.stderr or "maxPrefixSessions" in run.stdout, (
+        run.stdout + run.stderr
+    )
 
 
 # --- starting ------------------------------------------------------------------------------------------------------------------------------------------------
@@ -302,8 +392,12 @@ def test_a_start(studio):
     args, env = (json.loads((studio.fake / name).read_text()) for name in ("args.json", "env.json"))
     assert "--force-master" in args and "--no-api" not in args
     assert env["EXO_RESIDENCY_CONFIG"] == f"{studio.home}/llm/residency.json"
-    assert env["EXO_RUNNER_ENV_REQUIRED"] == DEEPSEEK
-    assert (env["EXO_JIT_ENABLED"], env["EXO_STABLE_RANK_ORDER"], env["EXO_JACCL_COORD_IP_PREFIX"]) == ("0", "1", "192.168.201.")
+    assert env["EXO_RUNNER_ENV_REQUIRED"].split(",") == [DEEPSEEK, f"{QWEN4}@2"]
+    assert (env["EXO_JIT_ENABLED"], env["EXO_STABLE_RANK_ORDER"], env["EXO_JACCL_COORD_IP_PREFIX"]) == (
+        "0",
+        "1",
+        "192.168.201.",
+    )
     # GPU memory was told to stay wired before exo was started
     assert f"{COLLECTOR}=1" in (studio.fake / "sysctl_at_start").read_text()
     stamp = json.loads((studio.home / "llm/run/stamp.json").read_text())
@@ -504,7 +598,12 @@ def test_the_role_goes_back_to_the_launcher_that_runs(tmp_path):
         return [it.read_text().split()[0] for it in kept]
 
     def start():
-        stamp.write_text(json.dumps({"backend": "exo", "launcher_sha": hashlib.sha256(launcher.read_bytes()).hexdigest()[:12]}, separators=(",", ":")))
+        stamp.write_text(
+            json.dumps(
+                {"backend": "exo", "launcher_sha": hashlib.sha256(launcher.read_bytes()).hexdigest()[:12]},
+                separators=(",", ":"),
+            )
+        )
 
     # The lane as it is today: its launcher notes no hash
     launcher.write_text("today\n")
@@ -716,7 +815,10 @@ def test_a_game_leaves_other_processes_alone(worker):
     with_a_model(worker)
     others = [
         subprocess.Popen(["bash", "-c", "while :; do sleep 0.1; done", name])
-        for name in (f"python -m exo -v --api-port {worker.port + 1}", "/other/python -c from multiprocessing.spawn import spawn_main")
+        for name in (
+            f"python -m exo -v --api-port {worker.port + 1}",
+            "/other/python -c from multiprocessing.spawn import spawn_main",
+        )
     ]
     try:
         worker.run(script=worker.stop_now)

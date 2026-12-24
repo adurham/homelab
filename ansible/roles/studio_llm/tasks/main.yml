@@ -70,7 +70,7 @@
 # before launchers noted their hash is the one that runs.
 - name: Keep the launcher and the canary of the exo that runs NOW (the rollback target when the lane runs on exo already)
   ansible.builtin.shell: |
-    set -u
+    set -uo pipefail
     cd {{ studio_llm_bin_dir }} || exit 0
     grep -q 'studio-exo-llm.sh' studio-llm.sh 2>/dev/null && [ -f studio-exo-llm.sh ] || exit 0
     started=$(sed -n 's/.*"launcher_sha":"\([0-9a-f]*\)".*/\1/p' {{ studio_llm_dir }}/run/stamp.json 2>/dev/null)
@@ -383,11 +383,12 @@
   when: studio_llm_backend == 'exo'
 
 # exo reads it when it starts a runner of this model: a change counts from its next load, without a restart
-- name: DeepSeek's runner environment
+- name: The runner environments of DeepSeek, and of Qwen4 split over both Studios
   ansible.builtin.template:
-    src: "runner-env/{{ studio_llm_guest_model_id | replace('/', '--') }}.env.j2"
-    dest: "{{ studio_llm_exo_runner_env_dir }}/{{ studio_llm_guest_model_id | replace('/', '--') }}.env"
+    src: "runner-env/{{ item | replace('/', '--') }}.env.j2"
+    dest: "{{ studio_llm_exo_runner_env_dir }}/{{ item | replace('/', '--') }}.env"
     mode: "0644"
+  loop: "{{ studio_llm_exo_runner_envs }}"
   when: studio_llm_backend == 'exo'
 
 # exo reads it once, as it starts, and stops at a mistake in it: so exo's own check comes before the file is put in place

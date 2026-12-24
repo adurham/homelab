@@ -4,7 +4,6 @@ Loads ansible/files/workstation/studio-llm-probe.py and local_lane_report.py and
 responses (/health for fork, /state + /v1/models + /metrics for exo), mocked ssh output and synthetic logs.
 """
 import datetime
-import http.server
 import importlib.util
 import json
 import pathlib
@@ -12,7 +11,6 @@ import re
 import sqlite3
 import subprocess
 import sys
-import threading
 import time
 import types
 
@@ -885,7 +883,7 @@ def test_launcher_worker_adopts_its_own_exo_before_it_looks_for_a_listener():
 GUEST_ID = "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw"
 
 
-def residency(resident="home", state="steady", beat=0.4, alerts=0, refusals=None):
+def residency(resident="home", state="steady", beat=0.4, alerts=0, refusals=None, form=None):
     return {
         "state": state,
         "resident": resident,
@@ -893,6 +891,7 @@ def residency(resident="home", state="steady", beat=0.4, alerts=0, refusals=None
         "alerts": alerts,
         "refusals": refusals or {},
         "models": {"home": {"modelId": MODEL_ID}, "guest": {"modelId": GUEST_ID}},
+        "homeForm": form,
     }
 
 
@@ -944,6 +943,36 @@ def test_probe_tells_faults_from_the_rules_at_work(monkeypatch):
     refusals = {"home:other_model_in_use": 40, "home:not_loaded": 900, "guest:device_away": 2, "guest:load_failed": 3}
     one, _ = probe_both(monkeypatch, residency("guest", alerts=1, refusals=refusals))
     assert (one["exo_residency_faults_total"], one["exo_residency_alerts_total"], one["exo_residency_paused"]) == (5, 1, 0)
+
+
+@pytest.mark.parametrize(
+    ("form", "split", "whole"),
+    [
+        ({"now": "split", "wholeForSeconds": 0}, 1, 0),
+        ({"now": "whole", "wholeForSeconds": 11000}, 0, 11000),
+        ({"now": None, "wholeForSeconds": 0}, 0, 0),
+        (None, 0, 0),  # it is only meant to run whole
+    ],
+)
+def test_probe_says_how_qwen4_runs(monkeypatch, form, split, whole):
+    one, _ = probe_both(monkeypatch, residency(form=form))
+    assert (one["exo_home_split"], one["exo_home_whole_seconds"]) == (split, whole)
+
+
+def test_the_alert_rules_are_what_their_generator_writes(tmp_path):
+    """Grafana gets the generated file: a rule added to the generator alone never fires. And each rule reads something the probe writes."""
+    repo = BASE.parents[2]
+    script = tmp_path / "scripts/gen_studio_llm_alert_rules.py"
+    written = tmp_path / "ansible/roles/grafana/files/alerting_rules_studio_llm.yml"
+    script.parent.mkdir()
+    written.parent.mkdir(parents=True)
+    script.write_text((repo / "scripts" / script.name).read_text())
+    subprocess.run([sys.executable, str(script)], check=True, capture_output=True, timeout=60)
+    text = written.read_text()
+    assert text == (repo / written.relative_to(tmp_path)).read_text()
+    read = set(re.findall(r"hermes_lane_probe_(\w+?)(?=[{)\[ ])", text))
+    assert "exo_home_whole_seconds" in read
+    assert read <= set(load_probe().HELP)
 
 
 def test_probe_writes_help_for_every_new_metric(monkeypatch):

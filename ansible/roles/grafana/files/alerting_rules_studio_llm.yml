@@ -1324,6 +1324,62 @@ groups:
           severity: warning
           lane: studio-llm
         isPaused: false
+      - uid: studio_residency_whole
+        title: Qwen4 has been on one Studio for hours though both are free
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: victoriametrics
+            model:
+              datasource:
+                type: prometheus
+                uid: victoriametrics
+              editorMode: code
+              expr: max(min_over_time(hermes_lane_probe_exo_home_whole_seconds{node="studio-1"}[10m])) > bool 10800
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - A
+                  reducer:
+                    type: last
+                    params: []
+                  type: query
+              datasource:
+                name: Expression
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: Qwen4 has run whole on Studio 1 for more than 3 hours, with Studio 2 in the cluster and no DeepSeek loaded
+          description: 'It should be split over both by then (after 2 h it changes at the first moment without a request), for the memory and the longer context. It serves meanwhile. Why not: curl -s http://192.168.86.77:52600/residency | jq .homeForm: byHand (somebody set the form: curl -X POST http://192.168.86.77:52600/residency/form/auto), splitProblem (the Thunderbolt cable, or memory on Studio 2), splitFailures (loads that failed; ''log'' in the same answer says how).'
+        labels:
+          severity: warning
+          lane: studio-llm
+        isPaused: false
       - uid: studio_residency_paused
         title: exo's loading of models has been paused for hours
         condition: C

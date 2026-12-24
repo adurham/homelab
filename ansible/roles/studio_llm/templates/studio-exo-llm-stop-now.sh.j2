@@ -3,8 +3,8 @@
 # Give this Mac's GPU back within seconds (backend=exo): the game guard and its dead-man call this. Prints what it did, nothing if nothing ran.
 #
 # exo is told to stop, which it tells the cluster at once, and is killed 3 s later. Its runner, the process that holds the model's memory, is told at
-# the same time. Qwen4's ends within a second or two. DeepSeek's (about 107 GiB) may take 15 s: it writes its conversations to the SSD and
-# closes its RDMA connection to the other Studio. A killed process leaves that open, and enough of those stop macOS from opening any until a reboot.
+# the same time, and closes its RDMA connection to the other Studio. Qwen4's takes a second or two for that. DeepSeek's (about 107 GiB) may take 15 s: it
+# writes its conversations to the SSD first. A killed process leaves the connection open, and enough of those stop macOS from opening any until a reboot.
 # So runners are killed after {{ studio_llm_exo_runner_stop_secs }} s, not before.
 # Requests in flight lose, and Hermes falls back to the cloud. Only the home lane's processes are touched, by the lane's port and its own Python.
 set -u

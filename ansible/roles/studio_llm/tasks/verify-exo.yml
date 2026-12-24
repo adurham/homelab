@@ -30,7 +30,10 @@
         that:
           - studio_llm_residency.json.models.home.modelId == studio_llm_exo_model_id
           - studio_llm_residency.json.models.guest.modelId == studio_llm_guest_model_id
-          - studio_llm_residency.json.models.home.instances | rejectattr('maxPrefixSessions', 'equalto', studio_llm_exo_max_prefix_sessions | int) | list | length == 0
+          # by the number of its nodes: whole on one, or split over two
+          - studio_llm_residency.json.models.home.instances | map(attribute='nodes') | map('length')
+            | zip(studio_llm_residency.json.models.home.instances | map(attribute='maxPrefixSessions')) | map('join', ':')
+            | reject('in', ['1:' ~ studio_llm_exo_max_prefix_sessions, '2:' ~ studio_llm_exo_max_prefix_sessions_split]) | list | length == 0
           - studio_llm_residency.json.models.guest.instances | rejectattr('maxPrefixSessions') | list | length == 0
           - studio_llm_residency.json.stuckOn | length == 0
         fail_msg: "{{ studio_llm_residency.json | to_nice_json }}"

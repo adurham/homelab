@@ -82,21 +82,29 @@ studio_llm_exo_cluster_nodes: 2
 studio_llm_exo_ready_timeout: 900
 # Measured on Studio 1 (2026-12-21): 3 streams 101 tok/s (fork lane: 82), scaling to 143 tok/s at 6 streams.
 studio_llm_exo_max_concurrent: 6
+# Split over both Studios one instance does the work of two: 8 streams have 26 tok/s each then, as 6 have on one Studio (2026-12-21)
+studio_llm_exo_max_concurrent_split: 8
 # Finished prompts each Studio keeps in its prefix cache (maxPrefixSessions on the instance the master places); above it the least recently used
 # goes, the health check's own (service_tier flex) first. 0 = no limit. Without one a runner grows until the Mac is full (129.5 of 128 GB seen
 # 2026-12-22): every cached prompt takes at least 0.34 GB, about 3 GB in real use, and exo counts almost none of that, so a limit in bytes never fires.
 # It is in the residency file: exo launches every Qwen4 instance with it, refuses a file without it, and replaces an instance that has another.
 studio_llm_exo_max_prefix_sessions: 8
+# Split over both Studios: as many as the two instances had together. Each takes a little over half as much of a Studio then (its keys and values are
+# halved), and Qwen4 itself 39.5 GiB instead of 56
+studio_llm_exo_max_prefix_sessions_split: 16
 # --- models loaded and unloaded on request (exo's residency controller; templates/residency.json.j2) ---
-# Qwen4 on one Studio is the state of rest; DeepSeek V4.1 on both, for as long as it is used. They don't fit side by side.
+# The state of rest is one Qwen4 split over both Studios, or whole on Studio 1 while Studio 2 has a game or the cable is out; DeepSeek V4.1 is on both for
+# as long as it is used. They don't fit side by side.
 studio_llm_exo_residency_file: "{{ studio_llm_dir }}/residency.json"
 # Under this name Qwen4 is only served if it is loaded: such a request (Hermes' helper tasks, the health check) gets an instant 503 otherwise, and
 # never loads, unloads or keeps anything
 studio_llm_exo_if_loaded_alias: "qwen4-if-loaded"
-studio_llm_exo_full_at: 4                               # Qwen4 requests at once on one Studio before the second Studio gets a copy too (30 tok/s each at 3-4)
+studio_llm_exo_full_at: 4                               # only while Qwen4 can't be split and both Studios are there (the cable is out): so many requests at once on Studio 1, and Studio 2 gets a copy too
 studio_llm_guest_model_id: "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw"
 studio_llm_exo_runner_env_dir: "{{ studio_llm_dir }}/runner-env"              # one environment file per model, for its runners only (templates/runner-env)
-studio_llm_exo_thunderbolt_prefix: "192.168.201."                             # its two halves talk over the Thunderbolt cable: 0.1 ms, 70 ms over Tailscale
+# The models with a file, as exo names them: DeepSeek, and Qwen4 split over two nodes. Without it they don't start, rather than run on other settings
+studio_llm_exo_runner_envs: ["{{ studio_llm_guest_model_id }}", "{{ studio_llm_exo_model_id }}@2"]
+studio_llm_exo_thunderbolt_prefix: "192.168.201."                             # a model's two halves talk over the Thunderbolt cable: 0.1 ms, 70 ms over Tailscale
 # When a game needs the GPU: a DeepSeek runner that is told to stop has 15 s of work left (parks its conversations, closes its RDMA connection)
 studio_llm_exo_runner_stop_secs: 17
 
@@ -119,7 +127,7 @@ studio_llm_exo_env_base:
   EXO_JIT_ENABLED: "0"                     # exo's older loading on request: off, the residency controller does it. An unknown model id is a 404
   EXO_RESIDENCY_CONFIG: "{{ studio_llm_exo_residency_file }}"
   EXO_RUNNER_ENV_DIR: "{{ studio_llm_exo_runner_env_dir }}"
-  EXO_RUNNER_ENV_REQUIRED: "{{ studio_llm_guest_model_id }}"                             # without its file it doesn't start, rather than run on Qwen4's settings
+  EXO_RUNNER_ENV_REQUIRED: "{{ studio_llm_exo_runner_envs | join(',') }}"
   EXO_STABLE_RANK_ORDER: "1"               # Studio 1 is the one called: macOS lets Studio 2 call it over Thunderbolt, not the reverse
   EXO_JACCL_COORD_IP_PREFIX: "{{ studio_llm_exo_thunderbolt_prefix }}"                  # ... at this address
 studio_llm_exo_env_all: "{{ studio_llm_exo_env_base | combine({'EXO_MAX_CONCURRENT_REQUESTS': (studio_llm_exo_max_concurrent | string)}) }}"
