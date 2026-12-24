@@ -20,6 +20,7 @@ import threading
 import time
 
 import pytest
+import yaml
 
 ANSIBLE = pathlib.Path(__file__).resolve().parents[3]
 TEMPLATES = ANSIBLE / "roles/studio_llm/templates"
@@ -390,21 +391,111 @@ def test_the_roles_tasks_can_be_loaded(tmp_path, tasks):
     assert run.returncode == 0, run.stdout + run.stderr
 
 
+class Build:
+    """An exo checkout with its mlx-lm, as on a Studio"""
+
+    def __init__(self, path, of=None):
+        self.path = path
+        for part in (path, path / "mlx-lm"):
+            if of is None:
+                part.mkdir(parents=True)
+                self.git(part, "init", "-q")
+                self.commit(part, "first")
+            else:
+                shutil.copytree(of.path / part.relative_to(path) / ".git", part / ".git")
+                self.git(part, "reset", "-q", "--hard")
+        self.pin()
+
+    @staticmethod
+    def git(where, *command):
+        command = [
+            "git",
+            "-C",
+            str(where),
+            "-c",
+            "user.name=x",
+            "-c",
+            "user.email=x@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            *command,
+        ]
+        return subprocess.run(command, capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+
+    def commit(self, where, text):
+        (where / "file.py").write_text(text)
+        self.git(where, "add", "file.py")
+        self.git(where, "commit", "-q", "-m", text)
+
+    def pin(self):
+        """exo names the mlx-lm that is there"""
+        head = self.git(self.path / "mlx-lm", "rev-parse", "HEAD")
+        self.git(self.path, "update-index", "--add", "--cacheinfo", f"160000,{head},mlx-lm")
+        self.git(self.path, "commit", "-q", "--allow-empty", "-m", "pin")
+
+
+@pytest.mark.parametrize(
+    "case", ["ahead", "same", "exo behind", "mlx-lm behind", "not what it names", "edited in place"]
+)
+def test_a_build_that_would_take_a_change_back_is_refused(tmp_path, case):
+    """The role's own shell. What runs may have a newer mlx-lm than its exo names, as since 2026-12-23"""
+    tasks = yaml.safe_load((ANSIBLE / "roles/studio_llm/tasks/main.yml").read_text(encoding="utf-8"))
+    (shell,) = [it["ansible.builtin.shell"] for it in tasks if it["name"].startswith("The sources have everything")]
+    before = Build(tmp_path / "exo-next")
+    if case in ("exo behind", "mlx-lm behind"):
+        new = Build(tmp_path / "exo-residency", of=before)
+        before.commit(before.path / ("mlx-lm" if case == "mlx-lm behind" else ""), "a fix that went live")
+    else:
+        # The hot fix: mlx-lm moved on, exo didn't
+        before.commit(before.path / "mlx-lm", "a fix that went live")
+        new = Build(tmp_path / "exo-residency", of=before)
+    if case != "same":
+        new.commit(new.path, "the new build")
+    if case == "not what it names":
+        new.commit(new.path / "mlx-lm", "one more")
+    if case == "edited in place":
+        (new.path / "mlx-lm/file.py").write_text("by hand")
+    for name, value in (("studio_llm_exo_checkout", new.path), ("studio_llm_exo_live_checkout", before.path)):
+        shell = shell.replace("{{ %s }}" % name, str(value))
+    assert "{{" not in shell
+    run = subprocess.run(["bash", "-c", shell], capture_output=True, text=True, timeout=60, check=False)
+    assert run.returncode == (0 if case in ("ahead", "same") else 1), run.stdout + run.stderr
+    said = {
+        "exo behind": "exo-residency lacks",
+        "mlx-lm behind": "mlx-lm lacks",
+        "not what it names": "not at the commit exo names",
+        "edited in place": "in no commit",
+    }
+    assert said.get(case, "exo ") in run.stdout
+
+
 def test_the_role_goes_back_to_the_launcher_that_runs(tmp_path):
     """The role's own shell. It puts a new launcher in place in one run and restarts in a later one: that one must not take the new one for the old"""
     tasks = (ANSIBLE / "roles/studio_llm/tasks/main.yml").read_text(encoding="utf-8")
-    shell = tasks.split("- name: Keep the launcher and the canary of the exo that runs NOW", 1)[1].split("shell: |\n", 1)[1].split("  args:\n", 1)[0]
-    shell = textwrap.dedent(shell).replace("{{ studio_llm_bin_dir }}", f"{tmp_path}/bin").replace("{{ studio_llm_dir }}", f"{tmp_path}/llm")
+    shell = (
+        tasks.split("- name: Keep the launcher and the canary of the exo that runs NOW", 1)[1]
+        .split("shell: |\n", 1)[1]
+        .split("  args:\n", 1)[0]
+    )
+    shell = (
+        textwrap.dedent(shell)
+        .replace("{{ studio_llm_bin_dir }}", f"{tmp_path}/bin")
+        .replace("{{ studio_llm_dir }}", f"{tmp_path}/llm")
+    )
     assert "{{" not in shell
     executable(tmp_path / "tools/shasum", '#!/bin/bash\nshift 2\nexec sha256sum "$@"\n')
-    launcher, canary, stamp = (tmp_path / name for name in ("bin/studio-exo-llm.sh", "bin/studio-llm-canary.sh", "llm/run/stamp.json"))
+    launcher, canary, stamp = (
+        tmp_path / name for name in ("bin/studio-exo-llm.sh", "bin/studio-llm-canary.sh", "llm/run/stamp.json")
+    )
     executable(tmp_path / "bin/studio-llm.sh", "exec studio-exo-llm.sh\n")
     stamp.parent.mkdir(parents=True)
 
     def role(new=None):
         """A run of the role: what it keeps, and then the launcher and the canary it puts in place"""
         path = f"{tmp_path}/tools:{os.environ['PATH']}"
-        run = subprocess.run(["bash", "-c", shell], env={"PATH": path}, capture_output=True, text=True, timeout=30, check=False)
+        run = subprocess.run(
+            ["bash", "-c", shell], env={"PATH": path}, capture_output=True, text=True, timeout=30, check=False
+        )
         assert run.returncode == 0, run.stderr
         if new:
             launcher.write_text(f"{new} launcher_sha\n")

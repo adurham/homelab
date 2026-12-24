@@ -314,6 +314,27 @@
   check_mode: false
   when: studio_llm_backend == 'exo'
 
+# A build that lacks a commit of the running one takes that change back, and nothing says so: on 2026-12-23 a fix of Qwen4's speed went live as a newer
+# mlx-lm than the one the running exo names. "Running" is ~/repos/exo-next, the build before this one, whatever has been checked out there since
+- name: The sources have everything the build before has, and the mlx-lm they name
+  ansible.builtin.shell: |
+    set -u
+    new="{{ studio_llm_exo_checkout }}" before="{{ studio_llm_exo_live_checkout }}" bad=""
+    named=$(git -C "$new" rev-parse HEAD:mlx-lm)
+    [ "$(git -C "$new/mlx-lm" rev-parse HEAD)" = "$named" ] || bad="$bad mlx-lm is not at the commit exo names (git -C $new submodule update --init mlx-lm);"
+    for part in "" /mlx-lm; do
+      [ -z "$(git -C "$new$part" status --porcelain --ignore-submodules=all)" ] || bad="$bad $new$part has changes that are in no commit;"
+      commit=$(git -C "$before$part" rev-parse HEAD)
+      git -C "$new$part" merge-base --is-ancestor "$commit" HEAD 2>/dev/null || bad="$bad $new$part lacks $commit, which $before$part runs with;"
+    done
+    [ -z "$bad" ] || { echo "not a step forward:$bad merge first"; exit 1; }
+    echo "exo $(git -C "$new" rev-parse --short HEAD), mlx-lm $(git -C "$new/mlx-lm" rev-parse --short HEAD)"
+  args:
+    executable: /bin/bash
+  changed_when: false
+  check_mode: false
+  when: studio_llm_backend == 'exo'
+
 - name: Exo checkout commit (for the restart-needed stamp)
   ansible.builtin.command:
     cmd: "git -C {{ studio_llm_exo_checkout }} rev-parse --short HEAD"

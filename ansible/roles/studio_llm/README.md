@@ -83,9 +83,10 @@ open a window beside it.
 Both Studios have to run the same build (nodes of different builds don't form a cluster), so they are restarted together:
 
 1. The sources on each Studio in `studio_llm_exo_checkout`; the role checks them, the weights, the venv and the dashboard
-   before templating. A git worktree of `~/repos/exo-next` will do, with that one's `mlx-lm` copied into it (the same commit):
+   before templating. A git worktree of `~/repos/exo-next`, with the mlx-lm that the commit names:
    `git -C ~/repos/exo-next worktree add --detach ~/repos/exo-residency <commit>`, then
-   `rsync -a --exclude .git ~/repos/exo-next/mlx-lm/ ~/repos/exo-residency/mlx-lm/`.
+   `git -C ~/repos/exo-residency submodule update --init mlx-lm`. The role stops if exo-next, the build before, has a commit
+   of exo or mlx-lm that this one lacks: it would be taken back without a word. Merge it first.
 2. Converge (never restarts by itself): `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_serial=2`. The read-only
    verify fails while the old build runs: that is the "restart needed" signal. (One host at a time, the first one's failure would
    end the run before the second.) The scripts put in place leave the old build alone until somebody restarts it.
