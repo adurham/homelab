@@ -225,6 +225,8 @@ def exo_health(state, ip, port=PORT):
         health["model_ready"] = said.get("beatSecondsAgo", 0) <= 60 and (bool(said["resident"]) or busy)
         health["loaded_model"] = said["models"][said["resident"]]["modelId"] if said["resident"] else f"none ({said['state']})"
         health["on_request"] = True
+        # DeepSeek fills both Studios while it is loaded, and macOS swaps out about 10 GB for it. By design, and gone when it goes
+        health["swaps_by_design"] = said["resident"] != "home"
     return health
 
 
@@ -826,10 +828,11 @@ def build_bars(P, per_task, lane_tasks, H):
     P_wired, P_swap, P_free = P["wired"], P["swap_mb"], P["free_gb"]
     bar("wired limit is 120000", (P_wired == "120000") if P_wired else None, f"wired={P_wired or '?'}")
     bar("disk free >= 40 GB", (int(P_free) >= 40) if P_free.isdigit() else None, f"{P_free or '?'} GB free")
+    by_design = P["health"].get("swaps_by_design")
     bar(
         "swap in use < 2 GB",
-        (float(P_swap) < 2048) if P_swap.replace(".", "", 1).isdigit() else None,
-        f"{P_swap or '?'} MB",
+        (float(P_swap) < 2048) if P_swap.replace(".", "", 1).isdigit() and not by_design else None,
+        f"{P_swap or '?'} MB" + (", with DeepSeek loaded" if by_design else ""),
     )
     if exo_mode:
         stamp_detail = f"exo {P['stamp'].get('exo_git', '?')} model {P['stamp'].get('model_id', '?')} started {P['stamp'].get('started', '?')}"
@@ -977,7 +980,8 @@ def main(argv=None):
         m("admission_refused_6h", r["n503r"], lab(node))
         m("model_reloads_6h", r["loadsr"], lab(node))
         m("disk_free_gb", int(free) if free.isdigit() else None, lab(node))
-        m("swap_used_mb", float(swap) if swap.replace(".", "", 1).isdigit() else None, lab(node))
+        by_design = r["health"].get("swaps_by_design")  # this figure stands until the next report, for six hours
+        m("swap_used_mb", float(swap) if swap.replace(".", "", 1).isdigit() and not by_design else None, lab(node))
         m("report_timestamp_seconds", int(now), lab(node))
     for t in lane_tasks:  # Hermes client side: not a property of one Studio
         loc, tot = per_task.get(t, (0, 0))
@@ -1009,7 +1013,7 @@ def main(argv=None):
         "model_reloads": "Model loads in the log tail (fork: 'Loading model'; exo: 'warming up inference for instance', or, with models on request, those that went down by themselves).",
         "task_calls": "Hermes aux/agent calls by task and where they were served.",
         "disk_free_gb": "Free disk on the Studio models volume.",
-        "swap_used_mb": "Swap in use on the Studio.",
+        "swap_used_mb": "Swap in use on the Studio. Omitted while DeepSeek is loaded by an exo that loads its models on request.",
         "bars_failed": "Acceptance bars currently FAILing (primary node).",
         "bars_no_data": "Acceptance bars with not enough data to judge (primary node).",
         "report_timestamp_seconds": "Unix time this node's report was generated (alert when stale).",

@@ -992,6 +992,28 @@ def test_report_health_of_an_exo_that_loads_on_request(monkeypatch, resident, lo
     assert (health["model_ready"], health["loaded_model"], health["on_request"]) == (True, loaded, True)
 
 
+@pytest.mark.parametrize(("resident", "told"), [("home", True), ("guest", False), (None, True)])
+def test_report_leaves_out_the_swap_that_deepseek_makes(monkeypatch, tmp_path, resident, told):
+    """About 10 GB on both Studios while it is loaded, and the alert on swapping reads this figure until the next report, six hours later. (None: today's
+    lane, which says nothing of itself)"""
+    mod = load_report()
+    monkeypatch.setattr(mod, "NODES", [("studio-1", "macstudio-m4-1", "100.91.246.26"), ("studio-2", "macstudio-m4-2", "100.66.38.13")])
+    lines = {host: "120000 10112.5 85 1234" for host in ("macstudio-m4-1", "macstudio-m4-2")}
+    stamp = {"backend": "exo", "role": "master", "model_id": MODEL_ID, "exo_git": "abc1234", "started": "2026-12-21 22:00:00"}
+    monkeypatch.setattr(mod, "ssh", _cluster_report_ssh(exo_log(float(int(time.time()))), stamp, lines))
+    usual = report_http_exo()
+    said = json.dumps(residency(resident, "steady")) if resident else "{}"
+    monkeypatch.setattr(mod, "http_get", lambda ip, port, path, *a, **k: (200 if resident else 404, said) if path == "/residency" else usual(ip, port, path, *a, **k))
+    database, prom = tmp_path / "state.db", tmp_path / "lane.prom"
+    make_state_db(str(database))
+    paths = ["--prom", str(prom), "--summary", str(tmp_path / "s.txt"), "--state-db", str(database), "--cache", str(tmp_path / "c.json")]
+    assert mod.main(["--hours", "24", "--host", "macstudio-m4-1", *paths]) == 0
+    text = prom.read_text()
+    for node in ("studio-1", "studio-2"):
+        assert (f'hermes_local_lane_swap_used_mb{{node="{node}"}} 10112.5' in text) == told, node
+        assert f'hermes_local_lane_disk_free_gb{{node="{node}"}} 85' in text
+
+
 def test_report_speeds_and_cache_hits_are_qwen4s_alone():
     """DeepSeek in the same exo decodes at 21-31 tok/s: that isn't a slow Qwen4"""
     mod = load_report()
