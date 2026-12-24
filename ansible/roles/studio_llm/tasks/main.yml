@@ -335,6 +335,13 @@
   check_mode: false
   when: studio_llm_backend == 'exo'
 
+# From here on things are installed. The two Studios are one cluster: what one of them can't have, neither gets
+- name: Every Studio of this run has passed the checks so far
+  ansible.builtin.assert:
+    that: ansible_play_hosts | length == ansible_play_hosts_all | length
+    fail_msg: "{{ ansible_play_hosts_all | difference(ansible_play_hosts) | join(', ') }} has failed one (see above): nothing is installed here either"
+  when: studio_llm_backend == 'exo'
+
 - name: Exo checkout commit (for the restart-needed stamp)
   ansible.builtin.command:
     cmd: "git -C {{ studio_llm_exo_checkout }} rev-parse --short HEAD"

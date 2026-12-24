@@ -1,6 +1,13 @@
 ---
 # Restart the exo-backend lane at a quiet moment, and roll back to the previous launcher/canary/release if it does not come up healthy.
 # The rollback target was captured at the top of main.yml, BEFORE this play templated the new launcher and canary.
+
+# exo of two builds doesn't form a cluster
+- name: Every Studio of this run has come this far, or none restarts
+  ansible.builtin.assert:
+    that: ansible_play_hosts | length == ansible_play_hosts_all | length
+    fail_msg: "{{ ansible_play_hosts_all | difference(ansible_play_hosts) | join(', ') }} has failed before (see above): exo isn't restarted here either"
+
 - name: Which Studios restart together (one that drops out of the play on the way counts as failed below)
   ansible.builtin.set_fact:
     studio_llm_restarted: "{{ ansible_play_batch }}"

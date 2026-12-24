@@ -485,6 +485,36 @@ def test_the_roles_tasks_can_be_loaded(tmp_path, tasks):
     assert run.returncode == 0, run.stdout + run.stderr
 
 
+@pytest.mark.parametrize(
+    ("tasks", "gate"),
+    [("main.yml", "Every Studio of this run has passed"), ("restart-exo.yml", "Every Studio of this run has come")],
+)
+@pytest.mark.parametrize("failing", [True, False])
+def test_what_one_studio_cannot_have_neither_gets(tmp_path, tasks, gate, failing):
+    """In the rehearsal Studio 2 had failed a check, and Studio 1 went on alone with a new build"""
+    play = yaml.safe_load((ANSIBLE / "roles/studio_llm/tasks" / tasks).read_text(encoding="utf-8"))
+    (task,) = [it for it in play if it["name"].startswith(gate)]
+    before = {
+        "name": "A check",
+        "ansible.builtin.fail": {"msg": "x"},
+        "when": f"{failing} and inventory_hostname == 'studio-2'",
+    }
+    after = {
+        "name": "What follows",
+        "ansible.builtin.file": {"path": f"{tmp_path}/{{{{ inventory_hostname }}}}", "state": "touch"},
+    }
+    play = {"hosts": "all", "connection": "local", "gather_facts": False, "tasks": [before, task, after]}
+    play |= {"serial": 2, "vars": {"studio_llm_backend": "exo"}}
+    (tmp_path / "play.yml").write_text(yaml.safe_dump([play]))
+    (tmp_path / "ansible.cfg").write_text("[defaults]\n")
+    environment = {**os.environ, "ANSIBLE_CONFIG": str(tmp_path / "ansible.cfg")}
+    command = ["ansible-playbook", "-i", "studio-1,studio-2", str(tmp_path / "play.yml")]
+    run = subprocess.run(command, capture_output=True, text=True, env=environment, timeout=120, check=False)
+    assert (run.returncode != 0) == failing, run.stdout + run.stderr
+    assert sorted(it.name for it in tmp_path.glob("studio-*")) == ([] if failing else ["studio-1", "studio-2"])
+    assert ("studio-2 has failed" in run.stdout + run.stderr) == failing
+
+
 class Build:
     """An exo checkout with its mlx-lm, as on a Studio"""
 
