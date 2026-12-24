@@ -37,8 +37,7 @@ def test_studio_1s_half_is_out_before_it_is_killed():
 
 
 def test_neither_model_starts_without_its_file():
-    needed = [name.replace("{{ studio_llm_exo_model_id }}", MODEL) for name in DEFAULTS["studio_llm_exo_runner_envs"]]
-    assert needed == ["{{ studio_llm_guest_model_id }}", f"{MODEL}@2"]
+    """(Which ones those are, with the switch on and off: test_studio_exo_launcher.py)"""
     assert (
         DEFAULTS["studio_llm_exo_env_base"]["EXO_RUNNER_ENV_REQUIRED"] == "{{ studio_llm_exo_runner_envs | join(',') }}"
     )

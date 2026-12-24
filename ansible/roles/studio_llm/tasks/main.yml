@@ -390,7 +390,7 @@
   when: studio_llm_backend == 'exo'
 
 # exo reads it when it starts a runner of this model: a change counts from its next load, without a restart
-- name: The runner environments of DeepSeek, and of Qwen4 split over both Studios
+- name: The runner environments (of DeepSeek, and of Qwen4 if it may be split over both Studios)
   ansible.builtin.template:
     src: "runner-env/{{ item | replace('/', '--') }}.env.j2"
     dest: "{{ studio_llm_exo_runner_env_dir }}/{{ item | replace('/', '--') }}.env"

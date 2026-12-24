@@ -32,17 +32,18 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
 * **Discovery MUST use the Tailscale IPs, not the LAN IPs.** macOS 26/27 TCC blocks local-subnet traffic from
   nohup/detached processes; LAN discovery produced split-brain (both nodes elected themselves master,
   `nodeIdentities=1`). With Tailscale IPs `/state` shows `nodeIdentities=2` within ~15 s.
-* **What is loaded is exo's own business** (its residency controller, `src/exo/api/residency`): Qwen4, split over both
-  Studios, when nothing else is asked for; whole on Studio 1 while Studio 2 has a game or the cable is out; and DeepSeek on
-  both Studios for as long as it is used. The launcher only starts and stops exo. See "Models on request" below.
+* **What is loaded is exo's own business** (its residency controller, `src/exo/api/residency`): Qwen4 on Studio 1 when
+  nothing else is asked for, a second one on Studio 2 when two requests overlap for 20 s, and DeepSeek on both Studios for as
+  long as it is used. The launcher only starts and stops exo; exo itself goes on through every swap. See "Models on request"
+  below. (`studio_llm_exo_home_split: true` makes one Qwen4 split over both Studios the state of rest. It is off.)
 * `--health` is 0 when the controller works and a model serves, is being loaded, or loading is paused by hand; on the
   worker, when its exo runs and is in the cluster. Studio 2 needs no model of its own.
-* Cold start works in EITHER order: the master waits 45 s for the worker (15 s if somebody waits for an answer), then
-  serves Qwen4 alone, and splits it once the worker is there and nobody uses it; the worker's beacon retries forever.
+* Cold start works in EITHER order: the master serves Qwen4 without waiting for the worker (with the split form it waits 45 s,
+  15 s if somebody waits for an answer, and splits Qwen4 later otherwise); the worker's beacon retries forever.
 * Prefix cache: every Qwen4 instance is launched with a limit on finished prompts (`maxPrefixSessions`), from the residency
-  file: `studio_llm_exo_max_prefix_sessions_split` (16) when it is split, `studio_llm_exo_max_prefix_sessions` (8) when it is
-  whole. exo refuses a file without one and replaces an instance that has another value. The least recently used prompt goes
-  first, and before all others the watchdog's health check, which asks for `service_tier: flex`.
+  file: `studio_llm_exo_max_prefix_sessions` (8), or `studio_llm_exo_max_prefix_sessions_split` (16) for a split one. exo
+  refuses a file without one and replaces an instance that has another value. The least recently used prompt goes first, and
+  before all others the watchdog's health check, which asks for `service_tier: flex`.
 * GPU memory: `iogpu.disable_wired_collector` is 1 while exo runs and 0 without it (the launcher and the game's stop
   script set it). With 0 a DeepSeek load crawls or never ends; the loader refuses to start one then.
 * Stamp `~/llm/run/stamp.json` records `role`, `cluster`, `namespace`, `peers` (verify-exo checks them plus the env
@@ -50,11 +51,10 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
 
 ### Models on request
 
-`~/llm/residency.json` (`templates/residency.json.j2`, the same on both Studios) says which two models, where each goes
-(Qwen4 in two forms: `home_split` over both Studios, `home` whole on one), its settings, and how much memory must be free.
-exo reads it as it starts and stops at a mistake in it; the role has exo check it before it is put in place. The timers are
-exo's defaults (`src/exo/shared/residency_config.py`); one can be changed with a `"timers"` entry. Without `home_split`
-Qwen4 always runs whole, and gets a second copy on Studio 2 while four or more requests at once are too much for the first.
+`~/llm/residency.json` (`templates/residency.json.j2`, the same on both Studios) says which two models, where each goes, its
+settings, and how much memory must be free. exo reads it as it starts and stops at a mistake in it; the role has exo check it
+before it is put in place. The timers are exo's defaults (`src/exo/shared/residency_config.py`); one can be changed with a
+`"timers"` entry. Qwen4 is in it once (`home`, whole) and, with `studio_llm_exo_home_split: true`, also as `home_split`.
 
 | | |
 |---|---|
@@ -65,12 +65,15 @@ Qwen4 always runs whole, and gets a second copy on Studio 2 while four or more r
 | nobody uses DeepSeek for 30 min | Qwen4 comes back by itself |
 | more than 6 swaps within an hour | DeepSeek calls get a 503 for 15 min, and an alert; Qwen4 stays |
 | a call for `qwen4-if-loaded`, or with `service_tier: flex` | served if Qwen4 is loaded, 503 at once if not; loads, unloads and keeps nothing |
-| a game on Studio 2 | whatever is loaded loses its half there; Qwen4 is loaded whole on Studio 1 within a minute, DeepSeek calls are 503 until the Studio is back. A request whose prompt was still being read starts again by itself, an answer being written ends with an error |
-| Studio 2 is back | Qwen4 is split again once nobody has used it for 10 min, or for 5 if that has taken four hours. It loses its cached prompts, so it waits for a long pause. Requests that come meanwhile (about 30 s) are held |
-| the cable is out | the same as a game, once nothing has been answered for 2 min |
+| two Qwen4 requests at once for 20 s | a second Qwen4 is loaded on Studio 2 (10 to 20 s, meanwhile the first one serves both) and takes requests; it stays until DeepSeek is asked for |
+| a game on Studio 2 | the Qwen4 on Studio 1 goes on; a second one there ends, with the answers it was writing. DeepSeek ends, and Qwen4 is loaded on Studio 1 within a minute. DeepSeek calls are 503 until the Studio is back |
+| Studio 2 can't be reached | the same, but only after 15 s for DeepSeek; a shorter cut ends the answers that need Studio 2, and what is loaded stays loaded |
 
-    curl -s http://192.168.86.77:52600/residency | jq     # what is loaded, in which form (homeForm), what is happening and why, the last transitions
-    curl -X POST http://192.168.86.77:52600/residency/form/whole      # Qwen4 whole on Studio 1, until .../form/auto or a restart; .../form/split. Waits for the requests in flight
+With the split form Qwen4 is on both Studios when nothing else is asked for. A game or a cable that is out make it whole on Studio 1 within a minute
+(a request whose prompt was still being read starts again by itself, an answer being written ends with an error). It is split again once nobody has used it
+for 10 min, or for 5 if that has taken four hours: its cached prompts are lost with that. By hand: `POST .../residency/form/whole`, `/form/split`, `/form/auto`.
+
+    curl -s http://192.168.86.77:52600/residency | jq     # what is loaded, what is happening and why, the last transitions
     curl -X POST http://192.168.86.77:52600/residency/load/guest      # DeepSeek now (load/home: Qwen4). Waits for the requests in flight
     curl -X POST http://192.168.86.77:52600/residency/pause           # work on the cluster by hand; .../resume afterwards
     ssh macstudio-m4-1 tail -f .exo/exo_log/residency.jsonl           # every transition, with the memory before and after
@@ -79,7 +82,7 @@ Qwen4 always runs whole, and gets a second copy on Studio 2 while four or more r
 `~/llm/runner-env/<org>--<model>.env`, and so have a split Qwen4's, `<org>--<model>@2.env`: the settings of the RDMA links
 between the halves. They are read at each load; no other model's runner sees them, and a whole Qwen4 has none. DeepSeek's
 conversations are written to the SSD (`~/.exo/dsv41_park`) when it is unloaded and taken up again by the next load; Qwen4's
-cached prompts are lost with each load, which is why it changes its form only when nobody uses it.
+cached prompts are lost with each load: after DeepSeek, a long chat is read once again.
 
 `dsv-mode` and the broker (`ansible/files/workstation/dsv41`) are not needed with this build, and `dsv-mode` refuses to
 open a window beside it.

@@ -4,9 +4,14 @@
 #   rig signal (see studio-llm-rig-check.sh) -> touch rig-hold, stop the home exo lane on :{{ studio_llm_port }} NOW (studio-llm-stop-now.sh;
 #                                                in-flight requests lose, which is what "rigs always win" means; Hermes falls back to cloud)
 #   quiet for RIG_QUIET_SECS                  -> remove rig-hold; the watchdog cron then restarts the lane (the launcher re-checks first)
+{% if studio_llm_exo_home_split | bool %}
 # Whatever is loaded has half of itself here, so it ends. exo on Studio 1 sees this one go and loads Qwen4 there, whole, within a minute: requests whose
 # prompt was still being read start again on it, answers being written are lost, DeepSeek requests get a 503 at once. When this Studio is back, DeepSeek
 # can be asked for again, and Qwen4 is split again once nobody has used it for 10 minutes.
+{% else %}
+# The Qwen4 on Studio 1 goes on. A second one here ends, with the answers it was writing. DeepSeek has half of itself here, so it ends, and exo on Studio 1
+# loads Qwen4 there within a minute. DeepSeek requests get a 503 at once until this Studio is back.
+{% endif %}
 # Test overrides (never set in production): RIG_QUIET_SECS, RIG_ITERATIONS, RIG_STATE_DIR plus the check script's own.
 set -u
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin

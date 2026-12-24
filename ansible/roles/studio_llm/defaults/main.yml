@@ -94,17 +94,22 @@ studio_llm_exo_max_prefix_sessions: 8
 # halved), and Qwen4 itself 39.5 GiB instead of 56
 studio_llm_exo_max_prefix_sessions_split: 16
 # --- models loaded and unloaded on request (exo's residency controller; templates/residency.json.j2) ---
-# The state of rest is one Qwen4 split over both Studios, or whole on Studio 1 while Studio 2 has a game or the cable is out; DeepSeek V4.1 is on both for
-# as long as it is used. They don't fit side by side.
+# The state of rest is one whole Qwen4 on Studio 1. A second one comes to Studio 2 when two requests overlap (studio_llm_exo_full_at), and stays until
+# DeepSeek V4.1 is asked for, which is on both Studios for as long as it is used. They don't fit side by side.
+# true: the state of rest is one Qwen4 split over both Studios instead (whole on Studio 1 while Studio 2 has a game or the cable is out). Off until exo's
+# link between the Studios outlives a drop (exo's branch link/multipath-20261224): a drop would end every Qwen4 reply under way
+studio_llm_exo_home_split: false
 studio_llm_exo_residency_file: "{{ studio_llm_dir }}/residency.json"
 # Under this name Qwen4 is only served if it is loaded: such a request (Hermes' helper tasks, the health check) gets an instant 503 otherwise, and
 # never loads, unloads or keeps anything
 studio_llm_exo_if_loaded_alias: "qwen4-if-loaded"
-studio_llm_exo_full_at: 4                               # only while Qwen4 can't be split and both Studios are there (the cable is out): so many requests at once on Studio 1, and Studio 2 gets a copy too
+# So many requests at once on Studio 1, for 20 s, and Studio 2 gets a Qwen4 too (helpers don't count). A conversation leaves the copy that has its prompt
+# cached when that one is as busy as this and the other isn't. With the split form it only comes to that while Qwen4 can't be split
+studio_llm_exo_full_at: 2
 studio_llm_guest_model_id: "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw"
 studio_llm_exo_runner_env_dir: "{{ studio_llm_dir }}/runner-env"              # one environment file per model, for its runners only (templates/runner-env)
 # The models with a file, as exo names them: DeepSeek, and Qwen4 split over two nodes. Without it they don't start, rather than run on other settings
-studio_llm_exo_runner_envs: ["{{ studio_llm_guest_model_id }}", "{{ studio_llm_exo_model_id }}@2"]
+studio_llm_exo_runner_envs: "{{ [studio_llm_guest_model_id] + ([studio_llm_exo_model_id ~ '@2'] if (studio_llm_exo_home_split | bool) else []) }}"
 studio_llm_exo_thunderbolt_prefix: "192.168.201."                             # a model's two halves talk over the Thunderbolt cable: 0.1 ms, 70 ms over Tailscale
 # When a game needs the GPU: a DeepSeek runner that is told to stop has 15 s of work left (parks its conversations, closes its RDMA connection)
 studio_llm_exo_runner_stop_secs: 17

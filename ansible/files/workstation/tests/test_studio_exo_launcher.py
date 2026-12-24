@@ -94,7 +94,16 @@ def said(resident="home", state="steady", beat=0.5, **models):
 @pytest.fixture(scope="module")
 def rendered(tmp_path_factory):
     """The scripts for both Studios, with @HOME@ in place of the Mac's home directory"""
-    out = tmp_path_factory.mktemp("rendered")
+    return render(tmp_path_factory.mktemp("rendered"))
+
+
+@pytest.fixture(scope="module")
+def rendered_split(tmp_path_factory):
+    """... with the switch for a split Qwen4 on"""
+    return render(tmp_path_factory.mktemp("split"), "-e", "studio_llm_exo_home_split=true")
+
+
+def render(out, *more):
     (out / "inventory").mkdir()
     shutil.copy(ANSIBLE / "inventory/mac_studios.yml", out / "inventory")
     names = ["studio-exo-llm.sh", "studio-exo-llm-canary.sh", "studio-exo-llm-stop-now.sh", "residency.json"]
@@ -122,7 +131,7 @@ def rendered(tmp_path_factory):
         "--tags",
         "render",
     ]
-    command += ["-e", "studio_llm_user_home=@HOME@", "-e", "studio_llm_exo_env_sha=0123456789ab"]
+    command += ["-e", "studio_llm_user_home=@HOME@", "-e", "studio_llm_exo_env_sha=0123456789ab", *more]
     environment = {
         **os.environ,
         "ANSIBLE_ROLES_PATH": str(ANSIBLE / "roles"),
@@ -301,9 +310,31 @@ def worker(tmp_path, rendered):
 # --- the residency file --------------------------------------------------------------------------------------------------------------------------------------
 
 
-def test_both_studios_get_the_same_residency_file_with_every_setting_said(rendered):
+def required_environments(rendered, name):
+    """The models that don't start without an environment file of their own"""
+    text = (rendered / f"{name}-studio-exo-llm.sh").read_text(encoding="utf-8")
+    (line,) = [it for it in text.splitlines() if it.startswith("export EXO_RUNNER_ENV_REQUIRED=")]
+    return line.split("=", 1)[1].strip("'\"").split(",")
+
+
+def test_qwen4_is_whole_and_a_second_request_brings_the_second_one(rendered):
+    """The switch is off: one Qwen4 on Studio 1, and another on Studio 2 once two requests overlap"""
     files = [json.loads((rendered / f"{name}-residency.json").read_text()) for name in ("studio-1", "studio-2")]
     assert files[0] == files[1]
+    assert set(files[0]) == {"home", "guest", "home_full_at"}
+    assert files[0]["home_full_at"] == 2
+    home, guest = files[0]["home"], files[0]["guest"]
+    assert (home["nodes"], home["max_replicas"], home["settings"]) == (1, 2, {"maxPrefixSessions": 8})
+    assert (guest["model_id"], guest["nodes"], guest["settings"]["maxPrefixSessions"]) == (DEEPSEEK, 2, 4)
+    for name in ("studio-1", "studio-2"):
+        # Nor does exo ask for the environment of a split one's runners, which isn't installed then
+        assert required_environments(rendered, name) == [DEEPSEEK]
+
+
+def test_with_the_switch_both_studios_get_the_same_file_with_every_setting_said(rendered_split):
+    files = [json.loads((rendered_split / f"{name}-residency.json").read_text()) for name in ("studio-1", "studio-2")]
+    assert files[0] == files[1]
+    assert required_environments(rendered_split, "studio-1") == [DEEPSEEK, f"{QWEN4}@2"]
     home, split, guest = files[0]["home"], files[0]["home_split"], files[0]["guest"]
     assert (home["model_id"], home["nodes"], home["sharding"], home["instance_meta"]) == (
         QWEN4,
@@ -339,18 +370,24 @@ def test_the_limit_on_cached_prompts_is_the_role_variable():
 
 
 @pytest.mark.parametrize(
-    ("instances", "right"),
+    ("switch", "form", "instances", "right"),
     [
-        ([(2, 16)], True),
-        ([(1, 8)], True),
-        ([(1, 8), (1, 8)], True),
-        ([], True),
-        ([(2, 8)], False),
-        ([(1, 16)], False),
-        ([(1, None)], False),
+        (True, {}, [(2, 16)], True),
+        (True, {}, [(1, 8)], True),
+        (True, {}, [], True),
+        (True, {}, [(2, 8)], False),
+        (True, {}, [(1, 16)], False),
+        (True, None, [(1, 8)], False),  # exo runs with a file that has no split form
+        (False, None, [(1, 8)], True),
+        (False, None, [(1, 8), (1, 8)], True),
+        (False, None, [], True),  # DeepSeek is loaded, or something is on its way
+        (False, None, [(1, 16)], False),
+        (False, None, [(1, None)], False),
+        (False, None, [(2, 16)], False),
+        (False, {}, [(1, 8)], False),  # exo wasn't started again since the switch was on
     ],
 )
-def test_the_roles_check_knows_both_forms_of_qwen4(tmp_path, instances, right):
+def test_the_roles_check_knows_which_forms_of_qwen4_there_may_be(tmp_path, switch, form, instances, right):
     """The role's own task: split over two nodes it has another limit on cached prompts than whole on one"""
     verify = yaml.safe_load((ANSIBLE / "roles/studio_llm/tasks/verify-exo.yml").read_text(encoding="utf-8"))
     (task,) = [it for it in verify[0]["block"] if it["name"].startswith("The two models are the wanted ones")]
@@ -358,6 +395,7 @@ def test_the_roles_check_knows_both_forms_of_qwen4(tmp_path, instances, right):
     home = [{"nodes": ["a", "b"][:nodes], "maxPrefixSessions": limit} for nodes, limit in instances]
     said = {
         "models": {"home": {"modelId": QWEN4, "instances": home}, "guest": {"modelId": DEEPSEEK, "instances": []}},
+        "homeForm": form,
         "stuckOn": [],
     }
     play = {"hosts": "all", "connection": "local", "gather_facts": False, "tasks": [task]}
@@ -365,6 +403,7 @@ def test_the_roles_check_knows_both_forms_of_qwen4(tmp_path, instances, right):
         name: value for name, value in defaults.items() if name.startswith("studio_llm_") and "{" not in str(value)
     }
     play["vars"]["studio_llm_residency"] = {"json": said}
+    play["vars"]["studio_llm_exo_home_split"] = switch
     (tmp_path / "play.yml").write_text(yaml.safe_dump([play]))
     (tmp_path / "ansible.cfg").write_text("[defaults]\n")
     environment = {**os.environ, "ANSIBLE_CONFIG": str(tmp_path / "ansible.cfg")}
@@ -392,7 +431,7 @@ def test_a_start(studio):
     args, env = (json.loads((studio.fake / name).read_text()) for name in ("args.json", "env.json"))
     assert "--force-master" in args and "--no-api" not in args
     assert env["EXO_RESIDENCY_CONFIG"] == f"{studio.home}/llm/residency.json"
-    assert env["EXO_RUNNER_ENV_REQUIRED"].split(",") == [DEEPSEEK, f"{QWEN4}@2"]
+    assert env["EXO_RUNNER_ENV_REQUIRED"] == DEEPSEEK
     assert (env["EXO_JIT_ENABLED"], env["EXO_STABLE_RANK_ORDER"], env["EXO_JACCL_COORD_IP_PREFIX"]) == (
         "0",
         "1",

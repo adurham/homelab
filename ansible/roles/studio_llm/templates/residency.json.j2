@@ -10,6 +10,7 @@
     "min_free_gib": 62,
     "load_max_s": 180
   },
+{% if studio_llm_exo_home_split | bool %}
   "home_split": {
     "model_id": {{ studio_llm_exo_model_id | to_json }},
     "sharding": "Tensor",
@@ -21,6 +22,7 @@
     "no_progress_s": 90,
     "load_max_s": 180
   },
+{% endif %}
   "guest": {
     "model_id": {{ studio_llm_guest_model_id | to_json }},
     "sharding": "Tensor",
