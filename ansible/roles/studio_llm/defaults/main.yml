@@ -46,9 +46,10 @@ studio_llm_drafter_path: "{{ studio_llm_models_dir }}/qwen4-35b-a3b-oQ8e-mtp-dra
 
 # --- exo backend (studio_llm_backend: exo) ---
 # Two directories, the same on both Studios. The sources: exo's branch residency/controller-20261223, which loads and unloads its models on request, with
-# its mlx-lm. And the venv with the compiled mlx, and the dashboard: those of the build before it (~/repos/exo-next, exo 25e5c200c), which differs in
-# Python files only. With exo-next in the first line as well, and the rest of this change taken back, the lane is what it was. Nodes of different
-# builds don't form a cluster: both Studios have to change, and restart, together.
+# its mlx-lm. And the venv with the compiled mlx, and the dashboard: those of the build before it, ~/repos/exo-next, whatever is checked out there (exo
+# 47c56a6d4 since 2026-12-23). This one contains that, or the role stops, and differs from it in Python files only. With exo-next in the first line as
+# well, and the rest of this change taken back, the lane is what it was. Nodes of different builds don't form a cluster: both Studios have to change, and
+# restart, together.
 studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-residency"       # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm
 studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo-next"       # venv and dashboard: don't delete it
 studio_llm_exo_python: "{{ studio_llm_exo_live_checkout }}/.venv/bin/python"
