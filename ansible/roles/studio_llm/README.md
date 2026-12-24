@@ -117,15 +117,16 @@ Legacy single-node mode is still available with `-e studio_llm_exo_role=single` 
 
 ### Local network access (by hand, once per Studio; not done yet)
 
-macOS lets no program use the local network that nobody has allowed to, except what `launchd` or root runs, or an ssh session
-(Apple's TN3179). About a minute after each start of exo it has cut the connections that Studio 1 made to Studio 2's local
+macOS lets no program use the local network that nobody has allowed to, except a daemon of `launchd`'s (an agent isn't one), what
+root runs, and an ssh session (Apple's TN3179). About a minute after each start of exo it has cut the connections that Studio 1 made to Studio 2's local
 addresses, and allowed no new ones; that fits the end of the ssh session that starts exo. The link lives with that: the
 connections that Studio 2 made stay. An administrator can exempt networks (macOS 15.5 and later), for every program:
 
     sudo defaults write com.apple.network.local-network AllowedEthernetLocalNetworkAddresses -array 192.168.201.0/24 192.168.86.0/24 fe80::/10
 
-It hasn't been tried on these Macs. Whether it works: two minutes after a restart `~/Library/Logs/studio-llm.log` on Studio 1 has no
-`Broken pipe` from the link, and Studio 1 still reaches Studio 2 at `192.168.86.27`.
+It hasn't been tried on these Macs, and Apple's note speaks of wired Ethernet: whether the Thunderbolt interface counts has to be
+seen. Whether it works: two minutes after a restart exo on Studio 1 still has a connection of its own to each of Studio 2's
+addresses: `lsof -nP -iTCP:52614 -sTCP:ESTABLISHED | grep -- '->192.168.*:52614'` shows both.
 
 ### Operating the exo launcher
 
