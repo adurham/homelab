@@ -6,7 +6,7 @@
 #   quiet for RIG_QUIET_SECS                  -> remove rig-hold; the watchdog cron then restarts the lane (the launcher re-checks first)
 # Whatever is loaded has half of itself here, so it ends. exo on Studio 1 sees this one go and loads Qwen4 there, whole, within a minute: requests whose
 # prompt was still being read start again on it, answers being written are lost, DeepSeek requests get a 503 at once. When this Studio is back, DeepSeek
-# can be asked for again, and Qwen4 is split again once nobody has used it for 5 minutes.
+# can be asked for again, and Qwen4 is split again once nobody has used it for 10 minutes.
 # Test overrides (never set in production): RIG_QUIET_SECS, RIG_ITERATIONS, RIG_STATE_DIR plus the check script's own.
 set -u
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin

@@ -273,9 +273,9 @@ def lane_rules():
         "OK", None))
     out.append((
         "studio_residency_whole", "Qwen4 has been on one Studio for hours though both are free",
-        'max(min_over_time(hermes_lane_probe_exo_home_whole_seconds{node="studio-1"}[10m])) > bool 10800',
-        "5m", "warning", "Qwen4 has run whole on Studio 1 for more than 3 hours, with Studio 2 in the cluster and no DeepSeek loaded",
-        "It should be split over both by then (after 2 h it changes at the first moment without a request), for the memory and the longer context. "
+        'max(min_over_time(hermes_lane_probe_exo_home_whole_seconds{node="studio-1"}[10m])) > bool 36000',
+        "5m", "warning", "Qwen4 has run whole on Studio 1 for more than 10 hours, with Studio 2 in the cluster and no DeepSeek loaded",
+        "It should be split over both by then (after 8 h a pause of 30 s is enough for that), for the memory and the longer context. "
         "It serves meanwhile. Why not: curl -s http://192.168.86.77:52600/residency | jq .homeForm: byHand (somebody set the form: "
         "curl -X POST http://192.168.86.77:52600/residency/form/auto), splitProblem (the Thunderbolt cable, or memory on Studio 2), splitFailures "
         "(loads that failed; 'log' in the same answer says how).",

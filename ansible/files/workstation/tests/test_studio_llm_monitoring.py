@@ -949,7 +949,7 @@ def test_probe_tells_faults_from_the_rules_at_work(monkeypatch):
     ("form", "split", "whole"),
     [
         ({"now": "split", "wholeForSeconds": 0}, 1, 0),
-        ({"now": "whole", "wholeForSeconds": 11000}, 0, 11000),
+        ({"now": "whole", "wholeForSeconds": 40000}, 0, 40000),
         ({"now": None, "wholeForSeconds": 0}, 0, 0),
         (None, 0, 0),  # it is only meant to run whole
     ],
