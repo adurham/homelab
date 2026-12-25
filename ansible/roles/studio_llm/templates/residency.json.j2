@@ -13,7 +13,7 @@
 {% if studio_llm_exo_home_split | bool %}
   "home_split": {
     "model_id": {{ studio_llm_exo_model_id | to_json }},
-    "sharding": "Tensor",
+    "sharding": {{ studio_llm_exo_home_split_sharding | to_json }},
     "instance_meta": "MlxJaccl",
     "nodes": 2,
     "coordinator_prefix": {{ studio_llm_exo_thunderbolt_prefix | to_json }},

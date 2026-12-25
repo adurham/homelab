@@ -18,12 +18,16 @@
     cp -p {{ studio_llm_dir }}/run/stamp.json {{ studio_llm_dir }}/run/stamp.prev.json 2>/dev/null || true
   changed_when: false
 
-- name: Wait for the lane to go quiet (log silent for 5s, up to 3 min), then stop the exo lane
+# Nobody is cut off: Studio 1 stops at a moment without a request in flight, Studio 2 after it. Without such a moment nothing is stopped at all, and exo goes
+# on with what it was started with
+- name: Stop exo as soon as no request is in flight
   ansible.builtin.shell: |
     set -u
     set -o pipefail
     LOGF={{ studio_llm_log }}
-    for i in $(seq 1 36); do a=$(stat -f %z "$LOGF"); sleep 5; b=$(stat -f %z "$LOGF"); [ "$a" = "$b" ] && break; done
+    {% if not (studio_llm_restart_busy | bool) %}
+    /bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --wait-quiet {{ (studio_llm_quiet_wait_secs | int) + (180 if studio_llm_exo_role == 'worker' else 0) }} || exit 3
+    {% endif %}
     /bin/bash {{ studio_llm_bin_dir }}/studio-exo-llm.sh --stop >>"$LOGF" 2>&1 || true
     for i in $(seq 1 60); do pgrep -f "[-]m exo .*--api-port {{ studio_llm_port }}" >/dev/null || break; sleep 1; done
     pgrep -f "[-]m exo .*--api-port {{ studio_llm_port }}" >/dev/null && { pkill -9 -f "[-]m exo .*--api-port {{ studio_llm_port }}"; sleep 3; }
@@ -36,7 +40,8 @@
   args:
     executable: /bin/bash
   changed_when: true
-  failed_when: false        # whatever went wrong here, the lane may be down now: the start, the checks and the way back below have to follow
+  register: studio_llm_stopped
+  failed_when: studio_llm_stopped.rc == 3        # whatever else went wrong, the lane may be down now: the start, the checks and the way back have to follow
 
 # The exo backend serves the .REAL weights directory directly: no offload-view swap/unswap step here.
 
@@ -112,6 +117,7 @@
           cp -p {{ studio_llm_bin_dir }}/studio-llm.sh.prev {{ studio_llm_bin_dir }}/studio-llm.sh
         fi
         [ -f {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev ] && cp -p {{ studio_llm_bin_dir }}/studio-llm-canary.sh.prev {{ studio_llm_bin_dir }}/studio-llm-canary.sh
+        [ -f {{ studio_llm_exo_residency_file }}.prev ] && cp -p {{ studio_llm_exo_residency_file }}.prev {{ studio_llm_exo_residency_file }}
         {% if studio_llm_prev_release.stdout | length > 0 %}ln -sfn {{ studio_llm_prev_release.stdout }} {{ studio_llm_dir }}/current{% endif %}
 
         rm -rf {{ studio_llm_state_dir }}/studio-llm.lock

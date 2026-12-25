@@ -19,6 +19,8 @@
 # Usage:
 #   studio-exo-llm.sh              start this node's exo if it isn't running, and wait until the lane serves (idempotent; single-flight lock)
 #   studio-exo-llm.sh --stop       stop this node's exo (on the master: no more loading, then the models go, DeepSeek writing its conversations to the SSD)
+#   studio-exo-llm.sh --wait-quiet S   wait until no request is in flight, for S seconds at the most (then exit 3). The API on Studio 1 has them all: the
+#                                  worker waits until that is gone, so that a model on both Studios is unloaded while both halves of it are there
 #   studio-exo-llm.sh --health     exit 0 iff the lane is as it should be: a model serves, or one is being loaded, or loading is paused by hand;
 #                                  on the worker: its exo runs and the master has it in the cluster
 #   studio-exo-llm.sh --status     print lane state (role, cluster, peers, processes, health)
@@ -232,6 +234,33 @@ runners_here() {
   done
 }
 
+# Requests in flight or waiting, of every kind; nothing without an answer
+in_flight() {
+  curl -s -m 5 "$1/residency" 2>/dev/null | "$PY_STD" -c 'import json, sys
+try: print(sum(it["inFlight"] + it["waiting"] for it in json.load(sys.stdin)["models"].values()))
+except Exception: pass' 2>/dev/null
+}
+
+cmd_wait_quiet() {
+  local base=$API end=$((SECONDS + ${1:-900})) n silent=0
+  [ "$ROLE" != worker ] || base=$MASTER_API
+  while :; do
+    n=$(in_flight "$base")
+    if [ -z "$n" ]; then
+      silent=$((silent + 1))      # exo is gone, and not just slow for once
+      [ "$silent" -lt 3 ] || { say "no exo answers at $base"; return 0; }
+    else
+      silent=0
+      if [ "$n" = 0 ] && [ "$ROLE" != worker ]; then
+        sleep 1
+        [ "$(in_flight "$base")" != 0 ] || { say "no request in flight"; return 0; }
+      fi
+    fi
+    [ "$SECONDS" -lt "$end" ] || { say "not quiet within ${1:-900} s: ${n:-?} request(s) in flight at $base"; return 3; }
+    sleep 1
+  done
+}
+
 cmd_stop() {
   local ids iid n i pids kids alive p fpid
   # Or the controller would load again what is stopped here
@@ -391,10 +420,11 @@ print_plan() {
 case "${1:-}" in
   --help|-h|help) usage; exit 0 ;;
   --stop|stop) cmd_stop; exit $? ;;
+  --wait-quiet) cmd_wait_quiet "${2:-}"; exit $? ;;
   --health|health) cmd_health; exit $? ;;
   --status|status) cmd_status; exit 0 ;;
   "") ;;
-  *) echo "usage: $(basename "$0") [--stop|--health|--status|--help]" >&2; exit 2 ;;
+  *) echo "usage: $(basename "$0") [--stop|--wait-quiet S|--health|--status|--help]" >&2; exit 2 ;;
 esac
 
 if [ "$DRY_RUN" = 1 ]; then

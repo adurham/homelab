@@ -9,7 +9,7 @@ plus the watchdog canary, the rig-first guard (Studio 2), the LAN route guard an
 | value | server | model id | notes |
 |---|---|---|---|
 | `fork` (default) | `mlx_vlm.server` from the pinned `adurham/mlx-vlm` release (`v0.8.3+adurham.9`) + MTP drafter | `/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` | existing path; all fork templates render byte-for-byte as before |
-| `exo` | ONE 2-node exo **cluster** that loads Qwen4 and DeepSeek V4.1 on request: sources in `~/repos/exo-residency` (`PYTHONPATH=<checkout>/src:<checkout>/mlx-lm`), venv and dashboard of `~/repos/exo-next`, the build before it (it differs in Python files only) | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`, `LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw`; `qwen4-if-loaded` for helpers | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
+| `exo` | ONE 2-node exo **cluster** that loads Qwen4 and DeepSeek V4.1 on request: sources in `~/repos/exo-qwen4-split` (`PYTHONPATH=<checkout>/src:<checkout>/mlx-lm`), venv and dashboard of `~/repos/exo-next`, the build before it (it differs in Python files only) | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`, `LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw`; `qwen4-if-loaded` for helpers | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
 
 Common to both: `~/bin/studio-llm-start.sh` (cron self-ssh start), lock `~/.exo/studio-llm.lock`, hold
 `~/.exo/hold-local-llm`, log `~/Library/Logs/studio-llm.log`, other-lane guard on ports 52415/52416, wired limit,
@@ -32,14 +32,14 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
 * **Discovery MUST use the Tailscale IPs, not the LAN IPs.** macOS 26/27 TCC blocks local-subnet traffic from
   nohup/detached processes; LAN discovery produced split-brain (both nodes elected themselves master,
   `nodeIdentities=1`). With Tailscale IPs `/state` shows `nodeIdentities=2` within ~15 s.
-* **What is loaded is exo's own business** (its residency controller, `src/exo/api/residency`): Qwen4 on Studio 1 when
-  nothing else is asked for, a second one on Studio 2 when two requests overlap for 20 s, and DeepSeek on both Studios for as
-  long as it is used. The launcher only starts and stops exo; exo itself goes on through every swap. See "Models on request"
-  below. (`studio_llm_exo_home_split: true` makes one Qwen4 split over both Studios the state of rest. It is off.)
+* **What is loaded is exo's own business** (its residency controller, `src/exo/api/residency`): one Qwen4 split by layers
+  over both Studios when nothing else is asked for, and DeepSeek on both for as long as it is used. The launcher only starts
+  and stops exo; exo itself goes on through every swap. See "Models on request" below. (`studio_llm_exo_home_split: false`:
+  Qwen4 whole on Studio 1, and a second one on Studio 2 when two requests overlap for 20 s.)
 * `--health` is 0 when the controller works and a model serves, is being loaded, or loading is paused by hand; on the
   worker, when its exo runs and is in the cluster. Studio 2 needs no model of its own.
-* Cold start works in EITHER order: the master serves Qwen4 without waiting for the worker (with the split form it waits 45 s,
-  15 s if somebody waits for an answer, and splits Qwen4 later otherwise); the worker's beacon retries forever.
+* Cold start works in EITHER order: the master waits 45 s for the worker, 15 s if somebody waits for an answer, and serves
+  Qwen4 whole without it (and splits it later); the worker's beacon retries forever.
 * Prefix cache: every Qwen4 instance is launched with a limit on finished prompts (`maxPrefixSessions`), from the residency
   file: `studio_llm_exo_max_prefix_sessions` (8), or `studio_llm_exo_max_prefix_sessions_split` (16) for a split one. exo
   refuses a file without one and replaces an instance that has another value. The least recently used prompt goes first, and
@@ -65,13 +65,19 @@ before it is put in place. The timers are exo's defaults (`src/exo/shared/reside
 | nobody uses DeepSeek for 30 min | Qwen4 comes back by itself |
 | more than 6 swaps within an hour | DeepSeek calls get a 503 for 15 min, and an alert; Qwen4 stays |
 | a call for `qwen4-if-loaded`, or with `service_tier: flex` | served if Qwen4 is loaded, 503 at once if not; loads, unloads and keeps nothing |
-| two Qwen4 requests at once for 20 s | a second Qwen4 is loaded on Studio 2 (10 to 20 s, meanwhile the first one serves both) and takes requests; it stays until DeepSeek is asked for |
-| a game on Studio 2 | the Qwen4 on Studio 1 goes on; a second one there ends, with the answers it was writing. DeepSeek ends, and Qwen4 is loaded on Studio 1 within a minute. DeepSeek calls are 503 until the Studio is back |
+| a game on Studio 2 | what is loaded ends, and Qwen4 is loaded whole on Studio 1 within a minute. DeepSeek calls are 503 until the Studio is back |
 | Studio 2 can't be reached | the same, but only after 15 s for DeepSeek; a shorter cut ends the answers that need Studio 2, and what is loaded stays loaded |
 
-With the split form Qwen4 is on both Studios when nothing else is asked for. A game or a cable that is out make it whole on Studio 1 within a minute
-(a request whose prompt was still being read starts again by itself, an answer being written ends with an error). It is split again once nobody has used it
-for 10 min, or for 5 if that has taken four hours: its cached prompts are lost with that. By hand: `POST .../residency/form/whole`, `/form/split`, `/form/auto`.
+Qwen4 is on both Studios when nothing else is asked for. A game, or a cable that is out, makes it whole on Studio 1 within a minute (a request whose
+prompt was still being read starts again by itself, an answer being written ends with an error). It is split again once nobody has used it for 10 min, or
+for 5 if that has taken four hours: its cached prompts are lost with that. By hand: `POST .../residency/form/whole`, `/form/split`, `/form/auto`.
+
+It is split **by layers** (`studio_llm_exo_home_split_sharding: Pipeline`; exo's `src/exo/worker/engines/mlx/models/qwen4/pipeline.py`): Studio 1 has the
+first 20 of 40 with the n-gram table (39.3 GiB), Studio 2 the other 20 (17.8 GiB; whole: 56.1), and each what is cached of a prompt for its layers (11.3
+KiB a token). A token goes through Studio 1's layers, over the Thunderbolt cable, through Studio 2's, and back. So that neither waits for the other all the
+time, the replies are in two groups that take turns (`studio_llm_exo_home_split_groups`), and of a long prompt Studio 2 works on one part while Studio 1 is
+at the next. `Tensor` is the other way, half of every layer on each: 39.5 GiB on both, and an exchange for every layer. A drop of the link between the
+Studios ends the replies under way; Qwen4 stays loaded.
 
     curl -s http://192.168.86.77:52600/residency | jq     # what is loaded, what is happening and why, the last transitions
     curl -X POST http://192.168.86.77:52600/residency/load/guest      # DeepSeek now (load/home: Qwen4). Waits for the requests in flight
@@ -92,16 +98,17 @@ open a window beside it.
 Both Studios have to run the same build (nodes of different builds don't form a cluster), so they are restarted together:
 
 1. The sources on each Studio in `studio_llm_exo_checkout`; the role checks them, the weights, the venv and the dashboard
-   before templating. A git worktree of `~/repos/exo-next`, with the mlx-lm that the commit names:
-   `git -C ~/repos/exo-next worktree add --detach ~/repos/exo-residency <commit>`, then
-   `git -C ~/repos/exo-residency submodule update --init mlx-lm`. The role stops if exo-next, the build before, has a commit
+   before templating. A git worktree of `~/repos/exo-next`, with the mlx-lm that the commit names, in a directory of its own
+   so that the way back has the one before: `git -C ~/repos/exo-next worktree add --detach ~/repos/exo-qwen4-split <commit>`,
+   then `git -C ~/repos/exo-qwen4-split submodule update --init mlx-lm`. The role stops if exo-next, the build before, has a commit
    of exo or mlx-lm that this one lacks: it would be taken back without a word. Merge it first.
 2. Converge (never restarts by itself): `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_serial=2`. The read-only
    verify fails while the old build runs: that is the "restart needed" signal. (One host at a time, the first one's failure would
    end the run before the second.) The scripts put in place leave the old build alone until somebody restarts it.
-3. Restart both in a quiet moment: `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_do_restart=true
-   -e studio_llm_serial=2`. It verifies, and on failure goes back to the launcher and canary that the exo before was started with
-   (`.prev`: kept in every run, so step 2 doesn't replace them).
+3. Restart both: `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_do_restart=true -e studio_llm_serial=2`. It
+   waits for a moment without a request in flight, 15 min at the most, and stops nothing if there is none
+   (`-e studio_llm_restart_busy=true` doesn't wait). It verifies, and on failure goes back to the launcher, canary and
+   residency file that the exo before was started with (`.prev`: kept in every run, so step 2 doesn't replace them).
 
 Fork-only settings (`studio_llm_ple_offload`, `studio_llm_env` / `MLX_VLM_*`, `studio_llm_admission_max_inflight`,
 `studio_llm_max_seqs`, drafter, fork release) are ignored when `studio_llm_backend=exo`; exo uses
@@ -114,6 +121,7 @@ Legacy single-node mode is still available with `-e studio_llm_exo_role=single` 
     ~/bin/studio-exo-llm.sh            # start this node's exo if it isn't running, and wait until the lane is well
     ~/bin/studio-exo-llm.sh --health   # see above
     ~/bin/studio-exo-llm.sh --status   # role, cluster, namespace, peers, processes, health
+    ~/bin/studio-exo-llm.sh --wait-quiet 900   # until no request is in flight (exit code 3: there was always one)
     ~/bin/studio-exo-llm.sh --stop     # no more loading, the models go (DeepSeek writes its conversations to the SSD), then exo; --api-port 52600 only
     DRY_RUN=1 ~/bin/studio-exo-llm.sh  # preflight + plan (role-specific command), no network, no files touched
 

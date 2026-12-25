@@ -45,12 +45,11 @@ studio_llm_model_min_free_gb: 80           # refuse to download unless this much
 studio_llm_drafter_path: "{{ studio_llm_models_dir }}/qwen4-35b-a3b-oQ8e-mtp-drafter"
 
 # --- exo backend (studio_llm_backend: exo) ---
-# Two directories, the same on both Studios. The sources: exo's branch perf/qwen4-lane-residency-20261223, which loads and unloads its models on request, with
-# its mlx-lm. And the venv with the compiled mlx, and the dashboard: those of the lane before it, ~/repos/exo-next, whatever is checked out there (planned:
-# the same commit, which runs there with today's launcher, so without the residency controller). This one contains that, or the role stops, and differs
-# from it in Python files at the most. With exo-next in the first line as well, and the rest of this change taken back, the lane is what it was. Nodes of
+# Two directories, the same on both Studios. The sources: exo's branch feat/qwen4-pipeline-20261225, which can split Qwen4 by layers over both, with its
+# mlx-lm. In a directory of their own: ~/repos/exo-residency has the build before, for the way back. And the venv with the compiled mlx, and the dashboard:
+# those of ~/repos/exo-next. The sources contain what is checked out there, or the role stops, and differ from it in Python files at the most. Nodes of
 # different builds don't form a cluster: both Studios have to change, and restart, together.
-studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-residency"       # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm
+studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-qwen4-split"     # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm
 studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo-next"       # venv and dashboard: don't delete it
 studio_llm_exo_python: "{{ studio_llm_exo_live_checkout }}/.venv/bin/python"
 studio_llm_exo_dashboard_dir: "repos/exo-next/dashboard/build"         # EXO_DASHBOARD_DIR (relative to the Studio home)
@@ -83,22 +82,26 @@ studio_llm_exo_cluster_nodes: 2
 studio_llm_exo_ready_timeout: 900
 # Measured on Studio 1 (2026-12-21): 3 streams 101 tok/s (fork lane: 82), scaling to 143 tok/s at 6 streams.
 studio_llm_exo_max_concurrent: 6
-# Split over both Studios one instance does the work of two: 8 streams have 26 tok/s each then, as 6 have on one Studio (2026-12-21)
+# Split over both Studios one instance does the work of two
 studio_llm_exo_max_concurrent_split: 8
 # Finished prompts each Studio keeps in its prefix cache (maxPrefixSessions on the instance the master places); above it the least recently used
 # goes, the health check's own (service_tier flex) first. 0 = no limit. Without one a runner grows until the Mac is full (129.5 of 128 GB seen
 # 2026-12-22): every cached prompt takes at least 0.34 GB, about 3 GB in real use, and exo counts almost none of that, so a limit in bytes never fires.
 # It is in the residency file: exo launches every Qwen4 instance with it, refuses a file without it, and replaces an instance that has another.
 studio_llm_exo_max_prefix_sessions: 8
-# Split over both Studios: as many as the two instances had together. Each takes a little over half as much of a Studio then (its keys and values are
-# halved), and Qwen4 itself 39.5 GiB instead of 56
+# Split over both Studios: as many as the two instances had together. Each takes about half as much of a Studio then, and so does Qwen4 itself (below)
 studio_llm_exo_max_prefix_sessions_split: 16
 # --- models loaded and unloaded on request (exo's residency controller; templates/residency.json.j2) ---
-# The state of rest is one whole Qwen4 on Studio 1. A second one comes to Studio 2 when two requests overlap (studio_llm_exo_full_at), and stays until
-# DeepSeek V4.1 is asked for, which is on both Studios for as long as it is used. They don't fit side by side.
-# true: the state of rest is one Qwen4 split over both Studios instead (whole on Studio 1 while Studio 2 has a game or the cable is out). Off until exo's
-# link between the Studios outlives a drop (exo's branch link/multipath-20261224): a drop would end every Qwen4 reply under way
-studio_llm_exo_home_split: false
+# The state of rest is one Qwen4 split over both Studios, until DeepSeek V4.1 is asked for, which is on both for as long as it is used. They don't fit side by
+# side. While Studio 2 has a game, or the cable is out, Qwen4 is whole on Studio 1.
+# false: it is always whole, on Studio 1, and a second one comes to Studio 2 when two requests overlap (studio_llm_exo_full_at).
+# Known and accepted (owner, 2026-12-25): a drop of the link between the Studios ends the replies under way; Qwen4 stays loaded
+studio_llm_exo_home_split: true
+# How it is split. Pipeline: each Studio has half of the layers (Studio 1 those with the n-gram table: 39.3 GiB, Studio 2 the rest: 17.8), and half of what
+# is cached of a prompt. Tensor: each has half of every layer, and the table (39.5 GiB each)
+studio_llm_exo_home_split_sharding: Pipeline
+# With Pipeline: the replies in so many groups that take turns, so that one Studio works on one group while the other does on the other one. 1: no groups
+studio_llm_exo_home_split_groups: 2
 studio_llm_exo_residency_file: "{{ studio_llm_dir }}/residency.json"
 # Under this name Qwen4 is only served if it is loaded: such a request (Hermes' helper tasks, the health check) gets an instant 503 otherwise, and
 # never loads, unloads or keeps anything
@@ -111,6 +114,9 @@ studio_llm_exo_runner_env_dir: "{{ studio_llm_dir }}/runner-env"              # 
 # The models with a file, as exo names them: DeepSeek, and Qwen4 split over two nodes. Without it they don't start, rather than run on other settings
 studio_llm_exo_runner_envs: "{{ [studio_llm_guest_model_id] + ([studio_llm_exo_model_id ~ '@2'] if (studio_llm_exo_home_split | bool) else []) }}"
 studio_llm_exo_thunderbolt_prefix: "192.168.201."                             # a model's two halves talk over the Thunderbolt cable: 0.1 ms, 70 ms over Tailscale
+# The restart step waits so long for a moment without a request in flight, and gives up without having stopped anything. true: it doesn't wait
+studio_llm_quiet_wait_secs: 900
+studio_llm_restart_busy: false
 # When a game needs the GPU: a DeepSeek runner that is told to stop has 15 s of work left (parks its conversations, closes its RDMA connection)
 studio_llm_exo_runner_stop_secs: 17
 

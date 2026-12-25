@@ -17,6 +17,8 @@ OWN = {
     # Prompts that arrive together are read one by one, from the prompt cache, and the other answers go on meanwhile
     "EXO_DSV4_BATCHED_PREFILL": "0",
     "EXO_TP_INTERLEAVED_PREFILL": "1",
+    # The replies in groups that take turns on the two Studios
+    "EXO_PP_GROUPS": "{{ studio_llm_exo_home_split_groups }}",
     "EXO_MAX_CONCURRENT_REQUESTS": "{{ studio_llm_exo_max_concurrent_split }}",
 }
 
@@ -28,6 +30,8 @@ def values(path):
 def test_the_links_are_set_as_deepseeks():
     link = {name: value for name, value in values(FILE).items() if LINK.match(name)}
     assert link["MLX_JACCL_RELIABLE_MAX_SZ"] == "2"
+    # Split by layers, too: what the halves send each other are sums
+    assert link["MLX_JACCL_SHARDING_MODE"] == "Tensor"
     assert values(SPLIT) == {**link, **OWN}
 
 

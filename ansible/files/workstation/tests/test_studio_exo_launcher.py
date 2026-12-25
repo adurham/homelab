@@ -19,6 +19,7 @@ import textwrap
 import threading
 import time
 
+import jinja2
 import pytest
 import yaml
 
@@ -81,7 +82,8 @@ def said(resident="home", state="steady", beat=0.5, **models):
 
     def model(role, model_id):
         ready = [{"instanceId": role, "ready": True, "maxPrefixSessions": 8}] if resident == role else []
-        return {"modelId": model_id, "instances": ready, "lastFailure": None, **models.get(role, {})}
+        idle = {"inFlight": 0, "waiting": 0, "lastFailure": None}
+        return {"modelId": model_id, "instances": ready, **idle, **models.get(role, {})}
 
     return {
         "state": state,
@@ -98,9 +100,9 @@ def rendered(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def rendered_split(tmp_path_factory):
-    """... with the switch for a split Qwen4 on"""
-    return render(tmp_path_factory.mktemp("split"), "-e", "studio_llm_exo_home_split=true")
+def rendered_whole(tmp_path_factory):
+    """... with the switch for a split Qwen4 off"""
+    return render(tmp_path_factory.mktemp("whole"), "-e", "studio_llm_exo_home_split=false")
 
 
 def render(out, *more):
@@ -213,7 +215,7 @@ class Studio:
         return path
 
     def _checkout(self, residency):
-        exo = self.home / "repos/exo-residency"
+        exo = self.home / "repos/exo-qwen4-split"
         for file, text in {
             exo / "src/exo/__init__.py": "",
             exo / "src/exo/shared/__init__.py": "",
@@ -317,9 +319,9 @@ def required_environments(rendered, name):
     return line.split("=", 1)[1].strip("'\"").split(",")
 
 
-def test_qwen4_is_whole_and_a_second_request_brings_the_second_one(rendered):
-    """The switch is off: one Qwen4 on Studio 1, and another on Studio 2 once two requests overlap"""
-    files = [json.loads((rendered / f"{name}-residency.json").read_text()) for name in ("studio-1", "studio-2")]
+def test_without_the_switch_qwen4_is_whole_and_a_second_request_brings_the_second_one(rendered_whole):
+    """One Qwen4 on Studio 1, and another on Studio 2 once two requests overlap"""
+    files = [json.loads((rendered_whole / f"{name}-residency.json").read_text()) for name in ("studio-1", "studio-2")]
     assert files[0] == files[1]
     assert set(files[0]) == {"home", "guest", "home_full_at"}
     assert files[0]["home_full_at"] == 2
@@ -328,13 +330,13 @@ def test_qwen4_is_whole_and_a_second_request_brings_the_second_one(rendered):
     assert (guest["model_id"], guest["nodes"], guest["settings"]["maxPrefixSessions"]) == (DEEPSEEK, 2, 4)
     for name in ("studio-1", "studio-2"):
         # Nor does exo ask for the environment of a split one's runners, which isn't installed then
-        assert required_environments(rendered, name) == [DEEPSEEK]
+        assert required_environments(rendered_whole, name) == [DEEPSEEK]
 
 
-def test_with_the_switch_both_studios_get_the_same_file_with_every_setting_said(rendered_split):
-    files = [json.loads((rendered_split / f"{name}-residency.json").read_text()) for name in ("studio-1", "studio-2")]
+def test_both_studios_get_the_same_file_with_every_setting_said(rendered):
+    files = [json.loads((rendered / f"{name}-residency.json").read_text()) for name in ("studio-1", "studio-2")]
     assert files[0] == files[1]
-    assert required_environments(rendered_split, "studio-1") == [DEEPSEEK, f"{QWEN4}@2"]
+    assert required_environments(rendered, "studio-1") == [DEEPSEEK, f"{QWEN4}@2"]
     home, split, guest = files[0]["home"], files[0]["home_split"], files[0]["guest"]
     assert (home["model_id"], home["nodes"], home["sharding"], home["instance_meta"]) == (
         QWEN4,
@@ -342,10 +344,11 @@ def test_with_the_switch_both_studios_get_the_same_file_with_every_setting_said(
         "Pipeline",
         "MlxRing",
     )
+    # By layers, over RDMA, which is what the settings in its environment file are for
     assert (split["model_id"], split["nodes"], split["sharding"], split["instance_meta"]) == (
         QWEN4,
         2,
-        "Tensor",
+        "Pipeline",
         "MlxJaccl",
     )
     assert (guest["model_id"], guest["nodes"], guest["sharding"], guest["instance_meta"]) == (
@@ -367,6 +370,7 @@ def test_the_limit_on_cached_prompts_is_the_role_variable():
     text = (TEMPLATES / "residency.json.j2").read_text(encoding="utf-8")
     assert '"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions | int }}' in text
     assert '"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions_split | int }}' in text
+    assert '"sharding": {{ studio_llm_exo_home_split_sharding | to_json }}' in text
 
 
 @pytest.mark.parametrize(
@@ -431,7 +435,7 @@ def test_a_start(studio):
     args, env = (json.loads((studio.fake / name).read_text()) for name in ("args.json", "env.json"))
     assert "--force-master" in args and "--no-api" not in args
     assert env["EXO_RESIDENCY_CONFIG"] == f"{studio.home}/llm/residency.json"
-    assert env["EXO_RUNNER_ENV_REQUIRED"] == DEEPSEEK
+    assert env["EXO_RUNNER_ENV_REQUIRED"] == f"{DEEPSEEK},{QWEN4}@2"
     assert (env["EXO_JIT_ENABLED"], env["EXO_STABLE_RANK_ORDER"], env["EXO_JACCL_COORD_IP_PREFIX"]) == (
         "0",
         "1",
@@ -448,7 +452,7 @@ def test_a_start(studio):
 
 
 def test_a_fresh_checkout_gets_the_file_that_only_a_build_writes(studio):
-    version = studio.home / "repos/exo-residency/mlx-lm/mlx_lm/_version.py"
+    version = studio.home / "repos/exo-qwen4-split/mlx-lm/mlx_lm/_version.py"
     assert not version.exists()
     assert studio.run().returncode == 0
     assert re.fullmatch(r"__version__ = '0\.0\.0\+g\w+'\n", version.read_text())
@@ -606,12 +610,12 @@ def test_a_build_that_would_take_a_change_back_is_refused(tmp_path, case):
     (shell,) = [it["ansible.builtin.shell"] for it in tasks if it["name"].startswith("The sources have everything")]
     before = Build(tmp_path / "exo-next")
     if case in ("exo behind", "mlx-lm behind"):
-        new = Build(tmp_path / "exo-residency", of=before)
+        new = Build(tmp_path / "exo-new", of=before)
         before.commit(before.path / ("mlx-lm" if case == "mlx-lm behind" else ""), "a fix that went live")
     else:
         # The hot fix: mlx-lm moved on, exo didn't
         before.commit(before.path / "mlx-lm", "a fix that went live")
-        new = Build(tmp_path / "exo-residency", of=before)
+        new = Build(tmp_path / "exo-new", of=before)
     if case != "same":
         new.commit(new.path, "the new build")
     if case == "not what it names":
@@ -624,7 +628,7 @@ def test_a_build_that_would_take_a_change_back_is_refused(tmp_path, case):
     run = subprocess.run(["bash", "-c", shell], capture_output=True, text=True, timeout=60, check=False)
     assert run.returncode == (0 if case in ("ahead", "same") else 1), run.stdout + run.stderr
     said = {
-        "exo behind": "exo-residency lacks",
+        "exo behind": "exo-new lacks",
         "mlx-lm behind": "mlx-lm lacks",
         "not what it names": "not at the commit exo names",
         "edited in place": "in no commit",
@@ -636,7 +640,7 @@ def test_the_role_goes_back_to_the_launcher_that_runs(tmp_path):
     """The role's own shell. It puts a new launcher in place in one run and restarts in a later one: that one must not take the new one for the old"""
     tasks = (ANSIBLE / "roles/studio_llm/tasks/main.yml").read_text(encoding="utf-8")
     shell = (
-        tasks.split("- name: Keep the launcher and the canary of the exo that runs NOW", 1)[1]
+        tasks.split("- name: Keep the launcher, the canary and the residency file of the exo that runs NOW", 1)[1]
         .split("shell: |\n", 1)[1]
         .split("  args:\n", 1)[0]
     )
@@ -644,17 +648,19 @@ def test_the_role_goes_back_to_the_launcher_that_runs(tmp_path):
         textwrap.dedent(shell)
         .replace("{{ studio_llm_bin_dir }}", f"{tmp_path}/bin")
         .replace("{{ studio_llm_dir }}", f"{tmp_path}/llm")
+        .replace("{{ studio_llm_exo_residency_file }}", f"{tmp_path}/llm/residency.json")
     )
     assert "{{" not in shell
     executable(tmp_path / "tools/shasum", '#!/bin/bash\nshift 2\nexec sha256sum "$@"\n')
-    launcher, canary, stamp = (
-        tmp_path / name for name in ("bin/studio-exo-llm.sh", "bin/studio-llm-canary.sh", "llm/run/stamp.json")
+    launcher, canary, residency, stamp = (
+        tmp_path / name
+        for name in ("bin/studio-exo-llm.sh", "bin/studio-llm-canary.sh", "llm/residency.json", "llm/run/stamp.json")
     )
     executable(tmp_path / "bin/studio-llm.sh", "exec studio-exo-llm.sh\n")
     stamp.parent.mkdir(parents=True)
 
     def role(new=None):
-        """A run of the role: what it keeps, and then the launcher and the canary it puts in place"""
+        """A run of the role: what it keeps, and then the launcher, the canary and the residency file it puts in place"""
         path = f"{tmp_path}/tools:{os.environ['PATH']}"
         run = subprocess.run(
             ["bash", "-c", shell], env={"PATH": path}, capture_output=True, text=True, timeout=30, check=False
@@ -663,8 +669,10 @@ def test_the_role_goes_back_to_the_launcher_that_runs(tmp_path):
         if new:
             launcher.write_text(f"{new} launcher_sha\n")
             canary.write_text(f"{new}\n")
-        kept = [pathlib.Path(f"{it}.prev") for it in (launcher, canary)]
-        return [it.read_text().split()[0] for it in kept]
+            residency.write_text(f"{new}\n")
+        kept = [pathlib.Path(f"{it}.prev") for it in (launcher, canary, residency)]
+        (one,) = {it.read_text().split()[0] for it in kept}
+        return one
 
     def start():
         stamp.write_text(
@@ -677,14 +685,15 @@ def test_the_role_goes_back_to_the_launcher_that_runs(tmp_path):
     # The lane as it is today: its launcher notes no hash
     launcher.write_text("today\n")
     canary.write_text("today\n")
+    residency.write_text("today\n")
     stamp.write_text('{"backend":"exo"}')
-    assert role(new="first") == ["today", "today"]
-    assert role() == ["today", "today"]  # the run that restarts
+    assert role(new="first") == "today"
+    assert role() == "today"  # the run that restarts
     start()
-    assert role(new="second") == ["first", "first"]
-    assert role(new="third") == ["first", "first"]  # the second was never started
+    assert role(new="second") == "first"
+    assert role(new="third") == "first"  # the second was never started
     start()
-    assert role() == ["third", "third"]
+    assert role() == "third"
 
 
 def test_the_old_ways_in_are_gone(studio):
@@ -765,6 +774,28 @@ def test_a_stop_of_an_exo_that_does_not_listen(studio):
     assert studio.exo() == [] and studio.sysctl(COLLECTOR) == "0"
 
 
+def test_the_role_stops_nothing_while_a_request_is_in_flight():
+    """Its own step: Studio 2 may wait longer, as it stops after Studio 1. By hand it can be done at once"""
+    tasks = yaml.safe_load((ANSIBLE / "roles/studio_llm/tasks/restart-exo.yml").read_text(encoding="utf-8"))
+    (step,) = [it for it in tasks if it["name"].startswith("Stop exo as soon as")]
+    defaults = yaml.safe_load((ANSIBLE / "roles/studio_llm/defaults/main.yml").read_text(encoding="utf-8"))
+    assert (defaults["studio_llm_quiet_wait_secs"], defaults["studio_llm_restart_busy"]) == (900, False)
+    environment = jinja2.Environment(trim_blocks=True, autoescape=False)  # noqa: S701 - a shell script
+    environment.filters["bool"] = bool
+
+    def lines(role, *, busy=False):
+        given = {"studio_llm_quiet_wait_secs": 900, "studio_llm_restart_busy": busy, "studio_llm_exo_role": role}
+        text = environment.from_string(step["ansible.builtin.shell"]).render(studio_llm_bin_dir="bin", **given)
+        return [line.strip() for line in text.splitlines()]
+
+    stop = '/bin/bash bin/studio-exo-llm.sh --stop >>"$LOGF" 2>&1 || true'
+    for role, seconds in (("master", 900), ("worker", 1080)):
+        text = lines(role)
+        assert text[text.index(stop) - 1] == f"/bin/bash bin/studio-exo-llm.sh --wait-quiet {seconds} || exit 3"
+    assert step["failed_when"] == "studio_llm_stopped.rc == 3"
+    assert not any("--wait-quiet" in line for line in lines("master", busy=True))
+
+
 # --- Studio 2 ------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -802,6 +833,37 @@ class Api:
     def __exit__(self, *_):
         self.server.shutdown()
         self.server.server_close()
+
+
+def test_a_restart_waits_for_a_moment_without_a_request(studio):
+    answers = {"/residency": said(home={"inFlight": 2})}
+    with Api(studio.port, answers):
+        threading.Timer(3, answers.update, [{"/residency": said()}]).start()
+        began = time.time()
+        run = studio.run("--wait-quiet", "30")
+    assert run.returncode == 0 and "no request in flight" in run.stdout, run.stdout
+    assert 3 <= time.time() - began < 10
+
+
+@pytest.mark.parametrize("busy", [{"home": {"inFlight": 1}}, {"home": {"waiting": 1}}, {"guest": {"inFlight": 1}}])
+def test_a_restart_is_called_off_if_there_is_none(studio, busy):
+    with Api(studio.port, {"/residency": said(**busy)}):
+        run = studio.run("--wait-quiet", "3")
+    assert run.returncode == 3 and "1 request(s) in flight" in run.stdout, run.stdout
+
+
+def test_a_restart_need_not_wait_for_an_exo_that_is_gone(studio):
+    run = studio.run("--wait-quiet", "30")
+    assert run.returncode == 0 and "no exo answers" in run.stdout, run.stdout
+
+
+def test_studio_2_stops_after_studio_1(worker):
+    """Without a request in flight, too: a model on both is unloaded while both halves are there"""
+    with Api(worker.port, {"/residency": said()}):
+        run = worker.run("--wait-quiet", "4")
+        assert run.returncode == 3, run.stdout
+    run = worker.run("--wait-quiet", "30")
+    assert run.returncode == 0 and "no exo answers" in run.stdout, run.stdout
 
 
 def master(port, *nodes, unseen=()):

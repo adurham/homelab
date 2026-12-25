@@ -68,7 +68,7 @@
 # only in one that restarts: a run without a restart puts the new launcher in place, and the one that restarts later would find nothing else to keep.
 # So a launcher that is installed and was never started (its hash isn't in the stamp of what runs) doesn't replace the one that is kept. One from
 # before launchers noted their hash is the one that runs.
-- name: Keep the launcher and the canary of the exo that runs NOW (the rollback target when the lane runs on exo already)
+- name: Keep the launcher, the canary and the residency file of the exo that runs NOW (the rollback target when the lane runs on exo already)
   ansible.builtin.shell: |
     set -uo pipefail
     cd {{ studio_llm_bin_dir }} || exit 0
@@ -78,6 +78,7 @@
     if [ ! -f studio-exo-llm.sh.prev ] || [ "$started" = "$installed" ] || ! grep -q launcher_sha studio-exo-llm.sh; then
       cp -p studio-exo-llm.sh studio-exo-llm.sh.prev
       cp -p studio-llm-canary.sh studio-llm-canary.sh.prev
+      [ ! -f {{ studio_llm_exo_residency_file }} ] || cp -p {{ studio_llm_exo_residency_file }} {{ studio_llm_exo_residency_file }}.prev
     fi
   args:
     executable: /bin/bash
