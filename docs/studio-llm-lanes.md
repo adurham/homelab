@@ -172,12 +172,12 @@ numbers and operating notes: `/mnt/vault/dsv41-1214-4bit/evidence/dsv-mode-defau
 ## Exo home cluster (`studio_llm_backend: exo`)
 
 > **Since 2026-12-24 models are loaded on request**: exo decides itself what is loaded. At rest that is one Qwen4, split by layers over both Studios (whole on
-> Studio 1 while Studio 2 has a game), and DeepSeek V4.1 on both while it is used. What follows below about two fixed Qwen4 instances, the
+> Studio 1 while Studio 2 has a game), which writes with drafts of its own (`studio_llm_exo_home_drafts`), and DeepSeek V4.1 on both while it is used. What follows below about two fixed Qwen4 instances, the
 > launcher placing them, readiness as "2 ready instances on 2 nodes", and DeepSeek windows (`dsv-mode`, the broker, `:52415`) describes the build
 > before it, which is what a rollback goes back to. The new one: "Models on request" in `ansible/roles/studio_llm/README.md`.
 
 The home Qwen4 lane is ONE 2-node exo **cluster** from `~/repos/exo-qwen4-mtp` (branch `qwen4-full`,
-`EXO_SPECULATIVE=0` — MTP is a net loss here). The ansible role default stays `fork`; the exo templates render with
+`EXO_SPECULATIVE=0`: that build's MTP was a net loss). The ansible role default stays `fork`; the exo templates render with
 `-e studio_llm_backend=exo`. Same port `:52600` on the Studio 1 master only, same `~/bin/studio-llm.sh` name (shim to
 `~/bin/studio-exo-llm.sh`), same lock/hold/log conventions so `dsv-mode` quiesce/restore, the broker and the watchdog work
 unchanged.
