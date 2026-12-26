@@ -144,11 +144,9 @@ studio_llm_exo_env_base:
   EXO_SHORT_RESERVE: "1"                   # slots long background rows may not take
   EXO_SMALL_PROMPT_TOKENS: "1500"          # an unlabelled background prompt this short is a short job
   EXO_BG_MAX_WAIT_S: "25"                  # a background request waiting longer is served next
-  # Decode steps per prefill chunk while an interactive row decodes (1 = stock). With drafts a step takes twice as long and writes more than two tokens: with
-  # half as many steps the prompt is read as fast as without drafts, and those who are written meanwhile still get more
-  EXO_DECODE_PER_PREFILL: "{{ 8 if (studio_llm_exo_home_drafts | int) > 0 else 16 }}"
+  EXO_DECODE_PER_PREFILL: "16"             # decode steps per prefill chunk while an interactive row decodes (1 = stock); a step with drafts counts for the tokens it brings
   EXO_PREFILL_CAP_ACTIVE: "512"            # prefill chunk token cap while an interactive row decodes
-  EXO_BG_DECODE_PER_PREFILL: "{{ 2 if (studio_llm_exo_home_drafts | int) > 0 else 4 }}"    # ... while only background rows decode
+  EXO_BG_DECODE_PER_PREFILL: "4"           # decode steps per prefill chunk while only background rows decode
   EXO_UNLABELED_CLASS: "stream"            # unlabelled request: stream=True -> interactive, else background
   EXO_QWEN4_TOOL_PARSER: "qwen3_coder"     # structured tool_calls; "none" = raw text
   EXO_JIT_ENABLED: "0"                     # exo's older loading on request: off, the residency controller does it. An unknown model id is a 404
