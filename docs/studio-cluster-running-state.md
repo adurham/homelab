@@ -75,7 +75,9 @@ To go back, on the workstation: `bash ~/repos/ppsplit-20261225/window2/go.sh rol
 
 Up to 3 drafted tokens a step (`EXO_QWEN4_DRAFTS`); the split is now 22 layers on Studio 1 and 18 on Studio 2.
 Through the API, tokens per second for each reply at 1/2/4/8: code 133/115/77/44 (without drafts 82/78/58/39), English
-prose 83/85/59/38 (82/78/58/37). Known fault: after a 200,000-token prompt the reply is written at 17 (72 without).
+prose 83/85/59/38 (82/78/58/37). In the window a reply after a 200,000-token prompt was written at 17. That was not the
+length: another request's 23,000 tokens were read meanwhile, and a background reply then got next to nothing, with drafts or
+without. By itself it is written at 82 (prose) to 100 (code) there, and at 72 without drafts.
 
 To switch the drafts off, on the workstation: `bash ~/repos/ppsplit-20261225/window3/go.sh rollback`, then revert the
 `studio_llm` commits `aaf741c`, `6bd7b21`, `496aa7b` and `b17a784` in `main`.
