@@ -359,7 +359,7 @@ def test_both_studios_get_the_same_file_with_every_setting_said(rendered):
     )
     # Without it a runner grew to 129.5 of 128 GB on 2026-12-22. A JSON number: exo's types are strict
     assert home["settings"] == {"maxPrefixSessions": 8}
-    assert split["settings"] == {"maxPrefixSessions": 16}
+    assert split["settings"] == {"maxPrefixSessions": 10}
     # Over the Thunderbolt cable, both of them
     assert split["coordinator_prefix"] == guest["coordinator_prefix"] == "192.168.201."
     assert guest["settings"]["maxPrefixSessions"] == 4
@@ -376,18 +376,18 @@ def test_the_limit_on_cached_prompts_is_the_role_variable():
 @pytest.mark.parametrize(
     ("switch", "form", "instances", "right"),
     [
-        (True, {}, [(2, 16)], True),
+        (True, {}, [(2, 10)], True),
         (True, {}, [(1, 8)], True),
         (True, {}, [], True),
         (True, {}, [(2, 8)], False),
-        (True, {}, [(1, 16)], False),
+        (True, {}, [(1, 10)], False),
         (True, None, [(1, 8)], False),  # exo runs with a file that has no split form
         (False, None, [(1, 8)], True),
         (False, None, [(1, 8), (1, 8)], True),
         (False, None, [], True),  # DeepSeek is loaded, or something is on its way
-        (False, None, [(1, 16)], False),
+        (False, None, [(1, 10)], False),
         (False, None, [(1, None)], False),
-        (False, None, [(2, 16)], False),
+        (False, None, [(2, 10)], False),
         (False, {}, [(1, 8)], False),  # exo wasn't started again since the switch was on
     ],
 )

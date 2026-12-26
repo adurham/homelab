@@ -41,7 +41,7 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
 * Cold start works in EITHER order: the master waits 45 s for the worker, 15 s if somebody waits for an answer, and serves
   Qwen4 whole without it (and splits it later); the worker's beacon retries forever.
 * Prefix cache: every Qwen4 instance is launched with a limit on finished prompts (`maxPrefixSessions`), from the residency
-  file: `studio_llm_exo_max_prefix_sessions` (8), or `studio_llm_exo_max_prefix_sessions_split` (16) for a split one. exo
+  file: `studio_llm_exo_max_prefix_sessions` (8), or `studio_llm_exo_max_prefix_sessions_split` (10) for a split one. exo
   refuses a file without one and replaces an instance that has another value. The least recently used prompt goes first, and
   before all others the watchdog's health check, which asks for `service_tier: flex`.
 * GPU memory: `iogpu.disable_wired_collector` is 1 while exo runs and 0 without it (the launcher and the game's stop
@@ -72,9 +72,11 @@ Qwen4 is on both Studios when nothing else is asked for. A game, or a cable that
 prompt was still being read starts again by itself, an answer being written ends with an error). It is split again once nobody has used it for 10 min, or
 for 5 if that has taken four hours: its cached prompts are lost with that. By hand: `POST .../residency/form/whole`, `/form/split`, `/form/auto`.
 
-It is split **by tensors** (`studio_llm_exo_home_split_sharding: Tensor`): each Studio has half of every layer and the whole n-gram table (39.5 GiB
-each; whole: 56.1), with an exchange over the Thunderbolt cable for every layer. A drop of the link between the Studios ends the replies under way;
-Qwen4 stays loaded.
+It is split **by tensors** (`studio_llm_exo_home_split_sharding: Tensor`): of every layer's experts each Studio computes a half of the first step, they
+exchange that over the Thunderbolt cable, and all else is on both, the n-gram table and what is cached of a prompt, too (45.5 GiB each; whole: 56.1).
+So the answers are the whole one's to the last bit. With half of everything on each (39.5 GiB), and the halves of the results added up, they were not:
+Qwen4 computes in bfloat16, and a sum that is rounded twice is another one (8 of 10 test prompts had other words, 2026-12-25). A drop of the link
+between the Studios ends the replies under way; Qwen4 stays loaded.
 
 The other way is **by layers** (`Pipeline`; exo's `src/exo/worker/engines/mlx/models/qwen4/pipeline.py`): Studio 1 has the first 20 of 40 with the
 table (39.3 GiB), Studio 2 the other 20 (17.8 GiB), with the replies in groups that take turns (`studio_llm_exo_home_split_groups`). On 2026-12-25 it

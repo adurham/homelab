@@ -48,6 +48,9 @@ def test_neither_model_starts_without_its_file():
     assert SPLIT.exists() and FILE.exists()
 
 
-def test_split_it_keeps_as_many_prompts_as_two_whole_ones():
-    assert DEFAULTS["studio_llm_exo_max_prefix_sessions_split"] == 2 * DEFAULTS["studio_llm_exo_max_prefix_sessions"]
+def test_split_it_keeps_more_prompts_than_a_whole_one_in_no_more_memory():
+    """Split by tensors each Studio has all of a cached prompt, about 3 GB in use, and 45.5 GiB of Qwen4 itself in place of 56.1"""
+    split, whole = (DEFAULTS[f"studio_llm_exo_max_prefix_sessions{form}"] for form in ("_split", ""))
+    assert DEFAULTS["studio_llm_exo_home_split_sharding"] == "Tensor"
+    assert split > whole and 45.5 + split * 3 <= 56.1 + whole * 3
     assert DEFAULTS["studio_llm_exo_max_concurrent_split"] > DEFAULTS["studio_llm_exo_max_concurrent"]

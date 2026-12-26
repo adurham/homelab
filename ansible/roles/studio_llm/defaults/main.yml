@@ -89,8 +89,9 @@ studio_llm_exo_max_concurrent_split: 8
 # 2026-12-22): every cached prompt takes at least 0.34 GB, about 3 GB in real use, and exo counts almost none of that, so a limit in bytes never fires.
 # It is in the residency file: exo launches every Qwen4 instance with it, refuses a file without it, and replaces an instance that has another.
 studio_llm_exo_max_prefix_sessions: 8
-# Split over both Studios: as many as the two instances had together. Each takes about half as much of a Studio then, and so does Qwen4 itself (below)
-studio_llm_exo_max_prefix_sessions_split: 16
+# Split by tensors: each Studio has all of what is cached of a prompt, but 10.6 GiB less of Qwen4 itself (below), which is room for two more. (Split by
+# layers each has half of it: 16)
+studio_llm_exo_max_prefix_sessions_split: 10
 # --- models loaded and unloaded on request (exo's residency controller; templates/residency.json.j2) ---
 # The state of rest is one Qwen4 split over both Studios, until DeepSeek V4.1 is asked for, which is on both for as long as it is used. They don't fit side by
 # side. While Studio 2 has a game, or the cable is out, Qwen4 is whole on Studio 1.
@@ -98,7 +99,8 @@ studio_llm_exo_max_prefix_sessions_split: 16
 # Known and accepted (owner, 2026-12-25): a drop of the link between the Studios ends the replies under way; Qwen4 stays loaded
 studio_llm_exo_home_split: true
 # How it is split. Pipeline: each Studio has half of the layers (Studio 1 those with the n-gram table: 39.3 GiB, Studio 2 the rest: 17.8), and half of what
-# cached of a prompt. Tensor: each has half of every layer, and the table (39.5 GiB each)
+# cached of a prompt. Tensor: each has a third of every layer's experts for itself, and all else, the table too (45.5 GiB each). They exchange results but
+# never add up parts of one: Qwen4 computes in bfloat16, and sums that are rounded twice gave other answers than the whole one (2026-12-25)
 # Tensor for now (owner, 2026-12-25): as measured on 2026-12-24 it writes as fast as a whole one with one reply. Pipeline replaces it only if it gets faster
 studio_llm_exo_home_split_sharding: Tensor
 # With Pipeline: the replies in so many groups that take turns, so that one Studio works on one group while the other does on the other one. 1: no groups
