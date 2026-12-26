@@ -147,6 +147,9 @@ studio_llm_exo_env_base:
   EXO_DECODE_PER_PREFILL: "16"             # decode steps per prefill chunk while an interactive row decodes (1 = stock); a step with drafts counts for the tokens it brings
   EXO_PREFILL_CAP_ACTIVE: "512"            # prefill chunk token cap while an interactive row decodes
   EXO_BG_DECODE_PER_PREFILL: "4"           # decode steps per prefill chunk while only background rows decode
+  # 1: that is so only while a prompt waits that is more urgent than all of them. Beside one of their own kind, such as another agent's, background replies are
+  # written at the share of interactive ones: 33 tok/s, not 16, and that prompt of 23,000 tokens is read in 13 s, not 10 (2026-12-26). 0: every prompt goes first
+  EXO_EQUALS_SHARE: "1"
   EXO_UNLABELED_CLASS: "stream"            # unlabelled request: stream=True -> interactive, else background
   EXO_QWEN4_TOOL_PARSER: "qwen3_coder"     # structured tool_calls; "none" = raw text
   EXO_JIT_ENABLED: "0"                     # exo's older loading on request: off, the residency controller does it. An unknown model id is a 404

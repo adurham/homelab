@@ -54,6 +54,7 @@
 #   EXO_DECODE_PER_PREFILL=16        decode steps per prefill chunk while an interactive row is decoding (1 = stock)
 #   EXO_PREFILL_CAP_ACTIVE=512       prefill chunk token cap while an interactive row is decoding
 #   EXO_BG_DECODE_PER_PREFILL=4      decode steps per prefill chunk while only background rows are decoding
+#   EXO_EQUALS_SHARE={{ studio_llm_exo_env_all.EXO_EQUALS_SHARE }}               1: only while a more urgent prompt waits; else these rows keep the share of interactive ones
 #   EXO_UNLABELED_CLASS=stream       unlabelled: stream=True -> interactive, else background
 #   EXO_QWEN4_TOOL_PARSER=qwen3_coder structured tool_calls (never raw text)
 #   EXO_JIT_ENABLED=0                exo's older way of loading on request stays off; the residency controller does it
