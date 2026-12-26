@@ -51,9 +51,9 @@
 #   EXO_SHORT_RESERVE=1              slots long background rows may not take
 #   EXO_SMALL_PROMPT_TOKENS=1500     an unlabelled background prompt this short is a short job
 #   EXO_BG_MAX_WAIT_S=25             a background request waiting longer is served next
-#   EXO_DECODE_PER_PREFILL=16        decode steps per prefill chunk while an interactive row is decoding (1 = stock)
+#   EXO_DECODE_PER_PREFILL={{ studio_llm_exo_env_all.EXO_DECODE_PER_PREFILL }}         decode steps per prefill chunk while an interactive row is decoding (1 = stock)
 #   EXO_PREFILL_CAP_ACTIVE=512       prefill chunk token cap while an interactive row is decoding
-#   EXO_BG_DECODE_PER_PREFILL=4      decode steps per prefill chunk while only background rows are decoding
+#   EXO_BG_DECODE_PER_PREFILL={{ studio_llm_exo_env_all.EXO_BG_DECODE_PER_PREFILL }}      decode steps per prefill chunk while only background rows are decoding
 #   EXO_UNLABELED_CLASS=stream       unlabelled: stream=True -> interactive, else background
 #   EXO_QWEN4_TOOL_PARSER=qwen3_coder structured tool_calls (never raw text)
 #   EXO_JIT_ENABLED=0                exo's older way of loading on request stays off; the residency controller does it
