@@ -46,6 +46,20 @@ deploy points the lane at `exo-next` again.
 
 - The DeepSeek lane still runs the old build. A DeepSeek window has not been tried on the real
   Studios since the switch.
+
+## 2026-12-26: Qwen4 split by layers over both Studios
+
+| | Running (both Studios) |
+|---|---|
+| exo | `30af5bb31` in `~/repos/exo-qwen4-pipeline/src` (tag `running/2026-12-26/qwen4-pipeline`) |
+| mlx-lm | `176aad74b` in `~/repos/exo-qwen4-pipeline/mlx-lm` |
+| python and mlx | `~/repos/exo-next/.venv`, mlx `a4d84b7fb` |
+
+Layers 0-19 run on Studio 1 and 20-39 on Studio 2, over RDMA, with the replies in two groups that take turns.
+A DeepSeek call was tried on the real Studios: the split Qwen4 leaves, DeepSeek answers, and Qwen4 comes back split.
+
+To go back, on the workstation: `bash ~/repos/ppsplit-20261225/window2/go.sh rollback`, then revert the
+`studio_llm` commits `926ca7f`, `a6c5668` and `42d60fe` in `main`, or the next deploy splits it again.
 - Studio 1 now passes requests to Studio 2 over Tailscale; the Studios' node keys have an expiry date.
 - Fixed 2026-12-23: `m0/remote/idle_age.sh` never matched exo's coloured log lines, so opening a DeepSeek
   window stopped the home lane without waiting for running chats. It now waits for 90 s of quiet, 8 minutes
