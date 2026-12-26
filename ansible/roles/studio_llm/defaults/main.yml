@@ -106,9 +106,6 @@ studio_llm_exo_home_split_groups: 2
 # With Pipeline, while a single reply is written: each GPU waits for the other one for half of the time, and one that has had nothing to do for 6 ms starts
 # half a millisecond late. So it gets a small loop to do, until at most so many ms are left of its wait. 0: it is left to sleep (78 tok/s, not 84)
 studio_llm_exo_home_split_longest_nap_ms: 2
-# With Pipeline and a single reply: Studio 1 guesses the next token while Studio 2 works it out, and computes its layers for it. A wrong guess costs nothing,
-# a right one half a step (86 tok/s if none is right, 100 with 60 %, 123 with all). It can't change an answer. Off until it has been on the lane
-studio_llm_exo_home_split_guess: false
 studio_llm_exo_residency_file: "{{ studio_llm_dir }}/residency.json"
 # Under this name Qwen4 is only served if it is loaded: such a request (Hermes' helper tasks, the health check) gets an instant 503 otherwise, and
 # never loads, unloads or keeps anything

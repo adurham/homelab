@@ -21,7 +21,6 @@ OWN = {
     "EXO_PP_GROUPS": "{{ studio_llm_exo_home_split_groups }}",
     # ... and with one reply each GPU stays awake while it waits for the other one
     "EXO_PP_LONGEST_NAP_MS": "{{ studio_llm_exo_home_split_longest_nap_ms }}",
-    "EXO_PP_GUESS": "{{ 1 if (studio_llm_exo_home_split_guess | bool) else 0 }}",
     "EXO_MAX_CONCURRENT_REQUESTS": "{{ studio_llm_exo_max_concurrent_split }}",
 }
 
