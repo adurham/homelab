@@ -45,11 +45,11 @@ studio_llm_model_min_free_gb: 80           # refuse to download unless this much
 studio_llm_drafter_path: "{{ studio_llm_models_dir }}/qwen4-35b-a3b-oQ8e-mtp-drafter"
 
 # --- exo backend (studio_llm_backend: exo) ---
-# Two directories, the same on both Studios. The sources: exo's branch feat/qwen4-pipeline-speed-20261225, which can split Qwen4 by layers over both, with its
-# mlx-lm. In a directory of their own: ~/repos/exo-residency has the build before, for the way back. And the venv with the compiled mlx, and the dashboard:
+# Two directories, the same on both Studios. The sources: exo's branch feat/qwen4-draft-tokens-20261226, which writes Qwen4's replies with drafted tokens, with its
+# mlx-lm. In a directory of their own: ~/repos/exo-qwen4-pipeline has the build before, for the way back. And the venv with the compiled mlx, and the dashboard:
 # those of ~/repos/exo-next. The sources contain what is checked out there, or the role stops, and differ from it in Python files at the most. Nodes of
 # different builds don't form a cluster: both Studios have to change, and restart, together.
-studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-qwen4-pipeline"  # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm
+studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-qwen4-drafts"    # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm
 studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo-next"       # venv and dashboard: don't delete it
 studio_llm_exo_python: "{{ studio_llm_exo_live_checkout }}/.venv/bin/python"
 studio_llm_exo_dashboard_dir: "repos/exo-next/dashboard/build"         # EXO_DASHBOARD_DIR (relative to the Studio home)
@@ -106,6 +106,13 @@ studio_llm_exo_home_split_groups: 2
 # With Pipeline, while a single reply is written: each GPU waits for the other one for half of the time, and one that has had nothing to do for 6 ms starts
 # half a millisecond late. So it gets a small loop to do, until at most so many ms are left of its wait. 0: it is left to sleep (78 tok/s, not 84)
 studio_llm_exo_home_split_longest_nap_ms: 2
+# With Pipeline: how many of the 40 layers each Studio has. Studio 2 has the draft head and the LM head as well, so with drafts it gets fewer; without them
+# "20,20" is best. A Qwen4 that is whole takes no notice of it
+studio_llm_exo_home_split_layers: "22,18"
+# Qwen4's replies with drafts, split and whole: the draft head in its own checkpoint (mtp.*) guesses up to so many tokens, and the next step checks them beside
+# the one that is certain. What a reply says is the same as without, to the last bit of its log-probabilities; only a wrong guess costs time. 0: no drafts, one
+# token a step, as before 2026-12-26
+studio_llm_exo_home_drafts: 3
 studio_llm_exo_residency_file: "{{ studio_llm_dir }}/residency.json"
 # Under this name Qwen4 is only served if it is loaded: such a request (Hermes' helper tasks, the health check) gets an instant 503 otherwise, and
 # never loads, unloads or keeps anything
@@ -127,7 +134,9 @@ studio_llm_exo_runner_stop_secs: 17
 # Serving env defaults (exo's equivalents of the fork's studio_llm_env; the launcher documents every one):
 studio_llm_exo_env_base:
   EXO_OFFLINE: "true"                      # air-gapped: only pre-staged local models, no internet checks/fetches
-  EXO_SPECULATIVE: "0"                     # MTP is a net loss on this lane: never enable the drafter
+  EXO_SPECULATIVE: "0"                     # the drafts of other models (DeepSeek's file sets 1). Qwen4's have a switch of their own, the next one; with 1 here it doesn't start right
+  EXO_QWEN4_DRAFTS: "{{ studio_llm_exo_home_drafts }}"      # up to so many drafted tokens a step for Qwen4; 0 = none
+  EXO_PP_LAYER_SPLIT: "{{ studio_llm_exo_home_split_layers }}"    # a Qwen4 split by layers: how many each Studio has
   EXO_DISCOVERY_UNICAST_PEERS: "{{ (studio_llm_exo_peer_tailscale_ip ~ ':' ~ (studio_llm_exo_discovery_port | string)) if ((studio_llm_exo_role in ['master', 'worker']) and ((studio_llm_exo_peer_tailscale_ip | string) | length > 0)) else '' }}"
   EXO_DISCOVERY_PEERS: ""
   EXO_PRIORITY_QUEUE: "1"                  # class-aware queue + reserves (X-MLX-Class: interactive|normal|background)

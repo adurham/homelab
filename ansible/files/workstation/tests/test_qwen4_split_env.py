@@ -50,6 +50,17 @@ def test_neither_model_starts_without_its_file():
     assert SPLIT.exists() and FILE.exists()
 
 
+def test_drafts_and_the_cut_are_every_qwen4s():
+    """They come with exo's own environment, so a whole Qwen4 has the drafts, too, and both halves the same number. DeepSeek's drafts are another switch"""
+    base = DEFAULTS["studio_llm_exo_env_base"]
+    assert base["EXO_QWEN4_DRAFTS"] == "{{ studio_llm_exo_home_drafts }}"
+    assert 0 <= DEFAULTS["studio_llm_exo_home_drafts"] <= 3
+    assert base["EXO_PP_LAYER_SPLIT"] == "{{ studio_llm_exo_home_split_layers }}"
+    assert sum(map(int, DEFAULTS["studio_llm_exo_home_split_layers"].split(","))) == 40
+    assert base["EXO_SPECULATIVE"] == "0"
+    assert not {"EXO_QWEN4_DRAFTS", "EXO_PP_LAYER_SPLIT"} & (values(SPLIT).keys() | values(FILE).keys())
+
+
 def test_split_it_keeps_as_many_prompts_as_two_whole_ones():
     assert DEFAULTS["studio_llm_exo_max_prefix_sessions_split"] == 2 * DEFAULTS["studio_llm_exo_max_prefix_sessions"]
     assert DEFAULTS["studio_llm_exo_max_concurrent_split"] > DEFAULTS["studio_llm_exo_max_concurrent"]

@@ -9,7 +9,7 @@ plus the watchdog canary, the rig-first guard (Studio 2), the LAN route guard an
 | value | server | model id | notes |
 |---|---|---|---|
 | `fork` (default) | `mlx_vlm.server` from the pinned `adurham/mlx-vlm` release (`v0.8.3+adurham.9`) + MTP drafter | `/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` | existing path; all fork templates render byte-for-byte as before |
-| `exo` | ONE 2-node exo **cluster** that loads Qwen4 and DeepSeek V4.1 on request: sources in `~/repos/exo-qwen4-pipeline` (`PYTHONPATH=<checkout>/src:<checkout>/mlx-lm`), venv and dashboard of `~/repos/exo-next`, the build before it (it differs in Python files only) | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`, `LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw`; `qwen4-if-loaded` for helpers | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
+| `exo` | ONE 2-node exo **cluster** that loads Qwen4 and DeepSeek V4.1 on request: sources in `~/repos/exo-qwen4-drafts` (`PYTHONPATH=<checkout>/src:<checkout>/mlx-lm`), venv and dashboard of `~/repos/exo-next`, the build before it (it differs in Python files only) | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`, `LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw`; `qwen4-if-loaded` for helpers | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
 
 Common to both: `~/bin/studio-llm-start.sh` (cron self-ssh start), lock `~/.exo/studio-llm.lock`, hold
 `~/.exo/hold-local-llm`, log `~/Library/Logs/studio-llm.log`, other-lane guard on ports 52415/52416, wired limit,
@@ -73,13 +73,11 @@ prompt was still being read starts again by itself, an answer being written ends
 for 5 if that has taken four hours: its cached prompts are lost with that. By hand: `POST .../residency/form/whole`, `/form/split`, `/form/auto`.
 
 It is split **by layers** (`studio_llm_exo_home_split_sharding: Pipeline`; exo's `src/exo/worker/engines/mlx/models/qwen4/pipeline.py`): Studio 1 has the
-first 20 of 40 with the n-gram table (39.3 GiB), Studio 2 the other 20 (17.8 GiB; whole: 56.1), and each what is cached of a prompt for its layers (11.3
-KiB a token). A token goes through Studio 1's layers, over the Thunderbolt cable, and through Studio 2's; that one chooses the next token, and only it comes
-back. So that neither waits for the other all the time, the replies are in two groups that take turns (`studio_llm_exo_home_split_groups`), and of a long
-prompt Studio 2 works on one part while Studio 1 is at the next. On the real pair, 2026-12-25, with a benchmark that has the real layers: 84/83/67/47 tok/s
-per reply at 1/2/4/8 at once, as from a whole one on each Studio; one whole one on a single Studio: 84/66/47/34. The answers are the whole one's, to the
-last bit. Both compare with every exchange that they mean the same; if not, or if one of them says nothing for 15 s, the replies under way end with an error
-and Qwen4 is loaded again. `Tensor` is the other way, half of every layer on each: 39.5 GiB on both, an exchange for every layer, and other rounding: its log-probabilities
+first 22 of 40 with the n-gram table (41.0 GiB), Studio 2 the other 18 and the draft head (17.0 GiB; whole: 57.0), and each what is cached of a prompt for its
+layers (`studio_llm_exo_home_split_layers`). A token goes through Studio 1's layers, over the Thunderbolt cable, and through Studio 2's; that one chooses the
+next token, and only it comes back. So that neither waits for the other all the time, the replies are in two groups that take turns (`studio_llm_exo_home_split_groups`), and of a long
+prompt Studio 2 works on one part while Studio 1 is at the next. The answers are the whole one's, to the last bit. Both compare with every exchange that they
+mean the same; if not, or if one of them says nothing for 15 s, the replies under way end with an error and Qwen4 is loaded again. `Tensor` is the other way, half of every layer on each: 39.5 GiB on both, an exchange for every layer, and other rounding: its log-probabilities
 were up to 0.69 from the whole one's. A drop of the link between the Studios ends the replies under way; Qwen4 stays loaded.
 
     curl -s http://192.168.86.77:52600/residency | jq     # what is loaded, what is happening and why, the last transitions
@@ -93,6 +91,13 @@ between the halves. They are read at each load; no other model's runner sees the
 conversations are written to the SSD (`~/.exo/dsv41_park`) when it is unloaded and taken up again by the next load; Qwen4's
 cached prompts are lost with each load: after DeepSeek, a long chat is read once again.
 
+Its replies are written **with drafts** (`studio_llm_exo_home_drafts: 3`; exo's `generator/drafting.py`), split and whole: the small draft head that comes in the
+model's own checkpoint (`mtp.*`) guesses up to three tokens, and the next step computes them beside the one that is certain. As far as they are what the model
+would have written, they are written at once. Each token is computed as if it came alone, so a reply is the same to the last bit with drafts and without, beside
+others and alone. On the real pair with a benchmark of 16 chats, code and prose, 2026-12-26, tok/s per reply at 1/2/4/8 at once: 114/124/81/49; without
+drafts 81/81/62/43. Code gains most, and German prose, of which the head guesses little, nothing. How well it guesses is in the log at the end of every reply: `grep DRAFTS ~/Library/Logs/studio-llm.log`. `0` turns
+it off (one restart), and `studio_llm_exo_home_split_layers: "20,20"` goes with that.
+
 `dsv-mode` and the broker (`ansible/files/workstation/dsv41`) are not needed with this build, and `dsv-mode` refuses to
 open a window beside it.
 
@@ -102,8 +107,8 @@ Both Studios have to run the same build (nodes of different builds don't form a 
 
 1. The sources on each Studio in `studio_llm_exo_checkout`; the role checks them, the weights, the venv and the dashboard
    before templating. A git worktree of `~/repos/exo-next`, with the mlx-lm that the commit names, in a directory of its own
-   so that the way back has the one before: `git -C ~/repos/exo-next worktree add --detach ~/repos/exo-qwen4-pipeline <commit>`,
-   then `git -C ~/repos/exo-qwen4-pipeline submodule update --init mlx-lm`. The role stops if exo-next, the build before, has a commit
+   so that the way back has the one before: `git -C ~/repos/exo-next worktree add --detach ~/repos/exo-qwen4-drafts <commit>`,
+   then `git -C ~/repos/exo-qwen4-drafts submodule update --init mlx-lm`. The role stops if exo-next, the build before, has a commit
    of exo or mlx-lm that this one lacks: it would be taken back without a word. Merge it first.
 2. Converge (never restarts by itself): `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_serial=2`. The read-only
    verify fails while the old build runs: that is the "restart needed" signal. (One host at a time, the first one's failure would

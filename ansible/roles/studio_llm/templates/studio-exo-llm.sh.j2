@@ -40,7 +40,9 @@
 #
 # Serving env exported to the exo process (rendered from studio_llm_exo_env_all; defaults in roles/studio_llm/defaults):
 #   EXO_OFFLINE=true                 air-gapped: only pre-staged local models, no internet checks/fetches
-#   EXO_SPECULATIVE=0                MTP is a net loss on this lane: never enable the drafter
+#   EXO_SPECULATIVE=0                the drafts of other models; Qwen4's have the next switch
+#   EXO_QWEN4_DRAFTS={{ studio_llm_exo_home_drafts }}               Qwen4's replies with up to so many drafted tokens a step (0: none). They say the same, sooner
+#   EXO_PP_LAYER_SPLIT={{ studio_llm_exo_home_split_layers }}         a Qwen4 split by layers: how many each Studio has
 #   EXO_ZENOH_NAMESPACE=<namespace>  ONE cluster namespace ({{ studio_llm_exo_namespace }}), same on both nodes
 #   EXO_DISCOVERY_UNICAST_PEERS      the OTHER node's Tailscale IP:{{ studio_llm_exo_discovery_port }} (empty only for role=single)
 #   EXO_DISCOVERY_PEERS=""
