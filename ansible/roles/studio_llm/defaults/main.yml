@@ -45,11 +45,11 @@ studio_llm_model_min_free_gb: 80           # refuse to download unless this much
 studio_llm_drafter_path: "{{ studio_llm_models_dir }}/qwen4-35b-a3b-oQ8e-mtp-drafter"
 
 # --- exo backend (studio_llm_backend: exo) ---
-# Two directories, the same on both Studios. The sources: exo's branch feat/qwen4-pipeline-20261225, which can split Qwen4 by layers over both, with its
+# Two directories, the same on both Studios. The sources: exo's branch feat/qwen4-pipeline-speed-20261225, which can split Qwen4 by layers over both, with its
 # mlx-lm. In a directory of their own: ~/repos/exo-residency has the build before, for the way back. And the venv with the compiled mlx, and the dashboard:
 # those of ~/repos/exo-next. The sources contain what is checked out there, or the role stops, and differ from it in Python files at the most. Nodes of
 # different builds don't form a cluster: both Studios have to change, and restart, together.
-studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-qwen4-split"     # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm
+studio_llm_exo_checkout: "{{ studio_llm_user_home }}/repos/exo-qwen4-pipeline"  # sources: PYTHONPATH=<checkout>/src:<checkout>/mlx-lm
 studio_llm_exo_live_checkout: "{{ studio_llm_user_home }}/repos/exo-next"       # venv and dashboard: don't delete it
 studio_llm_exo_python: "{{ studio_llm_exo_live_checkout }}/.venv/bin/python"
 studio_llm_exo_dashboard_dir: "repos/exo-next/dashboard/build"         # EXO_DASHBOARD_DIR (relative to the Studio home)
@@ -98,10 +98,17 @@ studio_llm_exo_max_prefix_sessions_split: 16
 # Known and accepted (owner, 2026-12-25): a drop of the link between the Studios ends the replies under way; Qwen4 stays loaded
 studio_llm_exo_home_split: true
 # How it is split. Pipeline: each Studio has half of the layers (Studio 1 those with the n-gram table: 39.3 GiB, Studio 2 the rest: 17.8), and half of what
-# is cached of a prompt. Tensor: each has half of every layer, and the table (39.5 GiB each)
+# is cached of a prompt. Its answers are the whole one's to the last bit. Tensor: each has half of every layer, and the table (39.5 GiB each), and other
+# rounding: log-probabilities up to 0.69 from the whole one's (2026-12-25), which is why it isn't used
 studio_llm_exo_home_split_sharding: Pipeline
 # With Pipeline: the replies in so many groups that take turns, so that one Studio works on one group while the other does on the other one. 1: no groups
 studio_llm_exo_home_split_groups: 2
+# With Pipeline, while a single reply is written: each GPU waits for the other one for half of the time, and one that has had nothing to do for 6 ms starts
+# half a millisecond late. So it gets a small loop to do, until at most so many ms are left of its wait. 0: it is left to sleep (78 tok/s, not 84)
+studio_llm_exo_home_split_longest_nap_ms: 2
+# With Pipeline and a single reply: Studio 1 guesses the next token while Studio 2 works it out, and computes its layers for it. A wrong guess costs nothing,
+# a right one half a step (86 tok/s if none is right, 100 with 60 %, 123 with all). It can't change an answer. Off until it has been on the lane
+studio_llm_exo_home_split_guess: false
 studio_llm_exo_residency_file: "{{ studio_llm_dir }}/residency.json"
 # Under this name Qwen4 is only served if it is loaded: such a request (Hermes' helper tasks, the health check) gets an instant 503 otherwise, and
 # never loads, unloads or keeps anything

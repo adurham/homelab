@@ -215,7 +215,7 @@ class Studio:
         return path
 
     def _checkout(self, residency):
-        exo = self.home / "repos/exo-qwen4-split"
+        exo = self.home / "repos/exo-qwen4-pipeline"
         for file, text in {
             exo / "src/exo/__init__.py": "",
             exo / "src/exo/shared/__init__.py": "",
@@ -452,7 +452,7 @@ def test_a_start(studio):
 
 
 def test_a_fresh_checkout_gets_the_file_that_only_a_build_writes(studio):
-    version = studio.home / "repos/exo-qwen4-split/mlx-lm/mlx_lm/_version.py"
+    version = studio.home / "repos/exo-qwen4-pipeline/mlx-lm/mlx_lm/_version.py"
     assert not version.exists()
     assert studio.run().returncode == 0
     assert re.fullmatch(r"__version__ = '0\.0\.0\+g\w+'\n", version.read_text())
