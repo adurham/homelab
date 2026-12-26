@@ -64,3 +64,18 @@ A DeepSeek call was tried on the real Studios: the split Qwen4 leaves, DeepSeek 
 
 To go back, on the workstation: `bash ~/repos/ppsplit-20261225/window2/go.sh rollback`, then revert the
 `studio_llm` commits `926ca7f`, `a6c5668` and `42d60fe` in `main`, or the next deploy splits it again.
+
+## 2026-12-26 16:35: Qwen4 writes with drafted tokens
+
+| | Running (both Studios) |
+|---|---|
+| exo | `2ad56bc32` in `~/repos/exo-qwen4-drafts/src` (tag `running/2026-12-26/qwen4-drafts`) |
+| mlx-lm | `176aad74b` in `~/repos/exo-qwen4-drafts/mlx-lm` |
+| python and mlx | `~/repos/exo-next/.venv`, mlx `a4d84b7fb` |
+
+Up to 3 drafted tokens a step (`EXO_QWEN4_DRAFTS`); the split is now 22 layers on Studio 1 and 18 on Studio 2.
+Through the API, tokens per second for each reply at 1/2/4/8: code 133/115/77/44 (without drafts 82/78/58/39), English
+prose 83/85/59/38 (82/78/58/37). Known fault: after a 200,000-token prompt the reply is written at 17 (72 without).
+
+To switch the drafts off, on the workstation: `bash ~/repos/ppsplit-20261225/window3/go.sh rollback`, then revert the
+`studio_llm` commits `aaf741c`, `6bd7b21`, `496aa7b` and `b17a784` in `main`.
