@@ -344,11 +344,11 @@ def test_both_studios_get_the_same_file_with_every_setting_said(rendered):
         "Pipeline",
         "MlxRing",
     )
-    # By layers, over RDMA, which is what the settings in its environment file are for
+    # By tensors, over RDMA, which is what the settings in its environment file are for
     assert (split["model_id"], split["nodes"], split["sharding"], split["instance_meta"]) == (
         QWEN4,
         2,
-        "Pipeline",
+        "Tensor",
         "MlxJaccl",
     )
     assert (guest["model_id"], guest["nodes"], guest["sharding"], guest["instance_meta"]) == (

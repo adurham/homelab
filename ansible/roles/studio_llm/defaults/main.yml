@@ -98,8 +98,9 @@ studio_llm_exo_max_prefix_sessions_split: 16
 # Known and accepted (owner, 2026-12-25): a drop of the link between the Studios ends the replies under way; Qwen4 stays loaded
 studio_llm_exo_home_split: true
 # How it is split. Pipeline: each Studio has half of the layers (Studio 1 those with the n-gram table: 39.3 GiB, Studio 2 the rest: 17.8), and half of what
-# is cached of a prompt. Tensor: each has half of every layer, and the table (39.5 GiB each)
-studio_llm_exo_home_split_sharding: Pipeline
+# cached of a prompt. Tensor: each has half of every layer, and the table (39.5 GiB each)
+# Tensor for now (owner, 2026-12-25): as measured on 2026-12-24 it writes as fast as a whole one with one reply. Pipeline replaces it only if it gets faster
+studio_llm_exo_home_split_sharding: Tensor
 # With Pipeline: the replies in so many groups that take turns, so that one Studio works on one group while the other does on the other one. 1: no groups
 studio_llm_exo_home_split_groups: 2
 studio_llm_exo_residency_file: "{{ studio_llm_dir }}/residency.json"

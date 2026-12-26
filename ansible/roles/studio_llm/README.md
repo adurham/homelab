@@ -32,7 +32,7 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
 * **Discovery MUST use the Tailscale IPs, not the LAN IPs.** macOS 26/27 TCC blocks local-subnet traffic from
   nohup/detached processes; LAN discovery produced split-brain (both nodes elected themselves master,
   `nodeIdentities=1`). With Tailscale IPs `/state` shows `nodeIdentities=2` within ~15 s.
-* **What is loaded is exo's own business** (its residency controller, `src/exo/api/residency`): one Qwen4 split by layers
+* **What is loaded is exo's own business** (its residency controller, `src/exo/api/residency`): one Qwen4 split
   over both Studios when nothing else is asked for, and DeepSeek on both for as long as it is used. The launcher only starts
   and stops exo; exo itself goes on through every swap. See "Models on request" below. (`studio_llm_exo_home_split: false`:
   Qwen4 whole on Studio 1, and a second one on Studio 2 when two requests overlap for 20 s.)
@@ -72,12 +72,14 @@ Qwen4 is on both Studios when nothing else is asked for. A game, or a cable that
 prompt was still being read starts again by itself, an answer being written ends with an error). It is split again once nobody has used it for 10 min, or
 for 5 if that has taken four hours: its cached prompts are lost with that. By hand: `POST .../residency/form/whole`, `/form/split`, `/form/auto`.
 
-It is split **by layers** (`studio_llm_exo_home_split_sharding: Pipeline`; exo's `src/exo/worker/engines/mlx/models/qwen4/pipeline.py`): Studio 1 has the
-first 20 of 40 with the n-gram table (39.3 GiB), Studio 2 the other 20 (17.8 GiB; whole: 56.1), and each what is cached of a prompt for its layers (11.3
-KiB a token). A token goes through Studio 1's layers, over the Thunderbolt cable, through Studio 2's, and back. So that neither waits for the other all the
-time, the replies are in two groups that take turns (`studio_llm_exo_home_split_groups`), and of a long prompt Studio 2 works on one part while Studio 1 is
-at the next. `Tensor` is the other way, half of every layer on each: 39.5 GiB on both, and an exchange for every layer. A drop of the link between the
-Studios ends the replies under way; Qwen4 stays loaded.
+It is split **by tensors** (`studio_llm_exo_home_split_sharding: Tensor`): each Studio has half of every layer and the whole n-gram table (39.5 GiB
+each; whole: 56.1), with an exchange over the Thunderbolt cable for every layer. A drop of the link between the Studios ends the replies under way;
+Qwen4 stays loaded.
+
+The other way is **by layers** (`Pipeline`; exo's `src/exo/worker/engines/mlx/models/qwen4/pipeline.py`): Studio 1 has the first 20 of 40 with the
+table (39.3 GiB), Studio 2 the other 20 (17.8 GiB), with the replies in groups that take turns (`studio_llm_exo_home_split_groups`). On 2026-12-25 it
+was slower (tok/s per reply at 1/2/4/8 at once: 61/39/31/24, against 80/68/48/35 for tensors on 2026-12-24); it is to replace tensors only if it gets
+faster than that.
 
     curl -s http://192.168.86.77:52600/residency | jq     # what is loaded, what is happening and why, the last transitions
     curl -X POST http://192.168.86.77:52600/residency/load/guest      # DeepSeek now (load/home: Qwen4). Waits for the requests in flight
