@@ -9,7 +9,7 @@ plus the watchdog canary, the rig-first guard (Studio 2), the LAN route guard an
 | value | server | model id | notes |
 |---|---|---|---|
 | `fork` (default) | `mlx_vlm.server` from the pinned `adurham/mlx-vlm` release (`v0.8.3+adurham.9`) + MTP drafter | `/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp` | existing path; all fork templates render byte-for-byte as before |
-| `exo` | ONE 2-node exo **cluster** that loads Qwen4 and DeepSeek V4.1 on request: sources in `~/repos/exo-qwen4-drafts` (`PYTHONPATH=<checkout>/src:<checkout>/mlx-lm`), venv and dashboard of `~/repos/exo-next`, the build before it (it differs in Python files only) | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`, `LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw`; `qwen4-if-loaded` for helpers | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
+| `exo` | ONE 2-node exo **cluster** that loads Qwen4 and DeepSeek V4.1 on request: sources in `~/repos/exo-qwen4-long` (`PYTHONPATH=<checkout>/src:<checkout>/mlx-lm`), venv and dashboard of `~/repos/exo-next`, the build before it (it differs in Python files only) | `mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL`, `LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw`; `qwen4-if-loaded` for helpers | installs `~/bin/studio-exo-llm.sh` (role-aware); `~/bin/studio-llm.sh` becomes a shim to it |
 
 Common to both: `~/bin/studio-llm-start.sh` (cron self-ssh start), lock `~/.exo/studio-llm.lock`, hold
 `~/.exo/hold-local-llm`, log `~/Library/Logs/studio-llm.log`, other-lane guard on ports 52415/52416, wired limit,
@@ -95,7 +95,8 @@ Its replies are written **with drafts** (`studio_llm_exo_home_drafts: 3`; exo's 
 model's own checkpoint (`mtp.*`) guesses up to three tokens, and the next step computes them beside the one that is certain. As far as they are what the model
 would have written, they are written at once. Each token is computed as if it came alone, so a reply is the same to the last bit with drafts and without, beside
 others and alone. On the real pair with a benchmark of 16 chats, code and prose, 2026-12-26, tok/s per reply at 1/2/4/8 at once: 114/124/81/49; without
-drafts 81/81/62/43. Code gains most, and German prose, of which the head guesses little, nothing. How well it guesses is in the log at the end of every reply: `grep DRAFTS ~/Library/Logs/studio-llm.log`. `0` turns
+drafts 81/81/62/43. Code gains most, and German prose, of which the head guesses little, nothing. How well it guesses is in the log at the end of every reply: `grep DRAFTS ~/Library/Logs/studio-llm.log`, and in the usage of
+the reply itself (`completion_tokens_details`: `accepted_prediction_tokens` of its tokens were drafted, `rejected_prediction_tokens` more were checked). `0` turns
 it off (one restart), and `studio_llm_exo_home_split_layers: "20,20"` goes with that.
 
 `dsv-mode` and the broker (`ansible/files/workstation/dsv41`) are not needed with this build, and `dsv-mode` refuses to
@@ -107,8 +108,8 @@ Both Studios have to run the same build (nodes of different builds don't form a 
 
 1. The sources on each Studio in `studio_llm_exo_checkout`; the role checks them, the weights, the venv and the dashboard
    before templating. A git worktree of `~/repos/exo-next`, with the mlx-lm that the commit names, in a directory of its own
-   so that the way back has the one before: `git -C ~/repos/exo-next worktree add --detach ~/repos/exo-qwen4-drafts <commit>`,
-   then `git -C ~/repos/exo-qwen4-drafts submodule update --init mlx-lm`. The role stops if exo-next, the build before, has a commit
+   so that the way back has the one before: `git -C ~/repos/exo-next worktree add --detach ~/repos/exo-qwen4-long <commit>`,
+   then `git -C ~/repos/exo-qwen4-long submodule update --init mlx-lm`. The role stops if exo-next, the build before, has a commit
    of exo or mlx-lm that this one lacks: it would be taken back without a word. Merge it first.
 2. Converge (never restarts by itself): `ansible-playbook ansible/deploy_studio_llm.yml -e studio_llm_serial=2`. The read-only
    verify fails while the old build runs: that is the "restart needed" signal. (One host at a time, the first one's failure would
