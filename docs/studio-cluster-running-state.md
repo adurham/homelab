@@ -81,3 +81,18 @@ without. By itself it is written at 82 (prose) to 100 (code) there, and at 72 wi
 
 To switch the drafts off, on the workstation: `bash ~/repos/ppsplit-20261225/window3/go.sh rollback`, then revert the
 `studio_llm` commits `aaf741c`, `6bd7b21`, `496aa7b` and `b17a784` in `main`.
+
+## 2026-12-26 20:32: replies keep their speed beside another request's prompt
+
+| | Running (both Studios) |
+|---|---|
+| exo | `a355ce343` in `~/repos/exo-qwen4-long/src` (tag `running/2026-12-26/qwen4-long-context`) |
+| mlx-lm | `176aad74b` in `~/repos/exo-qwen4-long/mlx-lm` |
+| python and mlx | `~/repos/exo-next/.venv`, mlx `a4d84b7fb` |
+
+`EXO_EQUALS_SHARE=1`: a background reply goes on at 44 tok/s while a background prompt is read (4.5 before), and that
+prompt's first token comes after 17 s instead of 10. The draft head no longer copies its cache for every guess, and the
+API reports accepted and rejected draft tokens. In the window a reply after a 200,166-token prompt was written at 94.
+
+To go back, on the workstation: `bash ~/repos/ppsplit-20261225/window4/go.sh rollback`, then revert the commits
+`978884a`, `65b7299` and `b6d8373` in `main`.
