@@ -148,7 +148,8 @@ studio_llm_exo_env_base:
   EXO_PREFILL_CAP_ACTIVE: "512"            # prefill chunk token cap while an interactive row decodes
   EXO_BG_DECODE_PER_PREFILL: "4"           # decode steps per prefill chunk while only background rows decode
   # 1: that is so only while a prompt waits that is more urgent than all of them. Beside one of their own kind, such as another agent's, background replies are
-  # written at the share of interactive ones: 33 tok/s, not 16, and that prompt of 23,000 tokens is read in 13 s, not 10 (2026-12-26). 0: every prompt goes first
+  # written at the share of interactive ones: 39 tok/s meanwhile, not 3. That prompt waits longer for it: 23,000 tokens are read in 13 s, not 10, and 59,000 beside
+  # a reply that doesn't end in 50 s, not 26 (2026-12-26). 0: every prompt goes first
   EXO_EQUALS_SHARE: "1"
   EXO_UNLABELED_CLASS: "stream"            # unlabelled request: stream=True -> interactive, else background
   EXO_QWEN4_TOOL_PARSER: "qwen3_coder"     # structured tool_calls; "none" = raw text
