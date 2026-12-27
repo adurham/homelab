@@ -107,8 +107,9 @@ studio_llm_exo_home_split_groups: 2
 # half a millisecond late. So it gets a small loop to do, until at most so many ms are left of its wait. 0: it is left to sleep (78 tok/s, not 84)
 studio_llm_exo_home_split_longest_nap_ms: 2
 # With Pipeline: how many of the 40 layers each Studio has. Studio 2 has the draft head and the LM head as well, so with drafts it gets fewer; without them
-# "20,20" is best. A Qwen4 that is whole takes no notice of it
-studio_llm_exo_home_split_layers: "22,18"
+# "20,20" is best. With drafts, 2026-12-27 bench (per-reply tok/s at 1/2/4/8 replies, 3 bursts, clean lane): 23,17 = 118.4/104.1/74.5/52.4,
+# 22,18 = 117/106.7/76/47.1, 24,16 = 118.1/101.5/72.6/51.7, 27,13 = 117.3/93.5/66.4/45.0, 20,20 = 105.6/90.2/55.9/43.0. A Qwen4 that is whole takes no notice of it
+studio_llm_exo_home_split_layers: "23,17"
 # Qwen4's replies with drafts, split and whole: the draft head in its own checkpoint (mtp.*) guesses up to so many tokens, and the next step checks them beside
 # the one that is certain. What a reply says is the same as without, to the last bit of its log-probabilities; only a wrong guess costs time. 0: no drafts, one
 # token a step, as before 2026-12-26
@@ -145,6 +146,9 @@ studio_llm_exo_env_base:
   EXO_SMALL_PROMPT_TOKENS: "1500"          # an unlabelled background prompt this short is a short job
   EXO_BG_MAX_WAIT_S: "25"                  # a background request waiting longer is served next
   EXO_DECODE_PER_PREFILL: "16"             # decode steps per prefill chunk while an interactive row decodes (1 = stock); a step with drafts counts for the tokens it brings
+  # On: per-step [STAGE_PROF qwen4 R0/R1 x32] ms per stage (layers / lm_head / draft / waits at the hand-overs) in exo's log on each node,
+  # from the fork's writer.py (commit 03681088). It mx.eval()s at each boundary, so replies are slower while on: off in production
+  EXO_QWEN4_STAGE_TRACE: "0"
   EXO_PREFILL_CAP_ACTIVE: "512"            # prefill chunk token cap while an interactive row decodes
   EXO_BG_DECODE_PER_PREFILL: "4"           # decode steps per prefill chunk while only background rows decode
   # 1: that is so only while a prompt waits that is more urgent than all of them. Beside one of their own kind, such as another agent's, background replies are
