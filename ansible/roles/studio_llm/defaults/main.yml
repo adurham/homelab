@@ -188,7 +188,10 @@ studio_llm_ple_env: "{{ {'PLE_READ_THREADS': (studio_llm_ple_read_threads | stri
 studio_llm_max_seqs: 3                     # measured: 3 sessions generating ~33 tok/s each; 4 slots drop to ~26
 studio_llm_max_tokens: 8192
 studio_llm_draft_block_size: 3
-studio_llm_wired_limit_mb: 120000
+# GPU-wired memory ceiling, in MiB. 128 GiB hardware - 8 GiB left to macOS (system + swap): 122880.
+# The launcher re-applies it every start through the NOPASSWD sudoers rule (/etc/sudoers.d/exo-wired-limit,
+# one exact command: /usr/sbin/sysctl iogpu.wired_limit_mb=122880). Was 120000 (117.2 GiB).
+studio_llm_wired_limit_mb: 122880
 
 # --- server environment (every one of these was a measured fix; see the fork's FORK.md) ---
 studio_llm_env:

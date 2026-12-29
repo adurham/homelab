@@ -13,7 +13,7 @@
 #   # (serial defaults to 1: a run without a restart can go host by host)
 #
 # No root step is needed. The wired-memory limit survives reboots because the launcher re-applies it on every start through the
-# NOPASSWD sudoers rule both Studios already carry for exactly `/usr/sbin/sysctl iogpu.wired_limit_mb=120000` (verify.yml checks the rule
+# NOPASSWD sudoers rule both Studios already carry for exactly `/usr/sbin/sysctl iogpu.wired_limit_mb=122880` (verify.yml checks the rule
 # exists). Log rotation is done by the canary, in user space.
 #
 # studio-2 is a test box: it converges the whole role but with studio_llm_enabled=false (hold file, no cron, nothing started).

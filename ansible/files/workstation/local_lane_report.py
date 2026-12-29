@@ -826,7 +826,7 @@ def build_bars(P, per_task, lane_tasks, H):
         str(P["health"].get("loaded_model", "?")).split("--")[-1],
     )
     P_wired, P_swap, P_free = P["wired"], P["swap_mb"], P["free_gb"]
-    bar("wired limit is 120000", (P_wired == "120000") if P_wired else None, f"wired={P_wired or '?'}")
+    bar("wired limit is 122880", (P_wired == "122880") if P_wired else None, f"wired={P_wired or '?'}")
     bar("disk free >= 40 GB", (int(P_free) >= 40) if P_free.isdigit() else None, f"{P_free or '?'} GB free")
     by_design = P["health"].get("swaps_by_design")
     bar(

@@ -461,7 +461,7 @@ def test_a_fresh_checkout_gets_the_file_that_only_a_build_writes(studio):
 def test_a_second_start_changes_nothing_but_puts_the_memory_setting_right(studio):
     assert studio.run().returncode == 0
     before = studio.exo()
-    (studio.fake / "sysctl.state").write_text(f"iogpu.wired_limit_mb=120000\n{COLLECTOR}=0\n")
+    (studio.fake / "sysctl.state").write_text(f"iogpu.wired_limit_mb=122880\n{COLLECTOR}=0\n")
     assert studio.run().returncode == 0
     assert studio.exo() == before
     assert studio.sysctl(COLLECTOR) == "1"

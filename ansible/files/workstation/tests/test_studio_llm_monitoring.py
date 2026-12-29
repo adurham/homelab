@@ -435,7 +435,7 @@ def report_ssh(log_text, stamp=None):
         if "stamp.json" in cmd:
             return json.dumps(stamp)
         if "sysctl" in cmd:
-            return "120000 512.5 85 1234"
+            return "122880 512.5 85 1234"
         return ""
 
     return fake_ssh
@@ -800,7 +800,7 @@ def test_report_main_cluster_worker_up_from_master_and_procs(monkeypatch, tmp_pa
                                        ("studio-2", "macstudio-m4-2", "100.66.38.13")])
     stamp = {"backend": "exo", "role": "master", "model_id": MODEL_ID, "exo_git": "abc1234", "started": "2026-12-21 22:00:00"}
     ssh_healthy = _cluster_report_ssh(exo_log(now), stamp,
-                                      {"macstudio-m4-1": "120000 512.5 85 1234", "macstudio-m4-2": "120000 512.5 85 1234"})
+                                      {"macstudio-m4-1": "122880 512.5 85 1234", "macstudio-m4-2": "122880 512.5 85 1234"})
     monkeypatch.setattr(mod, "ssh", ssh_healthy)
     monkeypatch.setattr(mod, "http_get", report_http_exo())
     db = tmp_path / "state.db"
@@ -818,7 +818,7 @@ def test_report_main_cluster_worker_up_from_master_and_procs(monkeypatch, tmp_pa
 
     # worker process gone: studio-2 up 0 while the master node stays up
     ssh_worker_down = _cluster_report_ssh(exo_log(now), stamp,
-                                          {"macstudio-m4-1": "120000 512.5 85 1234", "macstudio-m4-2": "120000 512.5 85 "})
+                                          {"macstudio-m4-1": "122880 512.5 85 1234", "macstudio-m4-2": "122880 512.5 85 "})
     monkeypatch.setattr(mod, "ssh", ssh_worker_down)
     prom2 = tmp_path / "lane2.prom"
     rc = mod.main(["--hours", "24", "--host", "macstudio-m4-1", "--prom", str(prom2), "--summary", str(summary),
@@ -998,7 +998,7 @@ def test_report_leaves_out_the_swap_that_deepseek_makes(monkeypatch, tmp_path, r
     lane, which says nothing of itself)"""
     mod = load_report()
     monkeypatch.setattr(mod, "NODES", [("studio-1", "macstudio-m4-1", "100.91.246.26"), ("studio-2", "macstudio-m4-2", "100.66.38.13")])
-    lines = {host: "120000 10112.5 85 1234" for host in ("macstudio-m4-1", "macstudio-m4-2")}
+    lines = {host: "122880 10112.5 85 1234" for host in ("macstudio-m4-1", "macstudio-m4-2")}
     stamp = {"backend": "exo", "role": "master", "model_id": MODEL_ID, "exo_git": "abc1234", "started": "2026-12-21 22:00:00"}
     monkeypatch.setattr(mod, "ssh", _cluster_report_ssh(exo_log(float(int(time.time()))), stamp, lines))
     usual = report_http_exo()
