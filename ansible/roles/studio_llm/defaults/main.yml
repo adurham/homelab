@@ -82,17 +82,19 @@ studio_llm_exo_cluster_nodes: 2
 studio_llm_exo_ready_timeout: 900
 # Measured on Studio 1 (2026-12-21): 3 streams 101 tok/s (fork lane: 82), scaling to 143 tok/s at 6 streams.
 # 2026-12-28: Qwen4's 23 GB n-gram table is read from the checkpoint files now (models/qwen4/ngram_ssd.py): whole Qwen4 is
-# 35.6 GiB of GPU memory, 86.5 GiB free. A full 1M-token session's KV is ~33 KiB/token (measured on a 38K-token leaf; arch
-# floor 23.7) = ~32.3 GiB, so only 2 concurrent full-context sessions fit: 35.6 + 2 x 32.3 = 100.2 GiB, under the 85%
-# eviction mark (108.8 GiB). 4 would need ~165 GiB (both Studios). 4 fit at <= 250K tokens each (~69 GiB).
-studio_llm_exo_max_concurrent: 2
+# 35.6 GiB of GPU memory, 86.5 GiB free. A full 1M-token session's KV: floor 23.2 KiB/token (10 full-attn layers, 2 KV heads,
+# 256-dim bf16 K+V + QSA indexer keys) = 23.2 GiB, + <=0.39 GiB buffer-growth slack + <=0.8 GiB snapshots = ~24.3 GiB.
+# The fork's eviction mark is 0.90 of RAM (115.2 GiB, just under the 117.2 GiB wired limit): 3 sessions = 33.1 + 72.9 = 106.1 GiB
+# fit with ~9 GiB spare; 4 would need ~130 GiB (both Studios). (Was 0.85 => 108.8 GiB and cap 2, from a 25% growth-slack number
+# that only holds below ~65K tokens: the quarter growth is capped at 16,384 rows.)
+studio_llm_exo_max_concurrent: 3
 # Split over both Studios one instance does the work of two
 studio_llm_exo_max_concurrent_split: 4
 # Finished prompts each Studio keeps in its prefix cache (maxPrefixSessions on the instance the master places); above it the least recently used
 # goes, the health check's own (service_tier flex) first. 0 = no limit. Without one a runner grows until the Mac is full (129.5 of 128 GB seen
 # 2026-12-22): every cached prompt takes at least 0.34 GB, about 3 GB in real use, and exo counts almost none of that, so a limit in bytes never fires.
 # It is in the residency file: exo launches every Qwen4 instance with it, refuses a file without it, and replaces an instance that has another.
-studio_llm_exo_max_prefix_sessions: 2
+studio_llm_exo_max_prefix_sessions: 3
 # Split over both Studios: as many as the two instances had together. Each takes about half as much of a Studio then, and so does Qwen4 itself (below)
 studio_llm_exo_max_prefix_sessions_split: 4
 # --- models loaded and unloaded on request (exo's residency controller; templates/residency.json.j2) ---
