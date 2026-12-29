@@ -40,10 +40,12 @@ The home lane is ONE cluster spanning both Studios, with ONE namespace and ONE A
   worker, when its exo runs and is in the cluster. Studio 2 needs no model of its own.
 * Cold start works in EITHER order: the master waits 45 s for the worker, 15 s if somebody waits for an answer, and serves
   Qwen4 whole without it (and splits it later); the worker's beacon retries forever.
-* Prefix cache: every Qwen4 instance is launched with a limit on finished prompts (`maxPrefixSessions`), from the residency
-  file: `studio_llm_exo_max_prefix_sessions` (8), or `studio_llm_exo_max_prefix_sessions_split` (16) for a split one. exo
-  refuses a file without one and replaces an instance that has another value. The least recently used prompt goes first, and
-  before all others the watchdog's health check, which asks for `service_tier: flex`.
+* Prefix cache: a whole Qwen4 is bounded by a byte budget, `maxPrefixBytes` = `studio_llm_exo_max_prefix_bytes` (76 GiB),
+  with a loose count cap `studio_llm_exo_max_prefix_sessions` (64) beside it; a split one still uses a count cap,
+  `studio_llm_exo_max_prefix_sessions_split` (4). The residency file carries them and exo replaces an instance with other
+  settings. The fork does not evict on memory pressure at all; under the budget the lowest-worth prompt goes (unique tokens
+  + clock), the watchdog's health check (`service_tier: flex`) first. Evicted prompts >= 4096 tokens are parked to
+  ~/.exo/kv_park (kv_park.py) and come back when a prompt with the same token prefix arrives.
 * GPU memory: `iogpu.disable_wired_collector` is 1 while exo runs and 0 without it (the launcher and the game's stop
   script set it). With 0 a DeepSeek load crawls or never ends; the loader refuses to start one then.
 * Stamp `~/llm/run/stamp.json` records `role`, `cluster`, `namespace`, `peers` (verify-exo checks them plus the env

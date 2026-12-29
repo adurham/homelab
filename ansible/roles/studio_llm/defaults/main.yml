@@ -90,12 +90,15 @@ studio_llm_exo_ready_timeout: 900
 studio_llm_exo_max_concurrent: 3
 # Split over both Studios one instance does the work of two
 studio_llm_exo_max_concurrent_split: 4
-# Finished prompts each Studio keeps in its prefix cache (maxPrefixSessions on the instance the master places); above it the least recently used
-# goes, the health check's own (service_tier flex) first. 0 = no limit. Without one a runner grows until the Mac is full (129.5 of 128 GB seen
-# 2026-12-22): every cached prompt takes at least 0.34 GB, about 3 GB in real use, and exo counts almost none of that, so a limit in bytes never fires.
-# It is in the residency file: exo launches every Qwen4 instance with it, refuses a file without it, and replaces an instance that has another.
-studio_llm_exo_max_prefix_sessions: 3
-# Split over both Studios: as many as the two instances had together. Each takes about half as much of a Studio then, and so does Qwen4 itself (below)
+# Prefix cache limit on a whole Qwen4: a BYTE budget (maxPrefixBytes, 76 GiB = 120 GiB wired - 33.1 weights - ~11 scratch; 3 x
+# 1M-token sessions = 72.9 GiB fit, ~3 GiB left for small chats at ~0.34 GiB each). exo's own eviction on memory pressure is off
+# (threshold 1.0 in the fork; owner ruling), so this budget is the only thing that evicts a finished prompt; the victim is the
+# lowest-worth leaf (unique tokens + clock, service_tier flex first). The session count stays as a LOOSE cap (64) beside it:
+# a count cap of 3 churned on small sessions (55 of 64 parks were <4096-token chats, 9.8 GB in 15 min; Fable consult 2026-12-28).
+# Kept in the residency file: exo launches every Qwen4 instance with it and replaces an instance that has other settings.
+studio_llm_exo_max_prefix_sessions: 64
+studio_llm_exo_max_prefix_bytes: 81604378624
+# Split over both Studios: still a count cap (split lane unchanged). Each takes about half as much of a Studio then, and so does Qwen4 itself (below)
 studio_llm_exo_max_prefix_sessions_split: 4
 # --- models loaded and unloaded on request (exo's residency controller; templates/residency.json.j2) ---
 # The state of rest is one Qwen4 split over both Studios, until DeepSeek V4.1 is asked for, which is on both for as long as it is used. They don't fit side by

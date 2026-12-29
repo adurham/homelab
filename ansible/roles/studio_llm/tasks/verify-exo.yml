@@ -35,6 +35,11 @@
             | zip(studio_llm_residency.json.models.home.instances | map(attribute='maxPrefixSessions')) | map('join', ':')
             | reject('in', ['1:' ~ studio_llm_exo_max_prefix_sessions] + (['2:' ~ studio_llm_exo_max_prefix_sessions_split] if (studio_llm_exo_home_split | bool) else []))
             | list | length == 0
+          # the whole instance also carries the byte budget (the split one is still a count cap: null)
+          - studio_llm_residency.json.models.home.instances | map(attribute='nodes') | map('length')
+            | zip(studio_llm_residency.json.models.home.instances | map(attribute='maxPrefixBytes', default=none)) | map('join', ':')
+            | reject('in', ['1:' ~ studio_llm_exo_max_prefix_bytes] + (['2:None'] if (studio_llm_exo_home_split | bool) else []))
+            | list | length == 0
           # null: it may not be split (exo reads the file only as it starts)
           - (studio_llm_residency.json.homeForm is none) != (studio_llm_exo_home_split | bool)
           - studio_llm_residency.json.models.guest.instances | rejectattr('maxPrefixSessions') | list | length == 0

@@ -326,7 +326,11 @@ def test_without_the_switch_qwen4_is_whole_and_a_second_request_brings_the_secon
     assert set(files[0]) == {"home", "guest", "home_full_at"}
     assert files[0]["home_full_at"] == 2
     home, guest = files[0]["home"], files[0]["guest"]
-    assert (home["nodes"], home["max_replicas"], home["settings"]) == (1, 2, {"maxPrefixSessions": 8})
+    assert (home["nodes"], home["max_replicas"], home["settings"]) == (
+        1,
+        2,
+        {"maxPrefixSessions": 64, "maxPrefixBytes": 81604378624},
+    )
     assert (guest["model_id"], guest["nodes"], guest["settings"]["maxPrefixSessions"]) == (DEEPSEEK, 2, 4)
     for name in ("studio-1", "studio-2"):
         # Nor does exo ask for the environment of a split one's runners, which isn't installed then
@@ -358,8 +362,8 @@ def test_both_studios_get_the_same_file_with_every_setting_said(rendered):
         "MlxJaccl",
     )
     # Without it a runner grew to 129.5 of 128 GB on 2026-12-22. A JSON number: exo's types are strict
-    assert home["settings"] == {"maxPrefixSessions": 8}
-    assert split["settings"] == {"maxPrefixSessions": 16}
+    assert home["settings"] == {"maxPrefixSessions": 64, "maxPrefixBytes": 81604378624}
+    assert split["settings"] == {"maxPrefixSessions": 4}
     # Over the Thunderbolt cable, both of them
     assert split["coordinator_prefix"] == guest["coordinator_prefix"] == "192.168.201."
     assert guest["settings"]["maxPrefixSessions"] == 4
@@ -369,6 +373,7 @@ def test_both_studios_get_the_same_file_with_every_setting_said(rendered):
 def test_the_limit_on_cached_prompts_is_the_role_variable():
     text = (TEMPLATES / "residency.json.j2").read_text(encoding="utf-8")
     assert '"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions | int }}' in text
+    assert '"maxPrefixBytes": {{ studio_llm_exo_max_prefix_bytes | int }}' in text
     assert '"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions_split | int }}' in text
     assert '"sharding": {{ studio_llm_exo_home_split_sharding | to_json }}' in text
 
@@ -376,19 +381,19 @@ def test_the_limit_on_cached_prompts_is_the_role_variable():
 @pytest.mark.parametrize(
     ("switch", "form", "instances", "right"),
     [
-        (True, {}, [(2, 16)], True),
-        (True, {}, [(1, 8)], True),
+        (True, {}, [(2, 4)], True),
+        (True, {}, [(1, 64)], True),
         (True, {}, [], True),
-        (True, {}, [(2, 8)], False),
-        (True, {}, [(1, 16)], False),
-        (True, None, [(1, 8)], False),  # exo runs with a file that has no split form
-        (False, None, [(1, 8)], True),
-        (False, None, [(1, 8), (1, 8)], True),
+        (True, {}, [(2, 64)], False),
+        (True, {}, [(1, 4)], False),
+        (True, None, [(1, 64)], False),  # exo runs with a file that has no split form
+        (False, None, [(1, 64)], True),
+        (False, None, [(1, 64), (1, 64)], True),
         (False, None, [], True),  # DeepSeek is loaded, or something is on its way
-        (False, None, [(1, 16)], False),
+        (False, None, [(1, 4)], False),
         (False, None, [(1, None)], False),
-        (False, None, [(2, 16)], False),
-        (False, {}, [(1, 8)], False),  # exo wasn't started again since the switch was on
+        (False, None, [(2, 4)], False),
+        (False, {}, [(1, 64)], False),  # exo wasn't started again since the switch was on
     ],
 )
 def test_the_roles_check_knows_which_forms_of_qwen4_there_may_be(tmp_path, switch, form, instances, right):
@@ -396,7 +401,14 @@ def test_the_roles_check_knows_which_forms_of_qwen4_there_may_be(tmp_path, switc
     verify = yaml.safe_load((ANSIBLE / "roles/studio_llm/tasks/verify-exo.yml").read_text(encoding="utf-8"))
     (task,) = [it for it in verify[0]["block"] if it["name"].startswith("The two models are the wanted ones")]
     defaults = yaml.safe_load((ANSIBLE / "roles/studio_llm/defaults/main.yml").read_text(encoding="utf-8"))
-    home = [{"nodes": ["a", "b"][:nodes], "maxPrefixSessions": limit} for nodes, limit in instances]
+    home = [
+        {
+            "nodes": ["a", "b"][:nodes],
+            "maxPrefixSessions": limit,
+            "maxPrefixBytes": defaults["studio_llm_exo_max_prefix_bytes"] if nodes == 1 else None,
+        }
+        for nodes, limit in instances
+    ]
     said = {
         "models": {"home": {"modelId": QWEN4, "instances": home}, "guest": {"modelId": DEEPSEEK, "instances": []}},
         "homeForm": form,
@@ -444,7 +456,7 @@ def test_a_start(studio):
     # GPU memory was told to stay wired before exo was started
     assert f"{COLLECTOR}=1" in (studio.fake / "sysctl_at_start").read_text()
     stamp = json.loads((studio.home / "llm/run/stamp.json").read_text())
-    assert (stamp["role"], stamp["max_prefix_sessions"]) == ("master", 8)
+    assert (stamp["role"], stamp["max_prefix_sessions"]) == ("master", 64)
     assert stamp["launcher_sha"] == hashlib.sha256(studio.launcher.read_bytes()).hexdigest()[:12]
     assert re.fullmatch("[0-9a-f]{12}", stamp["residency_sha"])
     # The launcher places nothing
@@ -512,7 +524,7 @@ def test_without_the_right_to_set_it_the_start_goes_on_and_says_so(studio):
 def test_a_dry_run_touches_nothing(studio):
     run = studio.run(DRY_RUN="1")
     assert run.returncode == 0, run.stderr
-    assert "--force-master" in run.stdout and "max_prefix_sessions=8" in run.stdout
+    assert "--force-master" in run.stdout and "max_prefix_sessions=64" in run.stdout
     assert studio.exo() == [] and studio.sysctl(COLLECTOR) == "0"
 
 

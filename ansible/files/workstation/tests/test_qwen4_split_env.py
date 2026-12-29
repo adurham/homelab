@@ -61,6 +61,9 @@ def test_drafts_and_the_cut_are_every_qwen4s():
     assert not {"EXO_QWEN4_DRAFTS", "EXO_PP_LAYER_SPLIT"} & (values(SPLIT).keys() | values(FILE).keys())
 
 
-def test_split_it_keeps_as_many_prompts_as_two_whole_ones():
-    assert DEFAULTS["studio_llm_exo_max_prefix_sessions_split"] == 2 * DEFAULTS["studio_llm_exo_max_prefix_sessions"]
+def test_the_home_limit_is_a_byte_budget_with_a_loose_prompt_cap():
+    """76 GiB = 120 wired - 33.1 weights - ~11 scratch; the count cap is loose beside it; the split lane is still a count cap (Fable consult 2026-12-28)"""
+    assert DEFAULTS["studio_llm_exo_max_prefix_bytes"] == 76 * 2**30
+    assert DEFAULTS["studio_llm_exo_max_prefix_sessions"] == 64
+    assert DEFAULTS["studio_llm_exo_max_prefix_sessions_split"] == 4
     assert DEFAULTS["studio_llm_exo_max_concurrent_split"] > DEFAULTS["studio_llm_exo_max_concurrent"]

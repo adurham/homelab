@@ -6,7 +6,7 @@
     "instance_meta": "MlxRing",
     "nodes": 1,
     "max_replicas": 2,
-    "settings": {"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions | int }}},
+    "settings": {"maxPrefixSessions": {{ studio_llm_exo_max_prefix_sessions | int }}, "maxPrefixBytes": {{ studio_llm_exo_max_prefix_bytes | int }}},
     "min_free_gib": 62,
     "load_max_s": 180
   },
