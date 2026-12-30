@@ -61,6 +61,31 @@ Largest 2026-12-30 residents (pre-cleanup): `~/studio-stress` 49 GB, `~/qwen4-gg
 69 GB, `~/vms` 26 GB, `~/tools` 14 GB, `~/jeep-uconnect-r1h` 10 GB, `~/Android` 6.8 GB, `~/.hermes/cache`
 30 GB (scratch 12, upstream_sync 10, ballast 6).
 
+Pitfall: test fixtures can contain huge **sparse** files (a 200 GiB sparse `model.safetensors` with
+0 allocated blocks in `repos/exolink-20261224/tmp/...`). `du` shows them small, but rsync reads the
+whole logical size (grinding at GB/s of zeros, dest never fills). Check for them before a move:
+`find DIR -type f -size +20G -printf '%s %b %p\n' | awk '$2*512 < $1/8'` (apparent size >> blocks).
+
+## Offloaded 2026-12-30 (root `/` 92% → 56% used, 37 → 196 GiB free)
+
+| Tree | Size | Result |
+|---|---|---|
+| `~/.hermes/cache/scratch/fwlane` | 9.2 GB | archived → `archives/disk-20261230-fwlane.tar.zst` (2.5 GB) |
+| `~/qwen4-gguf` | 36.5 GB | `vault_move.sh` → symlink + manifest |
+| `~/studio-stress/build/work` | 37.8 GB | `vault_move.sh` → symlink + manifest |
+| `~/repos/ppsplit-20261225/testtmp` | 25.9 GB | `vault_move.sh` → symlink + manifest (941k files, ~45 min) |
+| `~/tools/llvm-22.1.6` | 11.6 GB | `vault_move.sh` → symlink + manifest |
+| `~/studio-stress/build/cache` | 9.2 GB | `vault_move.sh` → symlink + manifest |
+| `~/jeep-uconnect-r1h/fw` | 8.2 GB | `vault_move.sh` → symlink + manifest |
+| `~/Android` | 6.8 GB | `vault_move.sh` → symlink + manifest |
+| `~/repos/sync-20261222/exo` | 6.4 GB | `vault_move.sh` → symlink + manifest |
+| `~/.android/avd` | 5.0 GB | `vault_move.sh` → symlink + manifest |
+
+Left for a later pass (small, ~11 GB total, lots of files): cold experiment repos `exolink-20261224`,
+`dynload-20261223`, `tpsplit-20261225`, `ondemand-20261224`, `nxnative`, `dsv41reuse-20261224`,
+`bgreview-20261224`, `qwen4-perf-20261223`, `PS5-14.10-Research`, `nxnative-wt`, `jetlink-wt`.
+(`exolink-20261224` needs its sparse `tmp/.../model.safetensors` excluded first.)
+
 ## Intentional residents of the root LV
 
 - `~/vms/win11/storage` — qemu Win11 printguard VM (`data.img` sparse, running).
