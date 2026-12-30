@@ -118,3 +118,18 @@ recorder:
   auto_purge: true
   auto_repack: true
   commit_interval: 30
+  # 2026-12-30: raw ESPHome CT-clamp power sensors on the Edgewater panel 2
+  # node publish every ~0.5 s with no throttle (8 sensors = ~56k state rows/h,
+  # half of all recorder writes; DB had grown to 3.6 GB on a 28 GB disk).
+  # The throttled 5 s copies ("... Power") stay recorded; these raw twins are
+  # excluded so history/statistics come from the copy entities only.
+  exclude:
+    entities:
+      - sensor.edgewater_panel_2_b01_05
+      - sensor.edgewater_panel_2_b11a_11b
+      - sensor.edgewater_panel_2_b03_07
+      - sensor.edgewater_panel_2_b13a_13b
+      - sensor.edgewater_panel_2_b17_19_ac_240v
+      - sensor.edgewater_panel_2_b21_23_unknown_240v
+      - sensor.edgewater_panel_2_b25_29
+      - sensor.edgewater_panel_2_b27_sump_pump
